@@ -78,6 +78,9 @@ fn main() {
             root: root.clone(),
             corpus: corpus.clone(),
             max_file_bytes,
+            extra_exclude: arg(&args, "--exclude-dir")
+                .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
+                .unwrap_or_default(),
         })
         .add(NormalizeStage)
         .add(ChunkStage {
@@ -134,11 +137,30 @@ fn main() {
             .map(|_| count_kind(&out, kind))
             .unwrap_or(0)
     };
+    let extra_exclude: Vec<String> = arg(&args, "--exclude-dir")
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
+        .unwrap_or_default();
+
+    // Record corpus-specific exclusions in run-params.json (LoadStage wrote it;
+    // patch it here where the CLI arg is in scope).
+    {
+        let rp = out.join("run-params.json");
+        let mut v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&rp).unwrap()).unwrap();
+        v["extra_exclude_dirs"] = json!(extra_exclude);
+        v["extra_exclude_reason"] = json!(
+            "corpus-specific vendored/third-party dirs excluded from walk; \
+             diogenes 01_REPOS = llama.cpp + claudecode + needle clones (not Zackary's work)"
+        );
+        fs::write(&rp, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    }
+
     let summary = json!({
         "run_id": run_id,
         "corpus": corpus,
         "root": root.to_string_lossy(),
         "out": out.to_string_lossy(),
+        "extra_exclude_dirs": extra_exclude,
         "manifest_id": manifest.manifest_id,
         "manifest_valid": manifest.verify(),
         "embed_enabled": !no_embed,

@@ -369,7 +369,11 @@ pub fn edge_id(a: &str, b: &str, chunk_id: &str) -> String {
 // Stages
 // ---------------------------------------------------------------------------
 
-fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+fn collect_files(
+    root: &Path,
+    out: &mut Vec<PathBuf>,
+    extra_exclude: &[String],
+) -> std::io::Result<()> {
     let mut entries: Vec<PathBuf> = fs::read_dir(root)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .collect();
@@ -384,8 +388,10 @@ fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         if e.is_dir() {
-            if !EXCLUDE_DIRS.contains(&name.as_str()) {
-                collect_files(&e, out)?;
+            if !EXCLUDE_DIRS.contains(&name.as_str())
+                && !extra_exclude.iter().any(|x| x == &name)
+            {
+                collect_files(&e, out, extra_exclude)?;
             }
         } else if e.is_file() {
             out.push(e);
@@ -399,6 +405,9 @@ pub struct WalkStage {
     pub root: PathBuf,
     pub corpus: String,
     pub max_file_bytes: u64,
+    /// Corpus-specific extra dir names to skip (e.g. vendored third-party
+    /// clones). Recorded in run-params.json. Empty for most corpora.
+    pub extra_exclude: Vec<String>,
 }
 
 impl Stage for WalkStage {
@@ -416,7 +425,7 @@ impl Stage for WalkStage {
     }
     fn run(&self, _input: &[Record]) -> Result<StageOutput, StageError> {
         let mut files = Vec::new();
-        collect_files(&self.root, &mut files)
+        collect_files(&self.root, &mut files, &self.extra_exclude)
             .map_err(|e| StageError::Failed("walk".into(), format!("walk failed: {e}")))?;
         let mut records = Vec::with_capacity(files.len());
         let mut bytes_read = 0u64;
