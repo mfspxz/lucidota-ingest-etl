@@ -57,7 +57,7 @@ def call_with_retries(url, payload):
             body = e.read(4096).decode("utf-8", "replace")[:400]
             trail.append(f"attempt={attempt} http={e.code} body={body}")
             print(f"[nv_embed] attempt {attempt}: HTTP {e.code}", file=sys.stderr)
-            if e.code in (429, 500, 502, 503, 504) and attempt < MAX_ATTEMPTS:
+            if e.code in (401, 429, 500, 502, 503, 504) and attempt < MAX_ATTEMPTS:
                 time.sleep(min(2 ** attempt, 60))
                 continue
             raise RuntimeError(f"HTTP {e.code} after {attempt} attempts: {body}")
