@@ -32,6 +32,10 @@ pub const CHUNK_SIZE: usize = 2000;
 pub const CHUNK_OVERLAP: usize = 200;
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_WALK_RECORDS: usize = 200_000;
+/// Max entities per chunk for edge generation (sorted order, first N kept).
+/// Bounds the O(n^2) edge pairs on dense machine-generated chunks.
+/// Recorded in run-params.json.
+pub const MAX_ENTITIES_PER_CHUNK: usize = 48;
 
 /// Directories never descended into (sorted, fixed).
 const EXCLUDE_DIRS: &[&str] = &[
@@ -774,7 +778,10 @@ impl Stage for GraphStage {
             let text = r.payload["text"].as_str().unwrap_or("");
             let chunk_id = r.payload["chunk_id"].as_str().unwrap_or("");
             let corpus = r.payload["corpus"].as_str().unwrap_or("");
-            let ents = extract_entities(text);
+            let mut ents = extract_entities(text);
+            if ents.len() > MAX_ENTITIES_PER_CHUNK {
+                ents.truncate(MAX_ENTITIES_PER_CHUNK);
+            }
             let mut ids: Vec<String> = Vec::with_capacity(ents.len());
             for e in &ents {
                 let id = entity_id(&e.kind, &e.value);
@@ -1045,6 +1052,7 @@ impl Stage for LoadStage {
             "record_id": "blake2b-256 (ingest-core, sealed scaffold primitive) over canonical payload",
             "walk_order": "lexicographic byte order on '/'-joined relative paths",
             "entity_scanners": ["email","url","uuid","ipv4","date(YYYY-MM-DD)","hexhash(40/64)","semver","filepath"],
+            "max_entities_per_chunk": MAX_ENTITIES_PER_CHUNK,
             "frontmatter": "--- fenced flat key: value; created/published/share_url preserved as source timestamps",
         });
         fs::write(self.out_dir.join("run-params.json"), serde_json::to_string_pretty(&params).unwrap())
