@@ -21,6 +21,7 @@ import os
 import sys
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, "/opt/hatch/skills/skill-creator/bin")
 from dynamic_credentials import add_surrogate_to_request, read_json_response
@@ -97,7 +98,8 @@ def pick_model():
 def main():
     in_path, out_path, model_path = sys.argv[1], sys.argv[2], sys.argv[3]
     model_arg = sys.argv[4] if len(sys.argv) > 4 else "auto"
-    batch_size = int(sys.argv[5]) if len(sys.argv) > 5 else 48
+    batch_size = int(sys.argv[5]) if len(sys.argv) > 5 else 24
+    workers = int(os.environ.get("NV_EMBED_WORKERS", "3"))
 
     model = pick_model() if model_arg == "auto" else model_arg
     print(f"[nv_embed] model={model} batch_size={batch_size}", file=sys.stderr)
@@ -110,23 +112,25 @@ def main():
                 items.append(json.loads(line))
 
     request_params = {"model": model, "encoding_format": "float"}
-    out_lines = []
-    total_retries = 0
-    batches = 0
-    for i in range(0, len(items), batch_size):
-        batch = items[i : i + batch_size]
+    # Split into batches, then embed batches with a small worker pool.
+    # (Measured 2026-10-11: batch=24 @ ~8 texts/s single-thread; large
+    # batches collapse super-linearly, e.g. 48 -> 1.3 texts/s.)
+    splits = [items[i : i + batch_size] for i in range(0, len(items), batch_size)]
+
+    def embed_one(args):
+        bi, batch = args
         texts = [b["text"] if b["text"].strip() else " " for b in batch]
         payload = dict(request_params, input=texts)
         resp, trail = call_with_retries(f"{BASE}/v1/embeddings", payload)
-        total_retries += len(trail)
         data = sorted(resp.get("data", []), key=lambda d: d["index"])
         if len(data) != len(batch):
             raise RuntimeError(
-                f"batch returned {len(data)} embeddings for {len(batch)} inputs"
+                f"batch {bi} returned {len(data)} embeddings for {len(batch)} inputs"
             )
         returned_model = resp.get("model", model)
+        lines = []
         for b, d in zip(batch, data):
-            out_lines.append(
+            lines.append(
                 json.dumps(
                     {
                         "chunk_id": b["chunk_id"],
@@ -136,9 +140,21 @@ def main():
                     }
                 )
             )
-        batches += 1
-        if i + batch_size < len(items):
-            time.sleep(PACE_SECONDS)
+        time.sleep(PACE_SECONDS)
+        return bi, lines, len(trail)
+
+    out_by_batch = {}
+    total_retries = 0
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for bi, lines, retries in ex.map(embed_one, enumerate(splits)):
+            out_by_batch[bi] = lines
+            total_retries += retries
+            if (bi + 1) % 50 == 0:
+                print(f"[nv_embed] {bi + 1}/{len(splits)} batches", file=sys.stderr, flush=True)
+    out_lines = []
+    for bi in range(len(splits)):
+        out_lines.extend(out_by_batch[bi])
+    batches = len(splits)
 
     dims = len(json.loads(out_lines[0])["embedding"]) if out_lines else 0
     tmp = out_path + ".tmp"
