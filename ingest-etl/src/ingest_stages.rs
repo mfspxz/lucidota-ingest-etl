@@ -586,8 +586,12 @@ impl Stage for ChunkStage {
                 "source_share_url": p["source_share_url"],
             })));
             for c in chunk_text(text, self.size, self.overlap) {
+                // rel_path in the preimage: two files with identical bytes
+                // must NOT share chunk_ids (found in diogenes: duplicate
+                // files collided on content_id alone).
+                let rel = p["rel_path"].as_str().unwrap_or("");
                 let chunk_id = sha256_hex(
-                    format!("chunk\x00{content_id}\x00{}", c.idx).as_bytes(),
+                    format!("chunk\x00{content_id}\x00{rel}\x00{}", c.idx).as_bytes(),
                 );
                 records.push(Record::new(json!({
                     "kind": "chunk",
@@ -1054,7 +1058,7 @@ impl Stage for LoadStage {
             "exclude_dirs": EXCLUDE_DIRS,
             "normalize": "unicode NFC; CRLF/CR->LF; trailing whitespace stripped per line; 3+ blank lines -> 1; single trailing LF",
             "content_id": "sha256_hex(normalized_text)",
-            "chunk_id": "sha256_hex('chunk' || 0x00 || content_id || 0x00 || chunk_idx)",
+            "chunk_id": "sha256_hex('chunk' || 0x00 || content_id || 0x00 || rel_path || 0x00 || chunk_idx)",
             "entity_id": "sha256_hex('entity' || 0x00 || kind || 0x00 || value)",
             "edge_id": "sha256_hex('edge' || 0x00 || a || 0x00 || b || 0x00 || chunk_id), a<=b",
             "jsonl_chaining": "line_hash = sha256_hex(prev_hash || 0x00 || canonical_payload_json); genesis prev_hash='GENESIS'",

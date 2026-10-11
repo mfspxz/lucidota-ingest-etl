@@ -99,7 +99,9 @@ def main():
     in_path, out_path, model_path = sys.argv[1], sys.argv[2], sys.argv[3]
     model_arg = sys.argv[4] if len(sys.argv) > 4 else "auto"
     batch_size = int(sys.argv[5]) if len(sys.argv) > 5 else 24
-    workers = int(os.environ.get("NV_EMBED_WORKERS", "3"))
+    # Measured 2026-10-11 on real chunks (nvidia/nemotron-3-embed-1b, batch=24):
+    # 1w=4.1/s, 2w=5.6/s, 4w=10.1/s, 6w=16.1/s, 8w=10.9/s. 6 is the sweet spot.
+    workers = int(os.environ.get("NV_EMBED_WORKERS", "6"))
 
     model = pick_model() if model_arg == "auto" else model_arg
     print(f"[nv_embed] model={model} batch_size={batch_size}", file=sys.stderr)
