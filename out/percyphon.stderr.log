@@ -1,4 +1,0 @@
-[nv_embed] auto-picked servable model: nvidia/nemotron-3-embed-1b dims=2048
-[nv_embed] model=nvidia/nemotron-3-embed-1b batch_size=48
-[nv_embed] done: texts=96 batches=2 dims=2048 retries=0
-[embed] model_info={"batch_size":48,"batches":2,"dims":2048,"model":"nvidia/nemotron-3-embed-1b","model_version":"nvidia/nemotron-3-embed-1b","pace_seconds":1.0,"request_params":{"encoding_format":"float","model":"nvidia/nemotron-3-embed-1b"},"retries":0,"texts":96}
