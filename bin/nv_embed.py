@@ -147,22 +147,50 @@ def main():
 
     out_by_batch = {}
     total_retries = 0
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        for bi, lines, retries in ex.map(embed_one, enumerate(splits)):
-            out_by_batch[bi] = lines
-            total_retries += retries
-            if (bi + 1) % 50 == 0:
-                print(f"[nv_embed] {bi + 1}/{len(splits)} batches", file=sys.stderr, flush=True)
-    out_lines = []
-    for bi in range(len(splits)):
-        out_lines.extend(out_by_batch[bi])
-    batches = len(splits)
-
-    dims = len(json.loads(out_lines[0])["embedding"]) if out_lines else 0
+    # Progressive checkpointing: append each completed batch to the output
+    # file immediately, so a killed process loses at most one batch.
+    # (Order doesn't matter: the Rust stage joins by chunk_id.)
     tmp = out_path + ".tmp"
-    with open(tmp, "w") as f:
-        f.write("\n".join(out_lines) + ("\n" if out_lines else ""))
+    # Resume: if a partial .tmp exists, skip already-done chunk_ids.
+    done_ids = set()
+    if os.path.exists(tmp):
+        with open(tmp) as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        done_ids.add(json.loads(line)["chunk_id"])
+                    except Exception:
+                        pass
+        print(f"[nv_embed] resuming: {len(done_ids)} chunks already done", file=sys.stderr, flush=True)
+    # Filter splits to only those with unfinished chunks.
+    pending = []
+    for bi, batch in enumerate(splits):
+        remaining = [b for b in batch if b["chunk_id"] not in done_ids]
+        if remaining:
+            pending.append((bi, remaining))
+    print(f"[nv_embed] {len(pending)}/{len(splits)} batches pending", file=sys.stderr, flush=True)
+    with open(tmp, "a") as out_f:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            completed = 0
+            for bi, lines, retries in ex.map(embed_one, pending):
+                for line in lines:
+                    out_f.write(line + "\n")
+                out_f.flush()
+                total_retries += retries
+                completed += 1
+                if completed % 50 == 0:
+                    print(f"[nv_embed] {completed}/{len(pending)} batches", file=sys.stderr, flush=True)
+    # All done: atomic rename to final path.
     os.replace(tmp, out_path)
+    # Count final lines for the model info.
+    out_lines = []
+    with open(out_path) as f:
+        for line in f:
+            if line.strip():
+                out_lines.append(line.strip())
+    batches = len(splits)
+    dims = len(json.loads(out_lines[0])["embedding"]) if out_lines else 0
     with open(model_path, "w") as f:
         json.dump(
             {

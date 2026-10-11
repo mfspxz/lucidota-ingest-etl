@@ -91,6 +91,7 @@ fn main() {
             script: embed_script.clone(),
             model: model.clone(),
             enabled: !no_embed,
+            embeddings_file: arg(&args, "--embeddings-file").map(PathBuf::from),
         })
         .add(GraphStage)
         .add(ValidateStage {

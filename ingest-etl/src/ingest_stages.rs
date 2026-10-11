@@ -626,6 +626,10 @@ pub struct EmbedStage {
     pub script: PathBuf,
     pub model: String,
     pub enabled: bool,
+    /// If Some, skip the glue and read pre-computed embeddings from this
+    /// JSONL file (chunk_id, embedding, model, model_version per line).
+    /// Resume path for orphaned glue outputs. Recorded in run-params.
+    pub embeddings_file: Option<PathBuf>,
 }
 
 impl Stage for EmbedStage {
@@ -681,24 +685,33 @@ impl Stage for EmbedStage {
                 .map_err(|e| StageError::Failed("embed".into(), format!("write input: {e}")))?;
         }
         let t0 = std::time::Instant::now();
-        let status = Command::new("python3")
-            .arg(&self.script)
-            .arg(&in_path)
-            .arg(&out_path)
-            .arg(&model_path)
-            .arg(&self.model)
-            .status()
-            .map_err(|e| StageError::Failed("embed".into(), format!("spawn glue: {e}")))?;
-        if !status.success() {
-            return Err(StageError::Failed(
-                "embed".into(),
-                format!("glue exited {status} (see stderr); retry trail in run log"),
-            ));
-        }
+        // Resume path: if a pre-computed embeddings file was supplied, skip
+        // the glue entirely and read it directly.
+        let out_text = if let Some(ref ef) = self.embeddings_file {
+            fs::read_to_string(ef).map_err(|e| {
+                StageError::Failed("embed".into(), format!("read embeddings_file: {e}"))
+            })?
+        } else {
+            let status = Command::new("python3")
+                .arg(&self.script)
+                .arg(&in_path)
+                .arg(&out_path)
+                .arg(&model_path)
+                .arg(&self.model)
+                .status()
+                .map_err(|e| StageError::Failed("embed".into(), format!("spawn glue: {e}")))?;
+            if !status.success() {
+                return Err(StageError::Failed(
+                    "embed".into(),
+                    format!("glue exited {status} (see stderr); retry trail in run log"),
+                ));
+            }
+            fs::read_to_string(&out_path).map_err(|e| {
+                StageError::Failed("embed".into(), format!("read output: {e}"))
+            })?
+        };
         // Join embeddings back by chunk_id. Fail closed on any miss.
         let mut emb: BTreeMap<String, (Vec<f64>, String, String)> = BTreeMap::new();
-        let out_text = fs::read_to_string(&out_path)
-            .map_err(|e| StageError::Failed("embed".into(), format!("read output: {e}")))?;
         for line in out_text.lines() {
             if line.trim().is_empty() {
                 continue;
@@ -968,7 +981,9 @@ pub struct LoadStage {
 }
 
 fn write_chained_jsonl(path: &Path, items: &[(String, Value)]) -> std::io::Result<usize> {
-    let mut out = String::new();
+    use std::io::{BufWriter, Write};
+    let f = fs::File::create(path)?;
+    let mut out = BufWriter::with_capacity(1 << 20, f);
     let mut prev = "GENESIS".to_string();
     for (i, (rid, payload)) in items.iter().enumerate() {
         let canonical = serde_json::to_string(payload).unwrap_or_default();
@@ -977,11 +992,11 @@ fn write_chained_jsonl(path: &Path, items: &[(String, Value)]) -> std::io::Resul
             "seq": i, "prev_hash": prev, "record_id": rid,
             "payload": payload, "line_hash": line_hash,
         });
-        out.push_str(&serde_json::to_string(&line).unwrap_or_default());
-        out.push('\n');
+        out.write_all(serde_json::to_string(&line).unwrap_or_default().as_bytes())?;
+        out.write_all(b"\n")?;
         prev = line_hash;
     }
-    fs::write(path, out)?;
+    out.flush()?;
     Ok(items.len())
 }
 
