@@ -1,0 +1,9 @@
+[package]
+name = "ingest-core"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal ingest-core shim for the etl-scaffold workspace: the shared content-addressing primitive (blake2b-256) used by krx-etl. Self-contained so the compute repo builds standalone; mirrors krx_core::receipt::content_hash from krampus-express."
+
+[dependencies]
+blake2 = { workspace = true }
+digest = { workspace = true }
