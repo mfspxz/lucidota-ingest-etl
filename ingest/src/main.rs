@@ -87,13 +87,15 @@ fn main() {
             size: CHUNK_SIZE,
             overlap: CHUNK_OVERLAP,
         })
+        // Embed AFTER Graph: GraphStage clones records; doing it before
+        // embeddings are attached keeps peak memory low on large corpora.
+        .add(GraphStage)
         .add(EmbedStage {
             script: embed_script.clone(),
             model: model.clone(),
             enabled: !no_embed,
             embeddings_file: arg(&args, "--embeddings-file").map(PathBuf::from),
         })
-        .add(GraphStage)
         .add(ValidateStage {
             embed_enabled: !no_embed,
         })
