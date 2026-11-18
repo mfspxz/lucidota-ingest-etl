@@ -61,7 +61,7 @@ def call_with_retries(url, payload):
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             req = authed_request(url, payload)
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            with urllib.request.urlopen(req, timeout=300) as resp:
                 return read_json_response(resp), trail
         except urllib.error.HTTPError as e:
             body = e.read(4096).decode("utf-8", "replace")[:400]
