@@ -7,6 +7,7 @@ members = [
     "organelle-contracts",
     "organelle-core-adapter",
     "nv-embed",
+    "phase-a-proof",
 ]
 
 [workspace.dependencies]

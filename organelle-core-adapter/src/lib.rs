@@ -110,7 +110,17 @@ impl CoreAdapter {
             contracts: vec![Contract {
                 op: OP_EXECUTE.to_string(),
                 description: "Run the wrapped unit's execute() once.".to_string(),
-                input_schema: serde_json::json!({"type": ["object", "array"]}),
+                // No single JSON type is honest here: the adapter
+                // accepts a bare value (single-input units, e.g. a
+                // Text string), an object (contract structs), or an
+                // array (multi-input units). The manifest checker
+                // accepts only a single type string, so the adapter
+                // declares no type rather than a false one. (Found by
+                // the Phase A proof: {"type": ["object","array"]}
+                // failed validate_manifest_json with "unknown JSON
+                // type" — the checker takes t.as_str(), and an array
+                // is not a string.)
+                input_schema: serde_json::json!({}),
                 mutation_class: Some(mc),
                 required_capability: required_capability.clone(),
             }],
