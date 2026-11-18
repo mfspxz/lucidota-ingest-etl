@@ -1,0 +1,669 @@
+//! Batch-embed chunk texts via NVIDIA NIM (OpenAI-compatible /v1/embeddings).
+//!
+//! Rust port of `bin/nv_embed.py` (Phase E of the integration programme,
+//! under Zack's 100% Rust order, 2026-11-18). Same CLI, same `.tmp`
+//! resume format, same output / model.json / rejects formats — a run
+//! started by the Python client resumes byte-compatibly under this
+//! binary and vice versa.
+//!
+//! CLI: `nv-embed <in.jsonl> <out.jsonl> <model.json> [model] [batch]
+//! [input_type]` — model defaults to `auto` (probe /v1/models),
+//! batch defaults to 24, input_type defaults to `passage`.
+//! Workers: `NV_EMBED_WORKERS` (default 6).
+//!
+//! Auth: the NVIDIA key never touches this process. A surrogate token
+//! (`hsurr:*`) is fetched per attempt from authd over its Unix socket
+//! (`/run/hatch/auth/authd.sock`, `$JARVIS_AUTHD_SOCK` override) and
+//! placed as a Bearer header; Sentinel replaces it with the real
+//! credential on approved egress. Same mechanism as the Python
+//! `dynamic_credentials` helper — ported, not reimplemented.
+//!
+//! Fail-closed: any batch that exhausts retries exits nonzero with NO
+//! output file (the `.tmp` checkpoint keeps completed batches for the
+//! next resume). HTTP 422 (content safety) is deterministic per input:
+//! the batch is bisected recursively, offending singles are recorded
+//! to `<out>.rejected.jsonl` and never resubmitted.
+
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use thiserror::Error;
+
+const HOST: &str = "integrate.api.nvidia.com";
+const BASE: &str = "https://integrate.api.nvidia.com";
+const CRED: &str = "custom.nvidia-nim";
+const PACE_SECONDS: u64 = 1;
+const MAX_ATTEMPTS: u32 = 6;
+const HTTP_TIMEOUT_SECS: u64 = 300;
+const MODELS_TIMEOUT_SECS: u64 = 60;
+const AUTHD_SOCKET_DEFAULT: &str = "/run/hatch/auth/authd.sock";
+const SURROGATE_PATH: &str = "/v1/credentials/surrogate";
+
+#[derive(Debug, Error)]
+enum EmbedError {
+    #[error("HTTP {code} after {attempts} attempts: {body}")]
+    HttpAfterRetries {
+        code: u16,
+        attempts: u32,
+        body: String,
+    },
+    // NOTE: field is named `detail`, not `source` — thiserror treats a
+    // field named `source` as the error source, and String is not an Error.
+    #[error("failed after {attempts} attempts: {detail}")]
+    TransportAfterRetries { attempts: u32, detail: String },
+    #[error("HTTP 422 content safety screening: {0}")]
+    ContentRejected(String),
+    #[error("authd surrogate error: {0}")]
+    Surrogate(String),
+    #[error("bad response: {0}")]
+    BadResponse(String),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Item {
+    chunk_id: String,
+    text: String,
+}
+
+#[derive(Debug, Serialize)]
+struct Reject {
+    chunk_id: String,
+    reason: String,
+    model: String,
+}
+
+// ---------------------------------------------------------------------------
+// Surrogate auth (port of dynamic_credentials.py)
+// ---------------------------------------------------------------------------
+
+/// Fetch the `hsurr:*` surrogate + its placement for `custom.nvidia-nim`.
+fn fetch_surrogate() -> Result<(String, Value), EmbedError> {
+    let socket_path =
+        env::var("JARVIS_AUTHD_SOCK").unwrap_or_else(|_| AUTHD_SOCKET_DEFAULT.to_string());
+    let body = json!({ "name": CRED }).to_string();
+    let request = format!(
+        "POST {SURROGATE_PATH} HTTP/1.1\r\nHost: authd.local\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let mut conn = UnixStream::connect(&socket_path)
+        .map_err(|e| EmbedError::Surrogate(format!("connect {socket_path}: {e}")))?;
+    conn.set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| EmbedError::Surrogate(format!("socket timeout: {e}")))?;
+    conn.write_all(request.as_bytes())
+        .map_err(|e| EmbedError::Surrogate(format!("socket write: {e}")))?;
+    let mut raw = Vec::new();
+    conn.read_to_end(&mut raw)
+        .map_err(|e| EmbedError::Surrogate(format!("socket read: {e}")))?;
+    let text = String::from_utf8_lossy(&raw);
+    let (_head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| EmbedError::Surrogate("authd returned a malformed HTTP response".into()))?;
+    let status_line = text.lines().next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| EmbedError::Surrogate(format!("malformed status: {status_line}")))?;
+    if status != 200 {
+        return Err(EmbedError::Surrogate(format!(
+            "authd {SURROGATE_PATH} returned HTTP {status}: {}",
+            body.trim()
+        )));
+    }
+    let payload: Value = serde_json::from_str(body)
+        .map_err(|_| EmbedError::Surrogate("authd surrogate response was not JSON".into()))?;
+    for entry in payload
+        .get("credentials")
+        .and_then(|c| c.as_array())
+        .cloned()
+        .unwrap_or_default()
+    {
+        if entry.get("name").and_then(|n| n.as_str()) != Some("access_token") {
+            continue;
+        }
+        let surrogate = entry
+            .get("surrogate")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !surrogate.starts_with("hsurr:") {
+            return Err(EmbedError::Surrogate(format!(
+                "authd returned a non-surrogate value for {CRED}:access_token"
+            )));
+        }
+        let placement = entry.get("placement").cloned().unwrap_or(Value::Null);
+        return Ok((surrogate, placement));
+    }
+    Err(EmbedError::Surrogate(format!(
+        "missing access_token surrogate for credential {CRED}"
+    )))
+}
+
+/// Apply the surrogate to a request builder per its placement.
+fn authed(
+    client: &Client,
+    method: &str,
+    url: &str,
+) -> Result<reqwest::blocking::RequestBuilder, EmbedError> {
+    if !url.contains(HOST) {
+        return Err(EmbedError::Surrogate(format!(
+            "refusing authenticated request to non-allowlisted host in {url}"
+        )));
+    }
+    let (surrogate, placement) = fetch_surrogate()?;
+    let mut req = match method {
+        "GET" => client.get(url),
+        _ => client.post(url),
+    };
+    if placement.as_str() == Some("bearer_header") {
+        req = req.header("Authorization", format!("Bearer {surrogate}"));
+    } else if let Some(header) = placement
+        .get("custom_header")
+        .and_then(|h| h.as_str())
+    {
+        req = req.header(header, surrogate);
+    } else {
+        return Err(EmbedError::Surrogate(format!(
+            "unsupported credential placement: {placement}"
+        )));
+    }
+    Ok(req)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP with retries (port of call_with_retries)
+// ---------------------------------------------------------------------------
+
+/// POST with exponential backoff. Returns (parsed JSON, failed attempts).
+/// 422 raises ContentRejected immediately (never retried, never counted).
+fn call_with_retries(
+    client: &Client,
+    url: &str,
+    payload: &Value,
+) -> Result<(Value, u32), EmbedError> {
+    let mut failed_attempts = 0u32;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let req = authed(client, "POST", url)?
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .json(payload)
+            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS));
+        match req.send() {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    let body: Value = resp.json().map_err(|e| {
+                        EmbedError::BadResponse(format!("provider response was not valid JSON: {e}"))
+                    })?;
+                    return Ok((body, failed_attempts));
+                }
+                let code = status.as_u16();
+                let body_text = resp
+                    .text()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(400)
+                    .collect::<String>();
+                eprintln!("[nv_embed] attempt {attempt}: HTTP {code}");
+                failed_attempts += 1;
+                if code == 422 {
+                    // Content safety: deterministic per input. The caller
+                    // bisects; this attempt is NOT counted as a retry
+                    // (the Python discards the trail on the 422 path).
+                    return Err(EmbedError::ContentRejected(body_text));
+                }
+                if matches!(code, 401 | 429 | 500 | 502 | 503 | 504) && attempt < MAX_ATTEMPTS {
+                    thread::sleep(Duration::from_secs((1 << attempt).min(60)));
+                    continue;
+                }
+                return Err(EmbedError::HttpAfterRetries {
+                    code,
+                    attempts: attempt,
+                    body: body_text,
+                });
+            }
+            Err(e) => {
+                eprintln!("[nv_embed] attempt {attempt}: {e}");
+                failed_attempts += 1;
+                if attempt < MAX_ATTEMPTS {
+                    thread::sleep(Duration::from_secs((1 << attempt).min(60)));
+                    continue;
+                }
+                return Err(EmbedError::TransportAfterRetries {
+                    attempts: attempt,
+                    detail: e.to_string(),
+                });
+            }
+        }
+    }
+    unreachable!("loop always returns or errors")
+}
+
+/// Probe embedding candidates with a real /v1/embeddings call; the model
+/// list alone does not prove an account can serve a function.
+fn pick_model(client: &Client) -> Result<String, EmbedError> {
+    let req = authed(client, "GET", &format!("{BASE}/v1/models"))?
+        .timeout(Duration::from_secs(MODELS_TIMEOUT_SECS));
+    let resp = req.send().map_err(|e| {
+        EmbedError::TransportAfterRetries {
+            attempts: 1,
+            detail: e.to_string(),
+        }
+    })?;
+    if !resp.status().is_success() {
+        return Err(EmbedError::HttpAfterRetries {
+            code: resp.status().as_u16(),
+            attempts: 1,
+            body: resp.text().unwrap_or_default().chars().take(400).collect(),
+        });
+    }
+    let models: Value = resp
+        .json()
+        .map_err(|e| EmbedError::BadResponse(format!("models response not JSON: {e}")))?;
+    let mut ids: Vec<String> = models
+        .get("data")
+        .and_then(|d| d.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|m| m.get("id")?.as_str().map(|s| s.to_string()))
+        .filter(|id| id.to_lowercase().contains("embed"))
+        .collect();
+    ids.sort();
+    let mut prefer: Vec<String> = ids
+        .iter()
+        .filter(|i| i.contains("nemotron-3-embed"))
+        .cloned()
+        .collect();
+    prefer.extend(ids.iter().filter(|i| !i.contains("nemotron-3-embed")).cloned());
+    for cand in prefer {
+        let payload = json!({
+            "model": cand,
+            "input": ["probe"],
+            "encoding_format": "float",
+            "input_type": "query",
+        });
+        match call_with_retries(client, &format!("{BASE}/v1/embeddings"), &payload) {
+            Ok((resp, _)) => {
+                let dims = resp["data"][0]["embedding"]
+                    .as_array()
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                eprintln!("[nv_embed] auto-picked servable model: {cand} dims={dims}");
+                return Ok(cand);
+            }
+            Err(e) => eprintln!("[nv_embed] candidate {cand} not servable: {e}"),
+        }
+    }
+    Err(EmbedError::BadResponse(
+        "no servable embedding model found".into(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Batch embedding with 422 bisection (port of embed_texts)
+// ---------------------------------------------------------------------------
+
+struct Embedder {
+    // Owned clone: reqwest::Client is Arc-backed, cheap to clone, and
+    // 'static so worker threads can hold it.
+    client: Client,
+    model: String,
+    request_params: Value,
+}
+
+impl Embedder {
+    /// Embed one batch. On HTTP 422, bisect recursively until the
+    /// offending text(s) are isolated; singles that 422 are rejected
+    /// (recorded, not embedded) and the rest still embeds.
+    /// Returns (output lines, rejects, failed attempts).
+    fn embed_texts(
+        &self,
+        batch: &[Item],
+    ) -> Result<(Vec<String>, Vec<Reject>, u32), EmbedError> {
+        let texts: Vec<String> = batch
+            .iter()
+            .map(|b| {
+                if b.text.trim().is_empty() {
+                    " ".to_string()
+                } else {
+                    b.text.clone()
+                }
+            })
+            .collect();
+        let mut payload = self.request_params.clone();
+        payload["input"] = json!(texts);
+        match call_with_retries(&self.client, &format!("{BASE}/v1/embeddings"), &payload) {
+            Ok((r, trail)) => return self.lines_for(batch, &r, trail),
+            Err(EmbedError::ContentRejected(e)) => {
+                if batch.len() == 1 {
+                    return Ok((
+                        vec![],
+                        vec![Reject {
+                            chunk_id: batch[0].chunk_id.clone(),
+                            reason: format!("HTTP 422 content safety screening: {e}"),
+                            model: self.model.clone(),
+                        }],
+                        0,
+                    ));
+                }
+                let mid = batch.len() / 2;
+                let (l1, r1, t1) = self.embed_texts(&batch[..mid])?;
+                let (l2, r2, t2) = self.embed_texts(&batch[mid..])?;
+                let mut lines = l1;
+                lines.extend(l2);
+                let mut rejects = r1;
+                rejects.extend(r2);
+                return Ok((lines, rejects, t1 + t2));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    fn lines_for(
+        &self,
+        batch: &[Item],
+        resp: &Value,
+        retries: u32,
+    ) -> Result<(Vec<String>, Vec<Reject>, u32), EmbedError> {
+        let data_owned = resp
+            .get("data")
+            .and_then(|d| d.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut data: Vec<&Value> = data_owned.iter().collect();
+        data.sort_by_key(|d| d.get("index").and_then(|i| i.as_u64()).unwrap_or(0));
+        if data.len() != batch.len() {
+            return Err(EmbedError::BadResponse(format!(
+                "batch returned {} embeddings for {} inputs",
+                data.len(),
+                batch.len()
+            )));
+        }
+        let returned_model = resp
+            .get("model")
+            .and_then(|m| m.as_str())
+            .unwrap_or(&self.model)
+            .to_string();
+        let mut lines = Vec::with_capacity(batch.len());
+        for (b, d) in batch.iter().zip(data) {
+            lines.push(
+                json!({
+                    "chunk_id": b.chunk_id,
+                    "embedding": d["embedding"],
+                    "model": returned_model,
+                    "model_version": returned_model,
+                })
+                .to_string(),
+            );
+        }
+        thread::sleep(Duration::from_secs(PACE_SECONDS));
+        Ok((lines, vec![], retries))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main: resume, thread pool, checkpointing, model.json
+// ---------------------------------------------------------------------------
+
+struct BatchResult {
+    lines: Vec<String>,
+    rejects: Vec<Reject>,
+    retries: u32,
+}
+
+fn load_done_ids(path: &Path) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    if let Ok(text) = fs::read_to_string(path) {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                if let Some(id) = v.get("chunk_id").and_then(|c| c.as_str()) {
+                    ids.insert(id.to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn run() -> Result<(), EmbedError> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 4 {
+        eprintln!(
+            "usage: nv-embed <in.jsonl> <out.jsonl> <model.json> [model] [batch] [input_type]"
+        );
+        std::process::exit(2);
+    }
+    let in_path = args[1].clone();
+    let out_path = args[2].clone();
+    let model_path = args[3].clone();
+    let model_arg = args.get(4).cloned().unwrap_or_else(|| "auto".to_string());
+    let batch_size: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(24);
+    let input_type = args.get(6).cloned().unwrap_or_else(|| "passage".to_string());
+    let workers: usize = env::var("NV_EMBED_WORKERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6)
+        .max(1);
+
+    let client = Client::builder()
+        .build()
+        .map_err(|e| EmbedError::BadResponse(format!("http client build: {e}")))?;
+    let model = if model_arg == "auto" {
+        pick_model(&client)?
+    } else {
+        model_arg
+    };
+    eprintln!("[nv_embed] model={model} batch_size={batch_size}");
+
+    let mut items: Vec<Item> = Vec::new();
+    for line in fs::read_to_string(&in_path)?.lines() {
+        let line = line.trim();
+        if !line.is_empty() {
+            items.push(serde_json::from_str(line)?);
+        }
+    }
+    let request_params = json!({
+        "model": model,
+        "encoding_format": "float",
+        "input_type": input_type,
+    });
+    let splits: Vec<Vec<Item>> = items.chunks(batch_size).map(|c| c.to_vec()).collect();
+
+    let tmp_path = format!("{out_path}.tmp");
+    let rejects_path = format!("{out_path}.rejected.jsonl");
+    let mut done_ids = load_done_ids(Path::new(&tmp_path));
+    if !done_ids.is_empty() {
+        eprintln!(
+            "[nv_embed] resuming: {} chunks already done",
+            done_ids.len()
+        );
+    }
+    // Already-rejected chunk_ids are never resubmitted.
+    done_ids.extend(load_done_ids(Path::new(&rejects_path)));
+
+    let mut pending: Vec<(usize, Vec<Item>)> = Vec::new();
+    for (bi, batch) in splits.iter().enumerate() {
+        let remaining: Vec<Item> = batch
+            .iter()
+            .filter(|b| !done_ids.contains(&b.chunk_id))
+            .cloned()
+            .collect();
+        if !remaining.is_empty() {
+            pending.push((bi, remaining));
+        }
+    }
+    let total_batches = splits.len();
+    eprintln!(
+        "[nv_embed] {}/{} batches pending",
+        pending.len(),
+        total_batches
+    );
+
+    // Thread pool: N workers pull batches from a shared queue; the main
+    // thread appends each completed batch to .tmp immediately
+    // (progressive checkpointing: a killed process loses at most one
+    // batch). Order does not matter: the loader joins by chunk_id.
+    let queue: Arc<Mutex<VecDeque<(usize, Vec<Item>)>>> =
+        Arc::new(Mutex::new(pending.into_iter().collect()));
+    let (tx, rx) = mpsc::channel::<Result<BatchResult, EmbedError>>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let embedder = Arc::new(Embedder {
+        client: client.clone(),
+        model: model.clone(),
+        request_params: request_params.clone(),
+    });
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let queue = Arc::clone(&queue);
+        let tx = tx.clone();
+        let stop = Arc::clone(&stop);
+        let embedder = Arc::clone(&embedder);
+        handles.push(thread::spawn(move || loop {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let job = queue.lock().unwrap().pop_front();
+            let Some((_bi, batch)) = job else { return };
+            let result = embedder
+                .embed_texts(&batch)
+                .map(|(lines, rejects, retries)| BatchResult {
+                    lines,
+                    rejects,
+                    retries,
+                });
+            let fatal = result.is_err();
+            if tx.send(result).is_err() {
+                return;
+            }
+            if fatal {
+                stop.store(true, Ordering::SeqCst);
+                return;
+            }
+        }));
+    }
+    drop(tx);
+
+    let mut out_f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&tmp_path)?;
+    let mut rej_f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&rejects_path)?;
+    let mut total_retries = 0u32;
+    let mut total_rejects = 0usize;
+    let mut completed = 0usize;
+    let mut first_error: Option<EmbedError> = None;
+    // Receive one result per pending batch; on a fatal error the
+    // workers stop early and the channel closes when all senders drop.
+    let initial_pending = splits
+        .iter()
+        .filter(|b| b.iter().any(|i| !done_ids.contains(&i.chunk_id)))
+        .count();
+    let mut received = 0usize;
+    for result in rx {
+        received += 1;
+        match result {
+            Ok(r) => {
+                for line in &r.lines {
+                    writeln!(out_f, "{line}")?;
+                }
+                out_f.flush()?;
+                for rej in &r.rejects {
+                    writeln!(rej_f, "{}", serde_json::to_string(rej)?)?;
+                }
+                rej_f.flush()?;
+                total_retries += r.retries;
+                total_rejects += r.rejects.len();
+                completed += 1;
+                if completed % 50 == 0 {
+                    eprintln!(
+                        "[nv_embed] {completed}/{initial_pending} batches rejects={total_rejects}"
+                    );
+                }
+            }
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+        }
+        if received >= initial_pending {
+            break;
+        }
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    drop(out_f);
+    drop(rej_f);
+    if let Some(e) = first_error {
+        // Fail-closed: no rename, no model.json. The .tmp keeps every
+        // completed batch for the next resume.
+        return Err(e);
+    }
+    // All done: atomic rename to final path.
+    fs::rename(&tmp_path, &out_path)?;
+    let out_text = fs::read_to_string(&out_path)?;
+    let out_lines: Vec<&str> = out_text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let dims = out_lines
+        .first()
+        .and_then(|l| serde_json::from_str::<Value>(l).ok())
+        .and_then(|v| v.get("embedding")?.as_array().map(|a| a.len()))
+        .unwrap_or(0);
+    let model_info = json!({
+        "model": model,
+        "model_version": model,
+        "dims": dims,
+        "texts": items.len(),
+        "batches": total_batches,
+        "batch_size": batch_size,
+        "pace_seconds": PACE_SECONDS,
+        "retries": total_retries,
+        "rejected": total_rejects,
+        "request_params": request_params,
+    });
+    fs::write(&model_path, serde_json::to_string_pretty(&model_info)? + "\n")?;
+    eprintln!(
+        "[nv_embed] done: texts={} batches={} dims={} retries={} rejects={}",
+        items.len(),
+        total_batches,
+        dims,
+        total_retries,
+        total_rejects
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("[nv_embed] FATAL: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

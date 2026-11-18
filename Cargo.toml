@@ -6,6 +6,7 @@ members = [
     "ingest",
     "organelle-contracts",
     "organelle-core-adapter",
+    "nv-embed",
 ]
 
 [workspace.dependencies]
