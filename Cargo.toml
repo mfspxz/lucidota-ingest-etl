@@ -4,6 +4,8 @@ members = [
     "ingest-etl",
     "ingest-core",
     "ingest",
+    "organelle-contracts",
+    "organelle-core-adapter",
 ]
 
 [workspace.dependencies]

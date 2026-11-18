@@ -1,0 +1,11 @@
+[package]
+name = "organelle-core-adapter"
+version = "0.1.0"
+edition = "2021"
+description = "Adapts organelle-core units to the organelle-host protocol (integration programme §2)"
+
+[dependencies]
+organelle-core = { path = "../../organelle/core" }
+organelle-host = { path = "../../organelles/crates/organelle-host" }
+organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
+serde_json = { workspace = true }
