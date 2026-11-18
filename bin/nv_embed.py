@@ -84,7 +84,8 @@ def pick_model():
     )
     prefer = [i for i in ids if "nemotron-3-embed" in i] + [i for i in ids if "nemotron-3-embed" not in i]
     for cand in prefer:
-        payload = {"model": cand, "input": ["probe"], "encoding_format": "float"}
+        payload = {"model": cand, "input": ["probe"], "encoding_format": "float",
+                   "input_type": "query"}
         try:
             resp, _ = call_with_retries(f"{BASE}/v1/embeddings", payload)
             dims = len(resp["data"][0]["embedding"])
@@ -99,6 +100,9 @@ def main():
     in_path, out_path, model_path = sys.argv[1], sys.argv[2], sys.argv[3]
     model_arg = sys.argv[4] if len(sys.argv) > 4 else "auto"
     batch_size = int(sys.argv[5]) if len(sys.argv) > 5 else 24
+    # 2026-10-29: nemotron-3.5 asymmetric embed models REQUIRE input_type
+    # (HTTP 400 without it). Archive chunks are documents -> "passage";
+    # retrieval-time queries use "query". Passed as optional 6th arg.
     # Measured 2026-10-11 on real chunks (nvidia/nemotron-3-embed-1b, batch=24):
     # 1w=4.1/s, 2w=5.6/s, 4w=10.1/s, 6w=16.1/s, 8w=10.9/s. 6 is the sweet spot.
     workers = int(os.environ.get("NV_EMBED_WORKERS", "6"))
@@ -113,7 +117,9 @@ def main():
             if line:
                 items.append(json.loads(line))
 
-    request_params = {"model": model, "encoding_format": "float"}
+    input_type = sys.argv[6] if len(sys.argv) > 6 else "passage"
+    request_params = {"model": model, "encoding_format": "float",
+                      "input_type": input_type}
     # Split into batches, then embed batches with a small worker pool.
     # (Measured 2026-10-11: batch=24 @ ~8 texts/s single-thread; large
     # batches collapse super-linearly, e.g. 48 -> 1.3 texts/s.)
