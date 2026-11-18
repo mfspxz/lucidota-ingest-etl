@@ -1,0 +1,14 @@
+[package]
+name = "merge-embeddings"
+version = "0.1.0"
+edition = "2021"
+description = "Merge embeddings into chained chunks.jsonl via offset index (Rust port of bin/merge_embeddings.py; Phase E, 100% Rust)"
+
+[[bin]]
+name = "merge-embeddings"
+path = "src/main.rs"
+
+[dependencies]
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+filetime = { workspace = true }
