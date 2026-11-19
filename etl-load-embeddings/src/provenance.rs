@@ -93,15 +93,17 @@ pub enum ProvenanceError {
     ModelFileCorruption(String),
     #[error("io error: {0} Fix: check the file path exists and is readable, then re-run the loader")]
     Io(String),
+    #[error("arrow interchange: {0}")]
+    Arrow(#[from] etl_arrow::EtlArrowError),
     #[error("bounded read: {0}")]
     BoundedRead(#[from] BoundedReadError),
 }
 
 impl ProvenanceError {
     /// Concrete next action for the user (B3). Every variant carries
-    /// one. `BoundedRead` delegates to the inner
-    /// [`BoundedReadError::suggestion`] — its Display already carries
-    /// the inner `Fix: ...`, so no second Fix line is appended here.
+    /// one. `BoundedRead` and `Arrow` delegate to the inner
+    /// suggestion — their Display already carries the inner
+    /// `Fix: ...`, so no second Fix line is appended here.
     /// All other variants append the same text to Display as `Fix: ...`.
     pub fn suggestion(&self) -> Option<&'static str> {
         Some(match self {
@@ -110,6 +112,7 @@ impl ProvenanceError {
             ProvenanceError::ModelFileMismatch { .. } => "fix the sidecar model file (embed6_fb_model<N>.json) to match the rows, or delete it and re-run",
             ProvenanceError::ModelFileCorruption(_) => "delete the disagreeing model files (embed6_fb_*_model<N>.json) and re-run the embed step to regenerate them",
             ProvenanceError::Io(_) => "check the file path exists and is readable, then re-run the loader",
+            ProvenanceError::Arrow(e) => return e.suggestion(),
             ProvenanceError::BoundedRead(e) => return e.suggestion(),
         })
     }
@@ -209,7 +212,22 @@ fn keys_of(raw: &str) -> Option<Vec<String>> {
 /// seek to size-1MB, read to end, take the last complete line.
 /// Every line read is capped at `limit` bytes (C2): a single
 /// oversized provider-output line fails cleanly instead of OOMing.
+///
+/// Arrow inputs (`.arrow` / `.arrows`, CHIMNEY 10/10 D6) cannot be
+/// seek-sampled — IPC has no line structure — so they take the
+/// two-pass streaming sampler (`etl_arrow::sample_ipc_row_keys`):
+/// pass 1 counts rows, pass 2 picks rows 0, total/2, total-1. Same
+/// keys out, same `any_has_model` question answered; the JSONL path
+/// below is untouched.
 pub fn sample_row_keys(path: &Path, limit: u64) -> Result<SampledKeys, ProvenanceError> {
+    if etl_arrow::is_arrow_path(path) {
+        let s = etl_arrow::sample_ipc_row_keys(path, etl_arrow::SchemaKind::Embedding, limit)?;
+        return Ok(SampledKeys {
+            first: s.first,
+            middle: s.middle,
+            last: s.last,
+        });
+    }
     let file_str = path.display().to_string();
     let map_err = |e: std::io::Error| ProvenanceError::OutRead {
         file: file_str.clone(),
@@ -752,6 +770,40 @@ mod tests {
     }
 
     #[test]
+    fn arrow_sampler_finds_middle_model() {
+        // D6: the Arrow preflight sampler (two-pass streaming) must
+        // answer the same question as the JSONL seek sampler: 9 rows,
+        // only the middle row (index 4) carries a model.
+        let dir = tmpdir("arrow-sample");
+        let rows: Vec<serde_json::Value> = (0..9)
+            .map(|i| {
+                if i == 4 {
+                    serde_json::json!({"chunk_id": format!("c{i}"), "embedding": [0.1], "model": "mistral-embed"})
+                } else {
+                    serde_json::json!({"chunk_id": format!("c{i}"), "embedding": [0.1]})
+                }
+            })
+            .collect();
+        let batch =
+            etl_arrow::values_to_batch(etl_arrow::SchemaKind::Embedding, &rows).unwrap();
+        let path = dir.join("in.arrow");
+        std::fs::write(
+            &path,
+            etl_arrow::write_ipc_file_bytes(&etl_arrow::embedding_schema(), &[batch]).unwrap(),
+        )
+        .unwrap();
+        let samples = sample_row_keys(&path, DEFAULT_MAX_PROVIDER_BYTES).unwrap();
+        assert!(samples.any_has_model());
+        assert!(!samples.first.as_ref().unwrap().contains(&"model".to_string()));
+        assert!(samples.middle.as_ref().unwrap().contains(&"model".to_string()));
+        assert!(!samples.last.as_ref().unwrap().contains(&"model".to_string()));
+        // And the full preflight resolves to RowField on it.
+        let prov = check_out_provenance(&path, None, None, DEFAULT_MAX_PROVIDER_BYTES).unwrap();
+        assert_eq!(prov, OutModelProvenance::RowField);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn shard_of_parses_names() {
         assert_eq!(shard_of("embed6_fb_out2.jsonl.tmp").as_deref(), Some("2"));
         assert_eq!(
@@ -839,6 +891,11 @@ mod suggestion_tests {
             },
             ProvenanceError::ModelFileCorruption("a vs b".to_string()),
             ProvenanceError::Io("io boom".to_string()),
+            ProvenanceError::Arrow(etl_arrow::EtlArrowError::TooLarge {
+                what: "IPC stream".to_string(),
+                bytes: 2,
+                limit: 1,
+            }),
             ProvenanceError::BoundedRead(BoundedReadError::TooLarge {
                 what: "f.jsonl".to_string(),
                 limit: 1,

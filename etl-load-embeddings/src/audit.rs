@@ -51,12 +51,11 @@ use crate::config::{provider_table, LoadError};
 use crate::dedup::DedupReport;
 use crate::manifest::BoundaryManifest;
 use crate::provenance::ModelFileVerdict;
-use etl_bounded_io::{capped_lines, read_file_capped, DEFAULT_MAX_PROVIDER_BYTES};
+use etl_bounded_io::{read_file_capped, DEFAULT_MAX_PROVIDER_BYTES};
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 /// The authoritative audit SQL (corrected GROUP BY chunk_id, model).
@@ -282,21 +281,24 @@ pub fn audit_mixed_load(
     Ok(out)
 }
 
-/// Stream chunk_ids from a jsonl file (one {"chunk_id"} per line).
-/// Lines are capped at the default bounded-read limit (C2): the audit
-/// has no config, so the constant applies.
+/// Stream chunk_ids from an embedding input file (one `{"chunk_id"}`
+/// per row). Reads through the row source (D6), so `.arrow` /
+/// `.arrows` shard inputs work here too — the mixed audit runs on
+/// manifest loads, and a hand-written manifest may name an Arrow
+/// file. Rows are capped at the default bounded-read limit (C2):
+/// the audit has no config, so the constant applies. An unparseable
+/// row is a manifest error (as before: the audit is not the place
+/// that grades rows — the load loop counts `bad_dims`).
 fn read_chunk_ids(path: &Path) -> Result<Vec<String>, LoadError> {
-    let f = std::fs::File::open(path)?;
-    let reader = BufReader::new(f);
     let mut ids = Vec::new();
-    for line in capped_lines(reader, DEFAULT_MAX_PROVIDER_BYTES, &path.display().to_string()) {
-        let line = line?;
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| {
-            LoadError::Manifest(format!("bad jsonl line in {}: {}", path.display(), e))
+    for row in crate::arrow_rows::embedding_rows(path, DEFAULT_MAX_PROVIDER_BYTES)? {
+        let row = row?;
+        let v: serde_json::Value = row.value.ok_or_else(|| {
+            LoadError::Manifest(format!(
+                "bad row {} in {}: unparseable embedding row",
+                row.line_no,
+                path.display()
+            ))
         })?;
         if let Some(id) = v.get("chunk_id").and_then(|x| x.as_str()) {
             ids.push(id.to_string());

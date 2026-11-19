@@ -1,0 +1,17 @@
+[package]
+name = "etl-arrow"
+version = "0.1.0"
+edition = "2021"
+description = "Arrow (arrow-rs) interchange for the Lucidota system / Krampus Express CHIMNEY pipeline (CHIMNEY 10/10 Wave D, backlog D6 / R3 §3): RecordBatch schemas mirroring the etl-schema contracts (chunk, embedding, filemeta), lossless Value <-> Batch conversion, and bounded Arrow IPC (streaming + file) read/write. The Arrow leg replaces JSONL parsing on the wired path; JSONL stays as the fallback/compat leg."
+
+[dependencies]
+arrow = { workspace = true }
+etl-bounded-io = { path = "../etl-bounded-io" }
+organelle-contracts = { path = "../organelle-contracts" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+etl-schema = { path = "../etl-schema" }
+serde_yaml = { workspace = true }
