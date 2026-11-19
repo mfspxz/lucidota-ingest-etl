@@ -2,16 +2,21 @@
 //!
 //! Usage:
 //!   ingest --corpus <name> --root <path> --out <dir> [--no-embed]
-//!          [--embed-script <path>] [--model <nvidia-model|auto>]
+//!          [--embed-bin <path>] [--model <nvidia-model|auto>]
 //!          [--max-file-bytes N] [--run-id ID]
+//!
+//! Embed binary resolution (when embedding is on): --embed-bin, else
+//! NV_EMBED_BIN, else `nv-embed` on PATH, else `nv-embed` next to this
+//! binary. The embed step spawns the Rust `nv-embed` binary — no
+//! Python anywhere on this path.
 //!
 //! Pipeline: walk -> normalize -> chunk -> embed -> graph -> validate -> load.
 //! Writes <out>/{files,chunks,entities,edges}.jsonl (hash-chained),
 //! run-params.json, manifest.json, run-summary.json.
 
 use ingest_etl::ingest_stages::{
-    ChunkStage, EmbedStage, GraphStage, LoadStage, NormalizeStage, ValidateStage, WalkStage,
-    CHUNK_OVERLAP, CHUNK_SIZE, MAX_FILE_BYTES,
+    resolve_nv_embed_bin, ChunkStage, EmbedStage, GraphStage, LoadStage, NormalizeStage,
+    ValidateStage, WalkStage, CHUNK_OVERLAP, CHUNK_SIZE, MAX_FILE_BYTES,
 };
 use ingest_etl::{Pipeline, RunManifest};
 use serde_json::json;
@@ -51,13 +56,30 @@ fn main() {
         std::process::exit(2);
     }));
     let no_embed = has(&args, "--no-embed");
-    let embed_script = PathBuf::from(
-        arg(&args, "--embed-script").unwrap_or_else(|| {
-            // Default embed script lives in this repo's bin/ (branch-relative
-            // via CARGO_MANIFEST_DIR; never a hardcoded worktree path).
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../bin/nv_embed.py").to_string()
-        }),
-    );
+    // The embed binary is resolved only when embedding is on: a
+    // --no-embed run must not fail for want of nv-embed. An explicit
+    // --embed-bin must be an existing file (same fail-closed rule as
+    // NV_EMBED_BIN); PATH lookup is the no-flag default's job.
+    let embed_bin = if no_embed {
+        PathBuf::new()
+    } else if let Some(p) = arg(&args, "--embed-bin").map(PathBuf::from) {
+        if !p.is_file() {
+            eprintln!(
+                "--embed-bin {} does not exist or is not a file",
+                p.display()
+            );
+            std::process::exit(2);
+        }
+        p
+    } else {
+        match resolve_nv_embed_bin() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("cannot resolve nv-embed binary: {e}");
+                std::process::exit(2);
+            }
+        }
+    };
     let model = arg(&args, "--model").unwrap_or_else(|| "auto".to_string());
     let max_file_bytes: u64 = arg(&args, "--max-file-bytes")
         .and_then(|v| v.parse().ok())
@@ -94,7 +116,7 @@ fn main() {
         // embeddings are attached keeps peak memory low on large corpora.
         .add(GraphStage)
         .add(EmbedStage {
-            script: embed_script.clone(),
+            embed_bin: embed_bin.clone(),
             model: model.clone(),
             enabled: !no_embed,
             embeddings_file: arg(&args, "--embeddings-file").map(PathBuf::from),

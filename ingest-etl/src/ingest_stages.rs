@@ -11,8 +11,9 @@
 //!   raw bytes (`sha256_raw`). Chunk IDs: SHA-256 of content_id + chunk idx.
 //! - Graph extract: hand-rolled deterministic scanners, sorted output.
 //! - Embeddings: pinned model name+version in receipts; same model+input ->
-//!   same vector (provider-side). The embed stage shells to the Python glue
-//!   (credential surrogate); the raw key never enters this process.
+//!   same vector (provider-side). The embed stage spawns the Rust
+//!   `nv-embed` binary (credential surrogate via authd); the raw key
+//!   never enters this process. No Python anywhere on this path.
 //! - Output JSONL: every line hash-chained (prev_hash -> line_hash, SHA-256).
 //!
 //! Wall-clock timestamps appear only in receipts (run manifest), never in
@@ -620,15 +621,80 @@ impl Stage for ChunkStage {
     }
 }
 
-/// Transform: embed chunk texts via the NVIDIA NIM Python glue (subprocess).
-/// The raw credential never enters this process; the glue uses a surrogate.
+/// Resolve the `nv-embed` binary the embed stage spawns.
+///
+/// Branch-agnostic, fail-closed resolution order:
+/// 1. `NV_EMBED_BIN` env var (explicit path; same convention as the
+///    `etl-embed` provider binaries — a set-but-missing path is an
+///    error, never silently skipped).
+/// 2. `nv-embed` on `PATH`.
+/// 3. `nv-embed` next to the current executable (cargo places every
+///    workspace binary in one target dir, so a `cargo build` of the
+///    workspace makes this work with no configuration).
+///
+/// No hardcoded absolute paths: nothing here names a worktree.
+/// Returns Err naming the fix when no binary is found.
+pub fn resolve_nv_embed_bin() -> Result<PathBuf, String> {
+    resolve_nv_embed_bin_from(
+        std::env::var("NV_EMBED_BIN").ok(),
+        std::env::var_os("PATH"),
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|p| p.to_path_buf())),
+    )
+}
+
+/// Pure form of [`resolve_nv_embed_bin`]: inputs injected so tests can
+/// exercise every branch without touching process env.
+fn resolve_nv_embed_bin_from(
+    env_bin: Option<String>,
+    path_var: Option<std::ffi::OsString>,
+    exe_dir: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if let Some(p) = env_bin.filter(|s| !s.trim().is_empty()) {
+        let p = PathBuf::from(&p);
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!(
+            "NV_EMBED_BIN={} does not exist or is not a file; set it to the built nv-embed binary",
+            p.display()
+        ));
+    }
+    if let Some(p) = path_var.and_then(|pv| find_on_path("nv-embed", &pv)) {
+        return Ok(p);
+    }
+    if let Some(dir) = exe_dir {
+        let p = dir.join("nv-embed");
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    Err("no nv-embed binary found: set NV_EMBED_BIN to its path, put nv-embed on PATH, or run `cargo build -p nv-embed` so it sits next to this binary".to_string())
+}
+
+/// `PATH` lookup for `name` (no external `which` dependency).
+fn find_on_path(name: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path_var)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+/// Transform: embed chunk texts via the Rust `nv-embed` binary
+/// (subprocess). The raw credential never enters this process; the
+/// binary fetches a surrogate from authd. No Python anywhere on this
+/// path (CHIMNEY 10/10, W2).
 pub struct EmbedStage {
-    pub script: PathBuf,
+    /// Path to the `nv-embed` binary to spawn. Resolve with
+    /// [`resolve_nv_embed_bin`] (env var / PATH / next-to-exe);
+    /// never a hardcoded worktree path.
+    pub embed_bin: PathBuf,
     pub model: String,
     pub enabled: bool,
-    /// If Some, skip the glue and read pre-computed embeddings from this
-    /// JSONL file (chunk_id, embedding, model, model_version per line).
-    /// Resume path for orphaned glue outputs. Recorded in run-params.
+    /// If Some, skip the embed binary and read pre-computed embeddings
+    /// from this JSONL file (chunk_id, embedding, model, model_version
+    /// per line). Resume path for orphaned embed outputs. Recorded in
+    /// run-params.
     pub embeddings_file: Option<PathBuf>,
 }
 
@@ -686,24 +752,31 @@ impl Stage for EmbedStage {
         }
         let t0 = std::time::Instant::now();
         // Resume path: if a pre-computed embeddings file was supplied, skip
-        // the glue entirely and read it directly.
+        // the embed binary entirely and read it directly.
         let out_text = if let Some(ref ef) = self.embeddings_file {
             fs::read_to_string(ef).map_err(|e| {
                 StageError::Failed("embed".into(), format!("read embeddings_file: {e}"))
             })?
         } else {
-            let status = Command::new("python3")
-                .arg(&self.script)
+            // The nv-embed CLI is a drop-in for the old Python script's:
+            // <in.jsonl> <out.jsonl> <model.json> [model] — same input
+            // format, same output/model.json formats.
+            let status = Command::new(&self.embed_bin)
                 .arg(&in_path)
                 .arg(&out_path)
                 .arg(&model_path)
                 .arg(&self.model)
                 .status()
-                .map_err(|e| StageError::Failed("embed".into(), format!("spawn glue: {e}")))?;
+                .map_err(|e| {
+                    StageError::Failed(
+                        "embed".into(),
+                        format!("spawn nv-embed ({}): {e}", self.embed_bin.display()),
+                    )
+                })?;
             if !status.success() {
                 return Err(StageError::Failed(
                     "embed".into(),
-                    format!("glue exited {status} (see stderr); retry trail in run log"),
+                    format!("nv-embed exited {status} (see stderr); retry trail in run log"),
                 ));
             }
             fs::read_to_string(&out_path).map_err(|e| {
@@ -717,7 +790,7 @@ impl Stage for EmbedStage {
                 continue;
             }
             let v: Value = serde_json::from_str(line)
-                .map_err(|e| StageError::Failed("embed".into(), format!("parse glue output: {e}")))?;
+                .map_err(|e| StageError::Failed("embed".into(), format!("parse nv-embed output: {e}")))?;
             let cid = v["chunk_id"].as_str().unwrap_or("").to_string();
             let vec: Vec<f64> = serde_json::from_value(v["embedding"].clone()).map_err(|e| {
                 StageError::Failed("embed".into(), format!("bad embedding vector: {e}"))
@@ -1096,5 +1169,191 @@ impl Stage for LoadStage {
                 duration_ms: 0,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    // EmbedStage::run writes pid-shared temp files
+    // (/tmp/ingest-embed-<pid>.{in,out}.jsonl), so tests that run the
+    // stage must not run concurrently in this process.
+    static EMBED_SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn chunk_record(chunk_id: &str, rel_path: &str, idx: u64, text: &str) -> Record {
+        Record::new(json!({
+            "kind": "chunk",
+            "chunk_id": chunk_id,
+            "rel_path": rel_path,
+            "chunk_idx": idx,
+            "text": text,
+        }))
+    }
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir()
+            .join(format!("ingest-a2-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Stub nv-embed: honours the real binary's CLI contract
+    /// (`<in.jsonl> <out.jsonl> <model.json> [model]`) with fixed fake
+    /// 3-dim vectors, and records its argv next to itself so the test
+    /// can prove the stage invoked THIS binary — and nothing else.
+    const STUB_NV_EMBED: &str = r#"#!/bin/sh
+# $1=in.jsonl $2=out.jsonl $3=model.json $4=model
+printf '%s\n' "$@" > "$(dirname "$0")/argv.log"
+: > "$2"
+while IFS= read -r line; do
+  cid=$(printf '%s' "$line" | sed -n 's/.*"chunk_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  printf '{"chunk_id":"%s","embedding":[0.1,0.2,0.3],"model":"stub","model_version":"stub"}\n' "$cid" >> "$2"
+done < "$1"
+printf '{"model":"stub","dims":3}\n' > "$3"
+"#;
+
+    #[test]
+    fn embed_stage_spawns_the_configured_binary() {
+        let _guard = EMBED_SPAWN_LOCK.lock().unwrap();
+        let dir = tmp_dir("embed-stub");
+        let stub = dir.join("fake-nv-embed");
+        fs::write(&stub, STUB_NV_EMBED).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let input = vec![
+            chunk_record("c1", "a.md", 0, "hello world"),
+            chunk_record("c2", "a.md", 1, "second chunk"),
+        ];
+        let stage = EmbedStage {
+            embed_bin: stub.clone(),
+            model: "stub-model".to_string(),
+            enabled: true,
+            embeddings_file: None,
+        };
+        let out = stage
+            .run(&input)
+            .expect("embed stage must succeed against the stub binary");
+        assert_eq!(out.records.len(), 2);
+        for r in &out.records {
+            assert_eq!(r.payload["embedding"], json!([0.1, 0.2, 0.3]));
+            assert_eq!(r.payload["embedding_dim"], json!(3));
+            assert_eq!(r.payload["embedding_model"], json!("stub"));
+            assert_eq!(r.payload["embedding_model_version"], json!("stub"));
+        }
+        // The stub ran with the nv-embed CLI contract: in, out, model,
+        // model-name. An interpreter spawn could never produce this log —
+        // the stub is a shell script and the only spawned process.
+        let argv = fs::read_to_string(dir.join("argv.log")).expect("stub argv log");
+        let argv: Vec<&str> = argv.lines().collect();
+        assert_eq!(argv.len(), 4, "stub argv: {argv:?}");
+        assert!(argv[0].ends_with(".in.jsonl"), "argv[0]: {}", argv[0]);
+        assert!(argv[1].ends_with(".out.jsonl"), "argv[1]: {}", argv[1]);
+        assert!(argv[2].ends_with(".model.json"), "argv[2]: {}", argv[2]);
+        assert_eq!(argv[3], "stub-model");
+    }
+
+    #[test]
+    fn embed_stage_fails_closed_when_binary_missing() {
+        let _guard = EMBED_SPAWN_LOCK.lock().unwrap();
+        let dir = tmp_dir("embed-missing");
+        let stage = EmbedStage {
+            embed_bin: dir.join("does-not-exist"),
+            model: "stub-model".to_string(),
+            enabled: true,
+            embeddings_file: None,
+        };
+        let input = vec![chunk_record("c1", "a.md", 0, "hello")];
+        let err = stage.run(&input).unwrap_err();
+        assert!(
+            err.to_string().contains("nv-embed"),
+            "error must name nv-embed: {err}"
+        );
+    }
+
+    #[test]
+    fn no_python_spawn_on_production_path() {
+        // The production embed path is ingest-etl/src/ingest_stages.rs
+        // (the stage) + ingest/src/main.rs (the CLI default). Neither
+        // may spawn the interpreter or reference a .py script. The
+        // needles are built from pieces so the literals never appear in
+        // this file — this test file IS one of the files inspected.
+        let stages_src = include_str!("ingest_stages.rs");
+        let cli_src = include_str!("../../ingest/src/main.rs");
+        let interp = ["py", "thon3"].concat();
+        let script = ["nv_embed", ".py"].concat();
+        let spawn = format!("Command::new(\"{interp}\")");
+        for (name, src) in [
+            ("ingest_stages.rs", stages_src),
+            ("ingest/src/main.rs", cli_src),
+        ] {
+            assert!(!src.contains(&interp), "{name} still mentions {interp}");
+            assert!(!src.contains(&script), "{name} still references {script}");
+            assert!(!src.contains(&spawn), "{name} still spawns {interp}");
+        }
+        // Positive control: the stage really does spawn the configured
+        // binary, and the CLI really does resolve it branch-agnostically.
+        assert!(stages_src.contains("Command::new(&self.embed_bin)"));
+        assert!(cli_src.contains("resolve_nv_embed_bin"));
+    }
+
+    #[test]
+    fn resolve_prefers_env_bin_and_fails_closed_on_missing_env_bin() {
+        let dir = tmp_dir("resolve-env");
+        let bin = dir.join("nv-embed");
+        fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        let empty_path = dir.join("no-such-path-dir");
+        let found = resolve_nv_embed_bin_from(
+            Some(bin.to_string_lossy().into_owned()),
+            Some(std::ffi::OsString::from(&empty_path)),
+            None,
+        )
+        .expect("existing NV_EMBED_BIN must resolve");
+        assert_eq!(found, bin);
+        let err = resolve_nv_embed_bin_from(
+            Some(dir.join("nope").to_string_lossy().into_owned()),
+            Some(std::ffi::OsString::from(&empty_path)),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("NV_EMBED_BIN"), "error must name NV_EMBED_BIN: {err}");
+    }
+
+    #[test]
+    fn resolve_falls_back_to_path_then_exe_dir_then_errors() {
+        let dir = tmp_dir("resolve-path");
+        let empty_path = dir.join("no-such-path-dir");
+        let bindir = dir.join("bin");
+        fs::create_dir(&bindir).unwrap();
+        let bin = bindir.join("nv-embed");
+        fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        // PATH hit.
+        let found = resolve_nv_embed_bin_from(
+            None,
+            Some(std::ffi::OsString::from(&bindir)),
+            None,
+        )
+        .expect("nv-embed on PATH must resolve");
+        assert_eq!(found, bin);
+        // Exe-dir hit.
+        let exedir = dir.join("exedir");
+        fs::create_dir(&exedir).unwrap();
+        fs::write(exedir.join("nv-embed"), "#!/bin/sh\nexit 0\n").unwrap();
+        let found = resolve_nv_embed_bin_from(
+            None,
+            Some(std::ffi::OsString::from(&empty_path)),
+            Some(exedir.clone()),
+        )
+        .expect("nv-embed next to exe must resolve");
+        assert_eq!(found, exedir.join("nv-embed"));
+        // Nothing anywhere: fail closed with the fix named.
+        let err = resolve_nv_embed_bin_from(
+            None,
+            Some(std::ffi::OsString::from(&empty_path)),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("NV_EMBED_BIN"), "error must name the fix: {err}");
     }
 }
