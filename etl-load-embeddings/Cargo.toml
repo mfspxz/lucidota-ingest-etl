@@ -23,6 +23,7 @@ edition = "2021"
 organelle-core = { path = "../../organelle/core" }
 etl-bounded-io = { path = "../etl-bounded-io" }
 etl-scrub = { path = "../etl-scrub" }
+clap = { workspace = true }
 rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

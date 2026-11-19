@@ -1,0 +1,19 @@
+[package]
+name = "chimney"
+version = "0.1.0"
+edition = "2021"
+description = "CHIMNEY: the single consolidated ETL binary — one binary, seven subcommands (ingest, nv-embed, fb-embed, cf-embed, merge-embeddings, etl-load-embeddings, etl-rpm-rs)"
+
+[[bin]]
+name = "chimney"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+ingest = { path = "../ingest" }
+nv-embed = { path = "../nv-embed" }
+fb-embed = { path = "../fb-embed" }
+cf-embed = { path = "../cf-embed" }
+merge-embeddings = { path = "../merge-embeddings" }
+etl-load-embeddings = { path = "../etl-load-embeddings" }
+etl-exchange = { path = "../etl-exchange" }

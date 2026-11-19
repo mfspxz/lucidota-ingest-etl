@@ -1,0 +1,280 @@
+//! `ingest` — deterministic ingest ETL.
+//!
+//! Usage:
+//!   ingest --corpus <name> --root <path> --out <dir> [--no-embed]
+//!          [--embed-bin <path>] [--model <nvidia-model|auto>]
+//!          [--max-file-bytes N] [--run-id ID]
+//!          [--exclude-dir <a,b>] [--embeddings-file <path>]
+//!
+//! Embed binary resolution (when embedding is on): --embed-bin, else
+//! NV_EMBED_BIN, else `nv-embed` on PATH, else `nv-embed` next to this
+//! binary. The embed step spawns the Rust `nv-embed` binary — no
+//! Python anywhere on this path.
+//!
+//! Pipeline: walk -> normalize -> chunk -> embed -> graph -> validate -> load.
+//! Writes <out>/{files,chunks,entities,edges}.jsonl (hash-chained),
+//! run-params.json, manifest.json, run-summary.json.
+//!
+//! This library is the single implementation behind both the `ingest`
+//! shim binary and the `chimney ingest` subcommand: same [`Args`],
+//! same [`run`], so the two invocations cannot drift apart.
+
+use clap::Parser;
+use ingest_etl::ingest_stages::{
+    resolve_nv_embed_bin, ChunkStage, EmbedStage, GraphStage, LoadStage, NormalizeStage,
+    ValidateStage, WalkStage, CHUNK_OVERLAP, CHUNK_SIZE, MAX_FILE_BYTES,
+};
+use ingest_etl::{Pipeline, RunManifest};
+use serde_json::json;
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+/// Deterministic ingest ETL: walk, normalize, chunk, embed, graph-extract,
+/// validate, load. Same input -> same bytes, always.
+#[derive(Debug, Parser)]
+#[command(
+    name = "ingest",
+    version,
+    about,
+    after_help = "Example:\n  ingest --corpus diogenes --root ./corpus --out ./out --no-embed"
+)]
+pub struct Args {
+    /// Corpus name (recorded in receipts and run-params).
+    #[arg(long)]
+    pub corpus: String,
+
+    /// Corpus root directory to walk.
+    #[arg(long)]
+    pub root: PathBuf,
+
+    /// Output directory for files/chunks/entities/edges.jsonl + receipts.
+    #[arg(long)]
+    pub out: PathBuf,
+
+    /// Skip the embed stage entirely.
+    #[arg(long)]
+    pub no_embed: bool,
+
+    /// Path to the nv-embed binary. Default: NV_EMBED_BIN, else
+    /// `nv-embed` on PATH, else `nv-embed` next to this binary.
+    #[arg(long)]
+    pub embed_bin: Option<PathBuf>,
+
+    /// Embedding model name, or `auto` to probe for a servable model.
+    #[arg(long, default_value = "auto")]
+    pub model: String,
+
+    /// Max file bytes ingested per file (larger files are skipped).
+    #[arg(long, default_value_t = MAX_FILE_BYTES)]
+    pub max_file_bytes: u64,
+
+    /// Run id (default: ingest-<corpus>-<UTC timestamp>).
+    #[arg(long)]
+    pub run_id: Option<String>,
+
+    /// Extra directories to exclude from the walk, comma-separated.
+    #[arg(long)]
+    pub exclude_dir: Option<String>,
+
+    /// Pre-computed embeddings file to attach instead of embedding.
+    #[arg(long)]
+    pub embeddings_file: Option<PathBuf>,
+}
+
+pub fn run(args: Args) -> ExitCode {
+    let Args {
+        corpus,
+        root,
+        out,
+        no_embed,
+        embed_bin: embed_bin_arg,
+        model,
+        max_file_bytes,
+        run_id: run_id_arg,
+        exclude_dir,
+        embeddings_file,
+    } = args;
+    // The embed binary is resolved only when embedding is on: a
+    // --no-embed run must not fail for want of nv-embed. An explicit
+    // --embed-bin must be an existing file (same fail-closed rule as
+    // NV_EMBED_BIN); PATH lookup is the no-flag default's job.
+    let embed_bin = if no_embed {
+        PathBuf::new()
+    } else if let Some(p) = embed_bin_arg {
+        if !p.is_file() {
+            eprintln!(
+                "--embed-bin {} does not exist or is not a file",
+                p.display()
+            );
+            return ExitCode::from(2);
+        }
+        p
+    } else {
+        match resolve_nv_embed_bin() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("cannot resolve nv-embed binary: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let run_id = run_id_arg.unwrap_or_else(|| {
+        format!(
+            "ingest-{}-{}",
+            corpus,
+            chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+        )
+    });
+
+    if !root.is_dir() {
+        eprintln!(
+            "root is not a directory: {}",
+            etl_scrub::scrub(&root.display().to_string())
+        );
+        return ExitCode::from(2);
+    }
+
+    let extra_exclude: Vec<String> = exclude_dir
+        .as_deref()
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
+        .unwrap_or_default();
+
+    let t0 = Instant::now();
+    let pipeline = Pipeline::new(&run_id)
+        .add(WalkStage {
+            root: root.clone(),
+            corpus: corpus.clone(),
+            max_file_bytes,
+            extra_exclude: extra_exclude.clone(),
+        })
+        .add(NormalizeStage)
+        .add(ChunkStage {
+            size: CHUNK_SIZE,
+            overlap: CHUNK_OVERLAP,
+        })
+        // Embed AFTER Graph: GraphStage clones records; doing it before
+        // embeddings are attached keeps peak memory low on large corpora.
+        .add(GraphStage)
+        .add(EmbedStage {
+            embed_bin: embed_bin.clone(),
+            model: model.clone(),
+            enabled: !no_embed,
+            embeddings_file,
+        })
+        .add(ValidateStage {
+            embed_enabled: !no_embed,
+        })
+        .add(LoadStage {
+            out_dir: out.clone(),
+        });
+
+    // Genesis: hash of (corpus, root canonical-ish, params) — deterministic
+    // lineage anchor for the first stage.
+    let genesis = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(corpus.as_bytes());
+        h.update(b"\x00");
+        h.update(root.to_string_lossy().as_bytes());
+        h.update(b"\x00");
+        h.update(format!("{CHUNK_SIZE}/{CHUNK_OVERLAP}/{max_file_bytes}").as_bytes());
+        format!("{:x}", h.finalize())
+    };
+
+    let manifest: RunManifest = match pipeline.run(&genesis) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!(
+                "PIPELINE FAILED (fail-closed, no manifest sealed): {}",
+                etl_scrub::scrub(&e.to_string())
+            );
+            return ExitCode::from(1);
+        }
+    };
+    assert!(manifest.verify(), "sealed manifest must verify");
+
+    // manifest.json + run-summary.json — both scrubbed at write time
+    // (CHIMNEY 10/10 C1): run ids, corpus names, and paths are
+    // operator-supplied strings and can carry a secret.
+    fs::write(
+        out.join("manifest.json"),
+        etl_scrub::scrub(&serde_json::to_string_pretty(&manifest).unwrap()).into_owned(),
+    )
+    .expect("write manifest.json");
+
+    let count = |kind: &str| -> usize {
+        manifest
+            .receipts
+            .iter()
+            .find(|r| r.stage_id == "load")
+            .map(|_| count_kind(&out, kind))
+            .unwrap_or(0)
+    };
+
+    // Record corpus-specific exclusions in run-params.json (LoadStage wrote it;
+    // patch it here where the CLI arg is in scope).
+    {
+        let rp = out.join("run-params.json");
+        let mut v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&rp).unwrap()).unwrap();
+        v["extra_exclude_dirs"] = json!(extra_exclude);
+        v["extra_exclude_reason"] = json!(
+            "corpus-specific vendored/third-party dirs excluded from walk; \
+             diogenes 01_REPOS = llama.cpp + claudecode + needle clones (not Zackary's work)"
+        );
+        fs::write(
+            &rp,
+            etl_scrub::scrub(&serde_json::to_string_pretty(&v).unwrap()).into_owned(),
+        )
+        .unwrap();
+    }
+
+    let summary = json!({
+        "run_id": run_id,
+        "corpus": corpus,
+        "root": root.to_string_lossy(),
+        "out": out.to_string_lossy(),
+        "extra_exclude_dirs": extra_exclude,
+        "manifest_id": manifest.manifest_id,
+        "manifest_valid": manifest.verify(),
+        "embed_enabled": !no_embed,
+        "embed_model_requested": model,
+        "files": count("files"),
+        "chunks": count("chunks"),
+        "entities": count("entities"),
+        "edges": count("edges"),
+        "wall_clock_ms": t0.elapsed().as_millis() as u64,
+        "stages": manifest.receipts.iter().map(|r| json!({
+            "stage": r.stage_id, "kind": r.stage_kind,
+            "records_in": r.records_in, "records_out": r.records_out,
+            "receipt_id": r.receipt_id,
+        })).collect::<Vec<_>>(),
+    });
+    fs::write(
+        out.join("run-summary.json"),
+        etl_scrub::scrub(&serde_json::to_string_pretty(&summary).unwrap()).into_owned(),
+    )
+    .expect("write run-summary.json");
+
+    println!(
+        "{}",
+        etl_scrub::scrub(&serde_json::to_string_pretty(&summary).unwrap())
+    );
+    ExitCode::SUCCESS
+}
+
+/// Count data lines in a chained JSONL output file.
+fn count_kind(out: &std::path::Path, kind: &str) -> usize {
+    let name = match kind {
+        "files" => "files.jsonl",
+        "chunks" => "chunks.jsonl",
+        "entities" => "entities.jsonl",
+        "edges" => "edges.jsonl",
+        _ => return 0,
+    };
+    fs::read_to_string(out.join(name))
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0)
+}

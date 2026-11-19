@@ -404,6 +404,7 @@ dependencies = [
 name = "cf-embed"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "etl-bounded-io",
  "etl-scrub",
  "reqwest",
@@ -446,6 +447,20 @@ dependencies = [
  "chacha20",
  "cipher",
  "poly1305",
+]
+
+[[package]]
+name = "chimney"
+version = "0.1.0"
+dependencies = [
+ "cf-embed",
+ "clap",
+ "etl-exchange",
+ "etl-load-embeddings",
+ "fb-embed",
+ "ingest",
+ "merge-embeddings",
+ "nv-embed",
 ]
 
 [[package]]
@@ -855,6 +870,7 @@ dependencies = [
 name = "etl-exchange"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "organelle-core",
  "serde",
  "serde_json",
@@ -921,6 +937,7 @@ name = "etl-load-embeddings"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "clap",
  "etl-bounded-io",
  "etl-scrub",
  "organelle-core",
@@ -1033,6 +1050,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 name = "fb-embed"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "etl-bounded-io",
  "etl-scrub",
  "reqwest",
@@ -1558,6 +1576,7 @@ name = "ingest"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "clap",
  "digest 0.10.7",
  "etl-scrub",
  "ingest-etl",
@@ -1871,6 +1890,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 name = "merge-embeddings"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "filetime",
  "sha2 0.10.9",
  "thiserror 2.0.21",
@@ -1938,6 +1958,7 @@ dependencies = [
 name = "nv-embed"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "etl-bounded-io",
  "etl-scrub",
  "reqwest",

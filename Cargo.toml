@@ -23,6 +23,7 @@ members = [
     "etl-load-embeddings",
     "etl-bounded-io",
     "etl-scrub",
+    "chimney",
 ]
 
 [workspace.dependencies]
@@ -37,3 +38,4 @@ filetime = "0.2"
 unicode-normalization = "0.1"
 url = "2"
 thiserror = "2"
+clap = { version = "4", features = ["derive"] }

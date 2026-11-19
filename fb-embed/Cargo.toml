@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 etl-bounded-io = { path = "../etl-bounded-io" }
 etl-scrub = { path = "../etl-scrub" }
+clap = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

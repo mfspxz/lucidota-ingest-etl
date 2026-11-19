@@ -33,6 +33,7 @@
 
 pub mod audit;
 pub mod checks;
+pub mod cli;
 pub mod config;
 pub mod dedup;
 pub mod drain;

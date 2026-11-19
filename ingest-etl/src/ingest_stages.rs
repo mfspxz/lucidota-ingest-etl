@@ -1354,18 +1354,21 @@ printf '{"model":"stub","dims":3}\n' > "$3"
     #[test]
     fn no_python_spawn_on_production_path() {
         // The production embed path is ingest-etl/src/ingest_stages.rs
-        // (the stage) + ingest/src/main.rs (the CLI default). Neither
-        // may spawn the interpreter or reference a .py script. The
-        // needles are built from pieces so the literals never appear in
-        // this file — this test file IS one of the files inspected.
+        // (the stage) + ingest/src/lib.rs (the CLI; main.rs is a thin
+        // shim since B2). Neither may spawn the interpreter or reference
+        // a .py script. The needles are built from pieces so the
+        // literals never appear in this file — this test file IS one of
+        // the files inspected.
         let stages_src = include_str!("ingest_stages.rs");
-        let cli_src = include_str!("../../ingest/src/main.rs");
+        let cli_shim = include_str!("../../ingest/src/main.rs");
+        let cli_src = include_str!("../../ingest/src/lib.rs");
         let interp = ["py", "thon3"].concat();
         let script = ["nv_embed", ".py"].concat();
         let spawn = format!("Command::new(\"{interp}\")");
         for (name, src) in [
             ("ingest_stages.rs", stages_src),
-            ("ingest/src/main.rs", cli_src),
+            ("ingest/src/main.rs", cli_shim),
+            ("ingest/src/lib.rs", cli_src),
         ] {
             assert!(!src.contains(&interp), "{name} still mentions {interp}");
             assert!(!src.contains(&script), "{name} still references {script}");
