@@ -356,7 +356,28 @@ pub fn write_digest(dir: &Path, digest: &RunDigest) -> std::io::Result<()> {
     // `digest.to_json()` is a concrete Value, so serialization cannot
     // fail in practice — but a violated invariant is a typed io error
     // (C9), never a panic.
-    let json = serde_json::to_string_pretty(&digest.to_json()).map_err(|e| {
+    let value = digest.to_json();
+    // Schema-contract gate (CHIMNEY 10/10 D2): the digest validates
+    // against its shipped ODCS contract before EITHER twin is
+    // written — a drifted digest struct fails the run here, never a
+    // bad digest.json on disk. This covers both callers (ingest
+    // finish() and etl-pipeline), since both go through here.
+    let contract = etl_schema::digest_contract().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("shipped digest contract unusable: {e}"),
+        )
+    })?;
+    if let Err(v) = contract.validate(&value) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "contract violation ({} v{}): {}",
+                contract.name, contract.version, v
+            ),
+        ));
+    }
+    let json = serde_json::to_string_pretty(&value).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("serialize digest.json: {e}"),
@@ -594,7 +615,7 @@ mod tests {
                 freshness,
                 quality,
                 volume: ok_pillar("2 records in, 2 out across 2 stages"),
-                schema: ok_pillar("contract chunk@1.0.0 in force"),
+                schema: ok_pillar("contract chunk@1.1.0 in force"),
                 lineage: ok_pillar("2 stages executed in order, chain verified"),
             },
         }
@@ -664,6 +685,44 @@ mod tests {
         let mut d2 = d.clone();
         d2.landed[0].count = 999;
         assert!(!d2.verify(), "tampered struct must fail");
+    }
+
+    #[test]
+    fn sealed_digest_json_validates_against_digest_contract() {
+        // D2: a sealed digest's JSON twin satisfies its shipped ODCS
+        // contract — the shape write_digest gates on.
+        let d = RunDigest::seal(dirty_input());
+        let contract = etl_schema::digest_contract().expect("digest contract parses");
+        contract
+            .validate(&d.to_json())
+            .expect("sealed digest must satisfy its contract");
+        // A wrong-typed field fails with a named violation.
+        let mut v = d.to_json();
+        v["rejected_total"] = json!("one");
+        let err = contract.validate(&v).unwrap_err();
+        assert_eq!(err.kind(), "wrong_type");
+        assert!(err.to_string().contains("rejected_total"), "{err}");
+        // An unknown field fails under freeze.
+        let mut v = d.to_json();
+        v["surprise"] = json!(true);
+        assert_eq!(contract.validate(&v).unwrap_err().kind(), "unknown_field");
+    }
+
+    #[test]
+    fn write_digest_writes_twins_for_a_valid_digest() {
+        // D2: the gate lets a valid digest through and writes both
+        // twins (the gate itself is the same code path).
+        let d = RunDigest::seal(dirty_input());
+        let dir = std::env::temp_dir().join(format!(
+            "etl_digest_gate_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_digest(&dir, &d).expect("valid digest writes");
+        assert!(dir.join("digest.json").is_file());
+        assert!(dir.join("digest.txt").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

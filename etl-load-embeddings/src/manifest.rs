@@ -123,6 +123,8 @@ pub enum ManifestError {
     Mismatch(String),
     #[error("missing: {0} Fix: pass an existing --manifest path, or re-run the embed step to produce the manifest")]
     Missing(String),
+    #[error("contract violation: {0} Fix: the manifest failed its shipped ODCS contract — regenerate it with the embed step, or fix the named field against etl-schema/contracts/boundary-manifest-v1.yaml")]
+    Contract(String),
     #[error("bounded read: {0}")]
     BoundedRead(#[from] BoundedReadError),
 }
@@ -140,6 +142,7 @@ impl ManifestError {
             ManifestError::Stale(_) => "regenerate the manifest with the embed step (the input files changed since it was written)",
             ManifestError::Mismatch(_) => "regenerate the manifest with the embed step, or re-run the load against the files the manifest was built from",
             ManifestError::Missing(_) => "pass an existing --manifest path, or re-run the embed step to produce the manifest",
+            ManifestError::Contract(_) => "the manifest failed its shipped ODCS contract — regenerate it with the embed step, or fix the named field against etl-schema/contracts/boundary-manifest-v1.yaml",
             ManifestError::BoundedRead(e) => return e.suggestion(),
         })
     }
@@ -312,10 +315,24 @@ impl BoundaryManifest {
 
     /// Load a manifest from a JSON file + validate it. Bounded (C2):
     /// the manifest is a small config file; an oversized one fails
-    /// with `BoundedRead`, never OOMs.
+    /// with `BoundedRead`, never OOMs. Contract-first (D2): the JSON
+    /// validates against the shipped boundary-manifest contract
+    /// BEFORE it deserializes into the struct — a shape violation is
+    /// a named contract error, not a serde error, and unknown fields
+    /// fail under freeze instead of being silently ignored.
     pub fn load(path: &Path, limit: u64) -> Result<BoundaryManifest, ManifestError> {
         let text = read_file_to_string_capped(path, limit)?;
-        let m: BoundaryManifest = serde_json::from_str(&text)?;
+        let value: serde_json::Value = serde_json::from_str(&text)?;
+        let contract = etl_schema::boundary_manifest_contract().map_err(|e| {
+            ManifestError::Contract(format!("shipped boundary-manifest contract unusable: {e}"))
+        })?;
+        if let Err(v) = contract.validate(&value) {
+            return Err(ManifestError::Contract(format!(
+                "manifest violates {} v{}: {}",
+                contract.name, contract.version, v
+            )));
+        }
+        let m: BoundaryManifest = serde_json::from_value(value)?;
         m.validate()?;
         Ok(m)
     }
@@ -495,6 +512,19 @@ pub fn derive_boundary_manifest(
     }
 
     if let Some(out_path) = out {
+        // Gate (D2): the derived manifest validates against its
+        // contract before it is written — a drifted struct fails
+        // here, never a bad manifest on disk.
+        let contract = etl_schema::boundary_manifest_contract().map_err(|e| {
+            ManifestError::Contract(format!("shipped boundary-manifest contract unusable: {e}"))
+        })?;
+        let value = serde_json::to_value(&manifest)?;
+        if let Err(v) = contract.validate(&value) {
+            return Err(ManifestError::Contract(format!(
+                "derived manifest violates {} v{}: {}",
+                contract.name, contract.version, v
+            )));
+        }
         let json = serde_json::to_string_pretty(&manifest)?;
         std::fs::write(out_path, json.as_bytes())?;
     }
@@ -1049,6 +1079,7 @@ mod suggestion_tests {
             ManifestError::Stale("stale".to_string()),
             ManifestError::Mismatch("mismatch".to_string()),
             ManifestError::Missing("missing".to_string()),
+            ManifestError::Contract("contract".to_string()),
             ManifestError::BoundedRead(BoundedReadError::TooLarge {
                 what: "manifest.json".to_string(),
                 limit: 1,
@@ -1070,5 +1101,71 @@ mod suggestion_tests {
             assert!(shown.contains("Fix: "), "{shown}");
             assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
         }
+    }
+
+    #[test]
+    fn manifest_load_is_contract_first() {
+        // D2: BoundaryManifest::load validates against the shipped
+        // boundary-manifest contract BEFORE deserializing — a shape
+        // violation is a named contract error, and unknown fields
+        // fail under freeze instead of being silently ignored.
+        let dir = std::env::temp_dir().join(format!(
+            "etl_manifest_contract_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = BoundaryManifest {
+            version: 1,
+            derived_from: DerivedFrom {
+                frozen_counts_source: "test".into(),
+                totals_source: "test".into(),
+                model_strings_source: "test".into(),
+            },
+            files: [(
+                "a.jsonl".to_string(),
+                FileBoundary {
+                    sha256: "ab".repeat(32),
+                    total_lines: 2,
+                    ranges: vec![ModelRange {
+                        model: MODEL_A.to_string(),
+                        config: CONFIG_A.to_string(),
+                        dims: DIMS_NVIDIA,
+                        line_start: 0,
+                        line_end: 2,
+                    }],
+                },
+            )]
+            .into_iter()
+            .collect(),
+            fallback_single_model: Default::default(),
+        };
+        let path = dir.join("manifest.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+        let loaded = BoundaryManifest::load(&path, DEFAULT_MAX_PROVIDER_BYTES)
+            .expect("valid manifest loads");
+        assert_eq!(loaded.version, 1);
+        assert!(loaded.files.contains_key("a.jsonl"));
+        // An unknown field fails under freeze with a named contract error.
+        let mut v = serde_json::to_value(&manifest).unwrap();
+        v["surprise"] = serde_json::json!(true);
+        std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        let err = BoundaryManifest::load(&path, DEFAULT_MAX_PROVIDER_BYTES).unwrap_err();
+        assert!(
+            matches!(err, ManifestError::Contract(_)),
+            "expected a Contract error, got: {err:?}"
+        );
+        assert!(err.to_string().contains("unknown field"), "{err}");
+        // A wrong-typed version fails the same way.
+        let mut v = serde_json::to_value(&manifest).unwrap();
+        v["version"] = serde_json::json!("one");
+        std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        let err = BoundaryManifest::load(&path, DEFAULT_MAX_PROVIDER_BYTES).unwrap_err();
+        assert!(
+            matches!(err, ManifestError::Contract(_)),
+            "expected a Contract error, got: {err:?}"
+        );
+        assert!(err.to_string().contains("version"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

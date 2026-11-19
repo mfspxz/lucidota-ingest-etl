@@ -1,23 +1,26 @@
-# Data contract: run manifest (CHIMNEY 10/10 C5, ODCS-style).
+# Data contract: run manifest (CHIMNEY 10/10 C5, ODCS-style; D2 v1.2.0).
 #
 # The run manifest as sealed by ingest-etl (ingest-etl/src/manifest.rs,
 # `RunManifest`) and written as manifest.json by the ingest binary.
 # Every field below is pinned to that struct.
 #
-# TODO (contract v2): nested object schemas. v1 checks `receipts` and
-# `contracts` are arrays of objects only — it does NOT validate the
-# receipt fields (receipt_id, run_id, stage_id, stage_kind, input_hash,
-# output_hash, records_in, records_out, checks, started_at, finished_at)
-# or the contract-ref fields (name, version) inside them. The type system
-# has no nested-object shape yet; adding one is a v2 contract change.
-#
 # v1.1.0 (C8 merge): optional `monitors` object — monitored runs seal a
 # five-pillar report (C8); v1.0.0 rejected it as an unknown field.
-apiVersion: odcs/v3.2
+#
+# v1.2.0 (D2): nested shapes, closing the v1 TODO. `receipts` elements
+# are validated as StageReceipts (ingest-etl/src/receipt.rs), `contracts`
+# elements as {name, version} refs, and `monitors` as a MonitorReport
+# (etl-monitor/src/lib.rs). `sealed_at` and the receipt timestamps are
+# the ODCS `timestamp` logicalType (strict RFC 3339), not plain strings.
+# The monitors shape is written out in full here AND in digest-v1.yaml
+# (YAML has no cross-file import); the etl-schema drift test fails if
+# the two copies disagree.
+apiVersion: v3.2.0
 kind: DataContract
 id: chimney.manifest
 name: manifest
-version: 1.1.0
+version: 1.2.0
+status: active
 description: 'The sealed top-level receipt for one pipeline run: run id, pipeline version, stage receipts, seal time, and the schema contracts the run was audited against.'
 freeze: true
 schema:
@@ -34,15 +37,159 @@ schema:
     - name: receipts
       logicalType: array
       items: object
+      item_shape:
+        required:
+          - name: receipt_id
+            logicalType: string
+            description: blake2b-256 of the canonical receipt payload.
+          - name: run_id
+            logicalType: string
+            description: The run this receipt belongs to.
+          - name: stage_id
+            logicalType: string
+            description: Stage that produced this receipt.
+          - name: stage_kind
+            logicalType: string
+            description: StageKind as a debug string (Extract/Transform/Load).
+          - name: input_hash
+            logicalType: string
+            description: 'Hash-chain link: the previous stage''s output hash.'
+          - name: output_hash
+            logicalType: string
+            description: Recomputed by the pipeline from the stage's returned records.
+          - name: records_in
+            logicalType: integer
+            description: Records the stage read.
+          - name: records_out
+            logicalType: integer
+            description: Records the stage wrote.
+          - name: checks
+            logicalType: array
+            items: object
+            item_shape:
+              required:
+                - name: check
+                  logicalType: string
+                  description: Check name, e.g. row_count_bounds[1,100000].
+                - name: passed
+                  logicalType: boolean
+                  description: Whether the check passed.
+                - name: detail
+                  logicalType: string
+                  description: Human-readable check detail.
+            description: 'Per-stage check results (fail-closed: any failure aborts the run).'
+          - name: started_at
+            logicalType: timestamp
+            description: Stage start (RFC 3339, UTC).
+          - name: finished_at
+            logicalType: timestamp
+            description: Stage finish (RFC 3339, UTC).
       description: One sealed StageReceipt per stage, hash-chained stage-to-stage.
     - name: sealed_at
-      logicalType: string
+      logicalType: timestamp
       description: RFC 3339 seal timestamp (UTC).
     - name: contracts
       logicalType: array
       items: object
+      item_shape:
+        required:
+          - name: name
+            logicalType: string
+            description: Contract name (e.g. chunk).
+          - name: version
+            logicalType: string
+            description: Contract version enforced (semver).
       description: Schema contracts enforced during the run, as {name, version} refs (empty when no stage reported one).
   optional:
     - name: monitors
       logicalType: object
+      properties:
+        required:
+          - name: run_id
+            logicalType: string
+            description: The run this report belongs to.
+          - name: started_at
+            logicalType: integer
+            description: Monitor start, unix seconds.
+          - name: finished_at
+            logicalType: integer
+            nullable: true
+            description: Monitor finish, unix seconds; null when the monitor never finished.
+          - name: worst
+            logicalType: string
+            description: Worst pillar verdict (ok/warn/fail).
+          - name: pillars
+            logicalType: object
+            properties:
+              required:
+                - name: freshness
+                  logicalType: object
+                  properties:
+                    required:
+                      - name: status
+                        logicalType: string
+                        description: Pillar verdict (ok/warn/fail).
+                      - name: reason
+                        logicalType: string
+                        description: One-line reason for the verdict.
+                      - name: details
+                        logicalType: [number, string, boolean, array, object]
+                        nullable: true
+                        description: The numbers behind the verdict (arbitrary JSON).
+                - name: quality
+                  logicalType: object
+                  properties:
+                    required:
+                      - name: status
+                        logicalType: string
+                        description: Pillar verdict (ok/warn/fail).
+                      - name: reason
+                        logicalType: string
+                        description: One-line reason for the verdict.
+                      - name: details
+                        logicalType: [number, string, boolean, array, object]
+                        nullable: true
+                        description: The numbers behind the verdict (arbitrary JSON).
+                - name: volume
+                  logicalType: object
+                  properties:
+                    required:
+                      - name: status
+                        logicalType: string
+                        description: Pillar verdict (ok/warn/fail).
+                      - name: reason
+                        logicalType: string
+                        description: One-line reason for the verdict.
+                      - name: details
+                        logicalType: [number, string, boolean, array, object]
+                        nullable: true
+                        description: The numbers behind the verdict (arbitrary JSON).
+                - name: schema
+                  logicalType: object
+                  properties:
+                    required:
+                      - name: status
+                        logicalType: string
+                        description: Pillar verdict (ok/warn/fail).
+                      - name: reason
+                        logicalType: string
+                        description: One-line reason for the verdict.
+                      - name: details
+                        logicalType: [number, string, boolean, array, object]
+                        nullable: true
+                        description: The numbers behind the verdict (arbitrary JSON).
+                - name: lineage
+                  logicalType: object
+                  properties:
+                    required:
+                      - name: status
+                        logicalType: string
+                        description: Pillar verdict (ok/warn/fail).
+                      - name: reason
+                        logicalType: string
+                        description: One-line reason for the verdict.
+                      - name: details
+                        logicalType: [number, string, boolean, array, object]
+                        nullable: true
+                        description: The numbers behind the verdict (arbitrary JSON).
       description: Five-pillar monitor report (C8), present when the run was monitored; absent (not null) otherwise.

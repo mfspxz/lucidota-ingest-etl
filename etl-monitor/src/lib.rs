@@ -178,8 +178,9 @@ pub struct Monitor {
     quarantined_records: u64,
     /// (contract name, version) pairs in force for this run, when the
     /// run carries any. Empty means uncontracted. A run can carry
-    /// several — the ingest path seals chunk@1.0.0 + manifest@1.1.0
-    /// — so this is a list, kept sorted + deduped for a
+    /// several — the ingest path seals ten (file, filemeta, chunk,
+    /// entity, edge, quarantine, chained-line, run-params, manifest,
+    /// embedding) — so this is a list, kept sorted + deduped for a
     /// deterministic report. The schema pillar is OK when the list
     /// is non-empty and WARNs (uncontracted) when it is empty.
     contracts: Vec<(String, String)>,
@@ -873,35 +874,36 @@ mod tests {
 
     #[test]
     fn schema_ok_multiple_contracts() {
-        // The ingest path seals two contracts (chunk@1.0.0 +
-        // manifest@1.1.0): the pillar lists both, sorted, with the
+        // The ingest path seals ten contracts (D2: file, filemeta,
+        // chunk, entity, edge, quarantine, chained-line, run-params,
+        // manifest, embedding): the pillar lists them sorted, with the
         // first kept in "contract" for single-contract consumers.
         // A duplicate ref is deduped, never double-counted.
         let mut m = Monitor::new("multi", STARTED_AT);
         m.set_contracts(&[
-            ("manifest", "1.1.0"),
-            ("chunk", "1.0.0"),
-            ("chunk", "1.0.0"),
+            ("manifest", "1.2.0"),
+            ("chunk", "1.1.0"),
+            ("chunk", "1.1.0"),
         ]);
         let r = m.report();
         assert_eq!(r.pillars.schema.status, Status::Ok);
         assert!(r.pillars.schema.reason.contains("2 contracts in force"));
-        assert!(r.pillars.schema.reason.contains("chunk@1.0.0"));
-        assert!(r.pillars.schema.reason.contains("manifest@1.1.0"));
-        assert_eq!(r.pillars.schema.details["contracts"][0], "chunk@1.0.0");
-        assert_eq!(r.pillars.schema.details["contracts"][1], "manifest@1.1.0");
+        assert!(r.pillars.schema.reason.contains("chunk@1.1.0"));
+        assert!(r.pillars.schema.reason.contains("manifest@1.2.0"));
+        assert_eq!(r.pillars.schema.details["contracts"][0], "chunk@1.1.0");
+        assert_eq!(r.pillars.schema.details["contracts"][1], "manifest@1.2.0");
         assert_eq!(
             r.pillars.schema.details["contracts"].as_array().unwrap().len(),
             2
         );
-        assert_eq!(r.pillars.schema.details["contract"], "chunk@1.0.0");
+        assert_eq!(r.pillars.schema.details["contract"], "chunk@1.1.0");
     }
 
     #[test]
     fn set_contract_replaces_contract_list() {
         // Single-contract callers overwrite whatever was set before.
         let mut m = Monitor::new("replace", STARTED_AT);
-        m.set_contracts(&[("chunk", "1.0.0"), ("manifest", "1.1.0")]);
+        m.set_contracts(&[("chunk", "1.1.0"), ("manifest", "1.2.0")]);
         m.set_contract("evidence-db", "3.2.0");
         let r = m.report();
         assert_eq!(r.pillars.schema.details["contract"], "evidence-db@3.2.0");

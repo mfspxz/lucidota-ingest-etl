@@ -139,8 +139,28 @@ fn plan_on_standard_e2e_fixture() {
         stdout.contains("egress: 39 bytes of chunk text would leave the box -> integrate.api.nvidia.com"),
         "{stdout}"
     );
-    // Contracts from etl-schema's shipped YAMLs (pinned versions).
-    assert!(stdout.contains("contracts: chunk v1.0.0 (frozen), manifest v1.1.0 (frozen)"), "{stdout}");
+    // Contracts from etl-schema's shipped YAMLs (D2: the full
+    // ingest-run set, derived from the registry in-test so a version
+    // bump cannot drift the test — the plan must print exactly what
+    // the registry holds).
+    let expected_contracts = etl_schema::ingest_run_contracts()
+        .expect("ingest-run contracts parse")
+        .iter()
+        .map(|c| {
+            format!(
+                "{} v{} ({})",
+                c.name,
+                c.version,
+                if c.freeze { "frozen" } else { "not frozen" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(expected_contracts.matches(" v").count(), 11);
+    assert!(
+        stdout.contains(&format!("contracts: {expected_contracts}")),
+        "{stdout}"
+    );
     // The run-id that would be used.
     assert!(stdout.contains("run-id: plan-e2e-1"), "{stdout}");
     // Default run-id formula: ingest-<corpus>-<UTC timestamp>.

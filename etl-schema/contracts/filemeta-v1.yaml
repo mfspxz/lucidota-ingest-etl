@@ -1,0 +1,71 @@
+# Data contract: filemeta record (CHIMNEY 10/10 D2, ODCS-style).
+#
+# One payload of files.jsonl with kind="filemeta", as emitted by
+# ChunkStage (ingest-etl/src/ingest_stages.rs, `ChunkStage::run`).
+# filemeta keeps the full normalized text for the coverage check
+# (ValidateStage rebuilds each file from its chunk bodies and compares
+# against text_norm). In a standard pipeline run files.jsonl holds
+# ONLY filemeta records: ChunkStage drops the normalized "file"
+# records and the skipped ones, emitting filemeta + chunks instead.
+#
+# D2 closes C5's noted TODO: filemeta had no contract and no quarantine
+# path, so ChunkStage coerced wrong-typed frontmatter values to null
+# (opt_string_or_null) to keep the C7 boundary gate from hard-failing
+# the run. With this contract the bad value quarantines like a bad
+# chunk — the coercion is gone, the violation is recorded, nothing is
+# silently rewritten.
+#
+# Differences from the `file` contract, all real: filemeta ALWAYS
+# carries sha256_raw, content_id, text_norm, text_norm_chars, and the
+# three source_* fields (null when absent) — ChunkStage sets them
+# unconditionally — and NEVER carries frontmatter_extra (ChunkStage
+# drops it) or `skipped` (skipped files never reach ChunkStage output).
+apiVersion: v3.2.0
+kind: DataContract
+id: chimney.filemeta
+name: filemeta
+version: 1.0.0
+status: active
+description: 'One filemeta record: a normalized file plus its full scrubbed text, kept for chunk-coverage validation.'
+freeze: true
+schema:
+  required:
+    - name: kind
+      logicalType: string
+      description: Always "filemeta".
+    - name: corpus
+      logicalType: string
+      description: Corpus the source file belongs to.
+    - name: rel_path
+      logicalType: string
+      description: "'/'-joined path relative to the corpus root."
+    - name: size_bytes
+      logicalType: integer
+      description: Source file size in bytes.
+    - name: mtime_unix
+      logicalType: integer
+      description: Source file mtime, seconds since the Unix epoch.
+    - name: sha256_raw
+      logicalType: string
+      description: sha256_hex of the raw file bytes (pre-scrub; a hash is not a leak).
+    - name: content_id
+      logicalType: string
+      description: sha256_hex of the normalized (scrubbed) file text.
+    - name: text_norm
+      logicalType: string
+      description: Normalized + scrubbed file text (empty string for an empty file).
+    - name: text_norm_chars
+      logicalType: integer
+      description: Char count of text_norm.
+    - name: source_created
+      logicalType: string
+      nullable: true
+      description: Frontmatter `created` value; null when the file has no frontmatter date.
+    - name: source_published
+      logicalType: string
+      nullable: true
+      description: Frontmatter `published` value; null when absent.
+    - name: source_share_url
+      logicalType: string
+      nullable: true
+      description: Frontmatter `share_url` value; null when absent.

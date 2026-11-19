@@ -440,22 +440,25 @@ fn dedup_pre_pass(
                 Some(e) => e,
                 None => continue,
             };
-            // Bad-dims rows never load — they must not affect winner
-            // selection either (same validation as the load loop).
+            // Rows whose embedding cannot extract (non-array,
+            // non-numeric, null, or non-finite components) never load
+            // — the load loop counts them bad_dims.
             let vec_ok = match v.get("embedding") {
-                Some(vec_val) => match extract_vec(vec_val) {
-                    Ok(vec) => vec.len() == entry.dims,
-                    Err(()) => false,
-                },
+                Some(vec_val) => extract_vec(vec_val).is_ok(),
                 None => false,
             };
             if !vec_ok {
                 continue;
             }
-            // Contract-invalid rows never load either (same gate as the
-            // load loop — the pre-pass must agree with it, or a rejected
-            // row could win the dedup and drop a loadable loser).
-            if contract.validate(&v).is_err() {
+            // Bad-dims and contract-invalid rows never load either
+            // (same gate as the load loop — the dims check is the
+            // contract's vector check parameterized with the
+            // resolved model's dims, D2). The pre-pass must agree
+            // with the load loop, or a rejected row could win the
+            // dedup and drop a loadable loser.
+            let params =
+                etl_schema::ValidationParams::with_vector_dimensions(entry.dims);
+            if contract.validate_with_params(&v, &params).is_err() {
                 continue;
             }
             incoming.entry(cid).or_default().insert(model);
@@ -500,12 +503,31 @@ pub fn load_embeddings(
         cfg.max_provider_bytes
     };
 
-    // Schema contract (CHIMNEY 10/10 C5): the shipped embedding contract
-    // gates every row in the pre-pass and the load loop. A broken shipped
-    // contract fails the run closed — never load unvalidated rows.
+    // Schema contracts (CHIMNEY 10/10 C5 + D2): the shipped
+    // contracts gate every artifact this run writes or reads —
+    // embedding rows (pre-pass + load loop), the boundary manifest
+    // (manifest.rs, contract-first), rejected rows, and whole-file
+    // rejections. A broken shipped contract fails the run closed —
+    // never load unvalidated rows. All four are recorded in the
+    // report's contracts list.
     let embedding_contract = etl_schema::embedding_contract().map_err(|e| {
         LoadError::Contract(format!("shipped embedding contract unusable: {e}"))
     })?;
+    let boundary_manifest_contract =
+        etl_schema::boundary_manifest_contract().map_err(|e| {
+            LoadError::Contract(format!(
+                "shipped boundary-manifest contract unusable: {e}"
+            ))
+        })?;
+    let rejected_row_contract = etl_schema::rejected_row_contract().map_err(|e| {
+        LoadError::Contract(format!("shipped rejected-row contract unusable: {e}"))
+    })?;
+    let file_rejection_contract =
+        etl_schema::file_rejection_contract().map_err(|e| {
+            LoadError::Contract(format!(
+                "shipped file-rejection contract unusable: {e}"
+            ))
+        })?;
 
     // ---- manifest resolution (part of preflight) ----
     // --manifest given: load + validate. Absent: derive at load time for
@@ -570,6 +592,18 @@ pub fn load_embeddings(
             Err((e, rej)) => {
                 // Whole-file rejection: persist the record, then abort the
                 // run (zero rows inserted — the forward rule's guarantee).
+                // Gate (D2): the rejection record validates against its
+                // contract before it is written (pre-scrub — scrubbing
+                // keeps every JSON type intact).
+                let rej_value = serde_json::to_value(&rej).map_err(|e| {
+                    LoadError::Contract(format!("serialize file rejection: {e}"))
+                })?;
+                if let Err(v) = file_rejection_contract.validate(&rej_value) {
+                    return Err(LoadError::Contract(format!(
+                        "file rejection violates {} v{}: {}",
+                        file_rejection_contract.name, file_rejection_contract.version, v
+                    )));
+                }
                 std::fs::create_dir_all(&cfg.rejected_dir)?;
                 let rej_path = cfg
                     .rejected_dir
@@ -603,6 +637,18 @@ pub fn load_embeddings(
                             file_model, rm
                         ),
                     };
+                    // Gate (D2): same file-rejection contract as the
+                    // preflight site — every whole-file rejection is
+                    // validated before it is written.
+                    let rej_value = serde_json::to_value(&rej).map_err(|e| {
+                        LoadError::Contract(format!("serialize file rejection: {e}"))
+                    })?;
+                    if let Err(v) = file_rejection_contract.validate(&rej_value) {
+                        return Err(LoadError::Contract(format!(
+                            "file rejection violates {} v{}: {}",
+                            file_rejection_contract.name, file_rejection_contract.version, v
+                        )));
+                    }
                     std::fs::create_dir_all(&cfg.rejected_dir)?;
                     let rej_path = cfg
                         .rejected_dir
@@ -845,6 +891,7 @@ pub fn load_embeddings(
             if let Err(violation) = embedding_contract.validate(&v) {
                 reject_row(
                     cfg,
+                    &rejected_row_contract,
                     &mut rejected_writers,
                     &mut rejected_files,
                     &mut provenance_reports[file_idx],
@@ -880,6 +927,7 @@ pub fn load_embeddings(
                 Err(reason) => {
                     reject_row(
                         cfg,
+                        &rejected_row_contract,
                         &mut rejected_writers,
                         &mut rejected_files,
                         &mut provenance_reports[file_idx],
@@ -908,6 +956,7 @@ pub fn load_embeddings(
                     // for rows that reach the insert path).
                     reject_row(
                         cfg,
+                        &rejected_row_contract,
                         &mut rejected_writers,
                         &mut rejected_files,
                         &mut provenance_reports[file_idx],
@@ -927,10 +976,33 @@ pub fn load_embeddings(
             let config = entry.config.clone();
             let dims = entry.dims;
 
-            // dims assert (per resolved model, from the table).
-            if vec.len() != dims {
-                stats.bad_dims += 1;
-                continue;
+            // dims assert (per resolved model, from the table): the
+            // embedding contract's vector check, parameterized with
+            // the resolved model's dims (D2). The JSON array length
+            // equals the extracted vec's length (extraction
+            // succeeded above), so this is the same check the old
+            // `vec.len() != dims` assert was — now named, via the
+            // contract. Shape already passed the gate above on the
+            // same value, so only a dims mismatch can fail here; any
+            // other violation is unreachable in practice and fails
+            // the run closed rather than loading a bad row.
+            let params =
+                etl_schema::ValidationParams::with_vector_dimensions(dims);
+            if let Err(violation) =
+                embedding_contract.validate_with_params(&v, &params)
+            {
+                match violation {
+                    etl_schema::ContractViolation::VectorDimensionMismatch { .. } => {
+                        stats.bad_dims += 1;
+                        continue;
+                    }
+                    other => {
+                        return Err(LoadError::Contract(format!(
+                            "contract violation ({} v{}): {}",
+                            embedding_contract.name, embedding_contract.version, other
+                        )));
+                    }
+                }
             }
 
             // chunk join
@@ -1335,15 +1407,23 @@ pub fn load_embeddings(
         audit_mixed,
         loaded_pairs,
         per_model_counts,
-        contracts: vec![embedding_contract.reference()],
+        contracts: vec![
+            embedding_contract.reference(),
+            boundary_manifest_contract.reference(),
+            rejected_row_contract.reference(),
+            file_rejection_contract.reference(),
+        ],
     })
 }
 
 /// Reject one row: write it to the file's rejected-rows file (lazy writer),
-/// record it in the provenance report (capped) + the audit maps.
+/// record it in the provenance report (capped) + the audit maps. The record
+/// validates against the rejected-row contract before it is written (D2) —
+/// a drifted record shape fails the run closed, never a bad rejected file.
 #[allow(clippy::too_many_arguments)]
 fn reject_row(
     cfg: &LoadConfig,
+    contract: &etl_schema::Contract,
     writers: &mut HashMap<String, BufWriter<std::fs::File>>,
     rejected_files: &mut Vec<PathBuf>,
     provenance_report: &mut ProvenanceReport,
@@ -1386,6 +1466,12 @@ fn reject_row(
         "reject_reason": reason,
         "row": raw_line,
     });
+    if let Err(v) = contract.validate(&record) {
+        return Err(LoadError::Contract(format!(
+            "rejected row violates {} v{}: {}",
+            contract.name, contract.version, v
+        )));
+    }
     writeln!(w, "{}", etl_scrub::scrub(&record.to_string()))?;
     provenance_report.rows_rejected += 1;
     if provenance_report.rejected_model.len() < REJECTED_REPORT_CAP {
@@ -1556,6 +1642,10 @@ mod tests {
 
     #[test]
     fn dims_assert_bad_dims_not_inserted() {
+        // D2: the dims check is now the embedding contract's vector
+        // check parameterized with the resolved model's dims — a
+        // 4-wide row against mistral's 1024 fails validation and
+        // counts bad_dims, exactly as the old assert did.
         let dir = tmpdir("dims");
         let db = dir.join("db.sqlite");
         let mut conn = setup_db(&db);
@@ -1904,6 +1994,11 @@ mod tests {
         let rej: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&rej_path).unwrap()).unwrap();
         assert_eq!(rej["ledger_seq"], serde_json::Value::Null);
+        // D2: the persisted rejection validates against its contract.
+        etl_schema::file_rejection_contract()
+            .expect("file-rejection contract parses")
+            .validate(&rej)
+            .expect("file rejection must satisfy its contract");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2222,10 +2317,28 @@ mod tests {
         assert!(rejected.contains("c1"));
         assert!(rejected.contains("contract violation"));
         assert!(rejected.contains("unknown field"));
-        // The run is auditable against its contract.
-        assert_eq!(report.contracts.len(), 1);
+        // D2: every line of the rejected-rows file validates against
+        // the rejected-row contract — the rejects path is contracted
+        // too, not just the load path.
+        let rej_contract =
+            etl_schema::rejected_row_contract().expect("rejected-row contract parses");
+        for line in rejected.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            rej_contract
+                .validate(&v)
+                .expect("rejected row must satisfy its contract");
+        }
+        // The run is auditable against its contracts (D2: all four
+        // loader contracts, with the bumped embedding version).
+        assert_eq!(report.contracts.len(), 4);
         assert_eq!(report.contracts[0].name, "embedding");
-        assert_eq!(report.contracts[0].version, "1.0.0");
+        assert_eq!(report.contracts[0].version, "1.1.0");
+        assert_eq!(report.contracts[1].name, "boundary-manifest");
+        assert_eq!(report.contracts[1].version, "1.0.0");
+        assert_eq!(report.contracts[2].name, "rejected-row");
+        assert_eq!(report.contracts[2].version, "1.0.0");
+        assert_eq!(report.contracts[3].name, "file-rejection");
+        assert_eq!(report.contracts[3].version, "1.0.0");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2287,8 +2400,42 @@ mod tests {
         let report = load_embeddings(&cfg, &mut conn).unwrap();
         assert_eq!(report.stats.inserted, 3);
         assert_eq!(report.provenance[0].rows_rejected, 0);
-        assert_eq!(report.contracts.len(), 1);
-        assert_eq!(report.contracts[0].version, "1.0.0");
+        assert_eq!(report.contracts.len(), 4);
+        assert_eq!(report.contracts[0].name, "embedding");
+        assert_eq!(report.contracts[0].version, "1.1.0");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contract_vector_dims_mismatch_fails_with_params() {
+        // D2: the embedding contract's vector check is parameterized
+        // with the resolved model's dims — the YAML declares no fixed
+        // length (dims are model-dependent), so shape-only validation
+        // passes any length, but the parameterized check fails a
+        // mismatch with the named violation. This is the check the
+        // load loop and the pre-pass run per row.
+        let contract = etl_schema::embedding_contract().expect("embedding contract parses");
+        let row: serde_json::Value = serde_json::from_str(&row_json("c1", Some(MISTRAL), 4, 1.0))
+            .unwrap();
+        // Shape-only: no dims in the YAML, so any length passes.
+        contract.validate(&row).expect("shape-only passes");
+        // Mistral resolves to 1024 in the provider table; a 4-wide
+        // row fails the parameterized check.
+        let params = etl_schema::ValidationParams::with_vector_dimensions(1024);
+        let err = contract.validate_with_params(&row, &params).unwrap_err();
+        assert_eq!(err.kind(), "vector_dimension_mismatch");
+        assert_eq!(
+            err,
+            etl_schema::ContractViolation::VectorDimensionMismatch {
+                field: "embedding".to_string(),
+                expected: 1024,
+                found: 4,
+            }
+        );
+        // The same row passes when the params match its length.
+        let params = etl_schema::ValidationParams::with_vector_dimensions(4);
+        contract
+            .validate_with_params(&row, &params)
+            .expect("matching dims pass");
     }
 }

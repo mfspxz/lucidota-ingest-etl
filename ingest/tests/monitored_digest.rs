@@ -107,10 +107,31 @@ fn digest_on_standard_fixture_carries_real_monitor_verdicts() {
     assert_eq!(m["pillars"]["quality"]["details"]["quarantine_events"], 0);
     assert_eq!(json["rejected_total"], 0);
 
-    // Schema from the recorded contracts.
+    // Schema from the recorded contracts (D2: the --no-embed run
+    // seals the nine LoadStage contracts; embedding is enforced
+    // only when the stage is enabled, so it is not claimed here).
     assert_eq!(m["pillars"]["schema"]["status"], "ok");
-    assert_eq!(m["pillars"]["schema"]["details"]["contracts"][0], "chunk@1.0.0");
-    assert_eq!(m["pillars"]["schema"]["details"]["contracts"][1], "manifest@1.1.0");
+    let contracts = m["pillars"]["schema"]["details"]["contracts"]
+        .as_array()
+        .expect("contracts list");
+    assert_eq!(
+        contracts
+            .iter()
+            .map(|c| c.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "chained-line@1.0.0",
+            "chunk@1.1.0",
+            "edge@1.0.0",
+            "entity@1.0.0",
+            "file@1.0.0",
+            "filemeta@1.0.0",
+            "manifest@1.2.0",
+            "quarantine@1.0.0",
+            "run-params@1.0.0",
+        ],
+        "schema pillar must list every sealed contract, sorted"
+    );
 
     // Lineage from the seal: 7 stages in order, chain verified.
     assert_eq!(m["pillars"]["lineage"]["status"], "ok");

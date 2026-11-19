@@ -1,0 +1,116 @@
+# Data contract: loader boundary manifest (CHIMNEY 10/10 D2, ODCS-style).
+#
+# The boundary manifest (etl-load-embeddings/src/manifest.rs,
+# `BoundaryManifest`): each embed6 output file mapped to its per-model
+# line ranges. A RUNTIME artifact, re-derived at load time (written as
+# boundary-manifest-derived.json) or passed in via --manifest — never
+# a committed fixture. Every field below is pinned to the canonical
+# structs (FB7-U1 shapes + FB7-U2 writer/verifier, reconciled):
+# ModelRange {model, config, dims, line_start, line_end} is 0-indexed
+# half-open; FileBoundary {sha256, total_lines, ranges} covers frozen
+# files; GrowingFileEntry covers fallback (single-model, growing)
+# files. The dropped third-party variants (i64 line numbers, version
+# String "1", 1-based-inclusive ranges) do NOT validate here.
+#
+# `files` and `fallback_single_model` are maps keyed by basename; the
+# value shapes are pinned, the keys are arbitrary by design.
+apiVersion: v3.2.0
+kind: DataContract
+id: chimney.boundary-manifest
+name: boundary-manifest
+version: 1.0.0
+status: active
+description: 'The loader boundary manifest: each embed6 output file mapped to its per-model line ranges.'
+freeze: true
+schema:
+  required:
+    - name: version
+      logicalType: integer
+      description: Manifest version (u32; the canonical variant — the dropped FB7-U3 variant used a String "1").
+    - name: derived_from
+      logicalType: object
+      properties:
+        required:
+          - name: frozen_counts_source
+            logicalType: string
+            description: Where the frozen per-shard counts came from.
+          - name: totals_source
+            logicalType: string
+            description: Where the file totals came from.
+          - name: model_strings_source
+            logicalType: string
+            description: Where the model strings came from.
+      description: Where the manifest's numbers came from.
+    - name: files
+      logicalType: map
+      value_shape:
+        required:
+          - name: sha256
+            logicalType: string
+            description: sha256_hex of the frozen file's bytes.
+          - name: total_lines
+            logicalType: integer
+            description: Total lines in the file.
+          - name: ranges
+            logicalType: array
+            items: object
+            item_shape:
+              required:
+                - name: model
+                  logicalType: string
+                  description: Model string (the DB identity).
+                - name: config
+                  logicalType: string
+                  description: Model config string (model/input_type/dtype).
+                - name: dims
+                  logicalType: integer
+                  description: Vector dims for this model (from the provider table).
+                - name: line_start
+                  logicalType: integer
+                  description: Range start, 0-indexed, inclusive.
+                - name: line_end
+                  logicalType: integer
+                  description: Range end, 0-indexed, exclusive.
+            description: Per-model line ranges, 0-indexed half-open.
+      description: 'Frozen files by basename: sha + total + ranges.'
+    - name: fallback_single_model
+      logicalType: map
+      value_shape:
+        required:
+          - name: model
+            logicalType: string
+            description: The file's single model.
+          - name: config
+            logicalType: string
+            description: Model config string (model/input_type/dtype).
+          - name: dims
+            logicalType: integer
+            description: Vector dims for this model (from the provider table).
+          - name: total_lines
+            logicalType: integer
+            description: Total lines at derivation time (grows; never re-checked for staleness).
+          - name: growing_file
+            logicalType: boolean
+            description: Always true for fallback entries.
+          - name: ranges
+            logicalType: array
+            items: object
+            item_shape:
+              required:
+                - name: model
+                  logicalType: string
+                  description: Model string (the DB identity).
+                - name: config
+                  logicalType: string
+                  description: Model config string (model/input_type/dtype).
+                - name: dims
+                  logicalType: integer
+                  description: Vector dims for this model (from the provider table).
+                - name: line_start
+                  logicalType: integer
+                  description: Range start, 0-indexed, inclusive.
+                - name: line_end
+                  logicalType: integer
+                  description: Range end, 0-indexed, exclusive.
+            description: Per-model line ranges, 0-indexed half-open (one range for a fallback file).
+      description: Fallback (single-model, growing) files by basename.

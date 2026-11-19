@@ -1,4 +1,4 @@
-# Data contract: embedding row (CHIMNEY 10/10 C5, ODCS-style).
+# Data contract: embedding row (CHIMNEY 10/10 C5, ODCS-style; D2 v1.1.0).
 #
 # One line of a provider-output JSONL file as consumed by the loader
 # (etl-load-embeddings/src/load.rs per-line loop). Field set pinned to
@@ -18,19 +18,24 @@
 # is a bad_dims row). Do NOT tighten items to number-only without removing
 # the prescan — real provider output carries nonfinite components.
 #
-# TODO: ODCS v3.2 `logicalType: vector` with `dimensions` is the native
-# spelling for this field, but dims are model-dependent (1024/2048/3072)
-# and pinned by the loader's provider table, not by this contract. A
-# future contract version may add a per-model vector check.
+# v1.1.0 (D2): `embedding` is the ODCS v3.2 `vector` logicalType with NO
+# fixed `dimensions` in this file — dims are model-dependent
+# (384/768/1024/2048/3072 across the loader's provider table) and the
+# table is the authority, not this contract. The loader passes the
+# resolved model's dims per row via `Contract::validate_with_params`;
+# a dims mismatch FAILS validation as `vector_dimension_mismatch`.
+# Do NOT pin a single `dimensions` here: it would reject every model
+# but one.
 # TODO: any producer field not pinned here (historical embed6 files were
 # produced by older tooling) surfaces as a freeze rejection in the loader's
 # rejects file — visible, not silent. If a real producer field shows up,
 # add it here as optional and bump the version.
-apiVersion: odcs/v3.2
+apiVersion: v3.2.0
 kind: DataContract
 id: chimney.embedding
 name: embedding
-version: 1.0.0
+version: 1.1.0
+status: active
 description: 'One pre-computed embedding row: a chunk_id plus its vector, as written by an embed binary.'
 freeze: true
 schema:
@@ -39,9 +44,9 @@ schema:
       logicalType: string
       description: Chunk this vector belongs to; must join to the chunks table.
     - name: embedding
-      logicalType: array
+      logicalType: vector
       items: [number, string]
-      description: The vector (f32 components; nonfinite components arrive as prescan sentinel strings).
+      description: The vector (f32 components; nonfinite components arrive as prescan sentinel strings). Length enforced per row by the loader from the provider table.
   optional:
     - name: model
       logicalType: string

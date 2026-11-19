@@ -1,0 +1,42 @@
+# Data contract: loader file rejection (CHIMNEY 10/10 D2, ODCS-style).
+#
+# `<basename>.file-rejected.json`, as written by the loader's
+# preflight (etl-load-embeddings/src/load.rs) from
+# `FileRejection` (etl-load-embeddings/src/provenance.rs): a
+# whole-file rejection under the forward rule — the record is
+# persisted, then the run aborts with zero rows inserted. The JSON
+# is scrubbed at write time (C1): the reason quotes the provenance
+# error, which quotes input-file content.
+#
+# `sampled_row_keys` is an array of key-lists (one list per sampled
+# row); the contract checks the outer array-of-arrays shape only —
+# the inner key names are input-dependent by design.
+# `ledger_seq` is null until the ledger entry for the rejection is
+# written.
+apiVersion: v3.2.0
+kind: DataContract
+id: chimney.file-rejection
+name: file-rejection
+version: 1.0.0
+status: active
+description: 'One whole-file loader rejection: which file, its hash, sampled row keys, and the reason.'
+freeze: true
+schema:
+  required:
+    - name: path
+      logicalType: string
+      description: Rejected file's path.
+    - name: sha256
+      logicalType: string
+      description: sha256_hex of the rejected file's bytes.
+    - name: sampled_row_keys
+      logicalType: array
+      items: array
+      description: Key names sampled from the file's rows (one list per sampled row).
+    - name: ledger_seq
+      logicalType: integer
+      nullable: true
+      description: Ledger seq of the rejection entry; null until written.
+    - name: reason
+      logicalType: string
+      description: Why the file was rejected.
