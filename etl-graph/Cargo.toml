@@ -1,0 +1,40 @@
+[package]
+name = "etl-graph"
+version = "0.1.0"
+edition = "2021"
+description = "Graph store for the Lucidota system / Krampus Express CHIMNEY pipeline (CHIMNEY 10/10 Wave E, backlog E6 / R5 §1): SQLite recursive-CTE backend (always available) + LadybugDB backend (feature-gated), with a measure-first eval proving whether deep traversal needs more than CTEs."
+
+[features]
+default = []
+# LadybugDB backend. Default OFF: the eval (see EVAL.md) decides
+# default vs optional, and the C++ core is a documented exception to
+# the 100%-Rust rule (see src/lib.rs). Building with this feature
+# requires LBUG_BUILD_FROM_SOURCE=1 (set repo-wide in
+# .cargo/config.toml; enforced fail-closed by build.rs) plus CMake,
+# a C++ toolchain, and OpenSSL 3 headers.
+ladybug = ["dep:lbug"]
+
+[dependencies]
+blake2 = { workspace = true }
+chrono = { workspace = true }
+etl-bounded-io = { path = "../etl-bounded-io" }
+etl-schema = { path = "../etl-schema" }
+# rusqlite 0.38, same version + features as etl-pipeline / chimney /
+# etl-load-embeddings: the SQLite CTE backend is the eval's control
+# arm and the default graph store. Already in the workspace lock.
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+# E6 pin: LadybugDB pinned EXACT (=0.22.3). R5 verified 0.22.1
+# (2026-10-28); 0.22.3 (2026-11-06) is the latest 0.22.x and the
+# version that builds here — see the build smoke test
+# (tests/smoke_ladybug.rs) and EVAL.md for the pin record. Never
+# float this version: LadybugDB storage formats churn across minors
+# (R5 §1) and the crate's own default build downloads an unpinned
+# "latest" prebuilt archive (defeated by LBUG_BUILD_FROM_SOURCE=1).
+# No default features: lbug's `arrow` feature would pull arrow 55
+# alongside the workspace's pinned arrow 60.1.0, and bulk load here
+# goes through COPY FROM CSV, not Arrow.
+lbug = { version = "=0.22.3", optional = true, default-features = false }

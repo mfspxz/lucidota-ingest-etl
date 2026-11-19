@@ -1,0 +1,29 @@
+# CHIMNEY 10/10 Wave E, backlog E6 (LadybugDB graph store).
+#
+# The `lbug` crate's build.rs DEFAULTS to downloading a prebuilt
+# liblbug.a from GitHub releases ("latest" when LBUG_VERSION is unset
+# — unpinned, and a network fetch at build time). That default breaks
+# two E6 gates at once: the pinned version (0.22.x line, exact pin
+# after a build smoke test) and no network fetch at build time after
+# the initial crates.io fetch.
+#
+# Setting LBUG_BUILD_FROM_SOURCE here forces every build in this
+# worktree to compile the C++ core from the sources bundled in the
+# published `lbug` crate instead. Cargo `[env]` entries apply to all
+# processes cargo spawns, including build scripts — so this reaches
+# lbug's build.rs, not just etl-graph's own. etl-graph/build.rs adds a
+# fail-closed gate that aborts the build if the variable is somehow
+# missing when the `ladybug` feature is on, and
+# etl-graph/tests/smoke_ladybug.rs asserts at runtime that
+# lbug::get_library_source() == "source".
+#
+# The source build needs CMake + a C++ toolchain + OpenSSL 3 headers
+# (find_package(OpenSSL 3 REQUIRED) in the LadybugDB CMakeLists).
+# The only CMake network touch (FetchContent for cpptrace) is guarded
+# by ENABLE_BACKTRACES, which defaults to FALSE — verified by reading
+# lbug-src/CMakeLists.txt in the published 0.22.3 crate. No other
+# network fetch happens at build time; the first build in this lane
+# ran with curl/wget/git shadowed by failing stubs and succeeded
+# (see etl-graph/EVAL.md).
+[env]
+LBUG_BUILD_FROM_SOURCE = "1"
