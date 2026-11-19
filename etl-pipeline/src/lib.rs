@@ -48,4 +48,5 @@ pub use flow::{
     validate_source_doc_for_parse, validate_stage_item_for_stage, BoundaryViolation,
     PipelineConfig, PipelineError, PipelineRun,
 };
+pub use etl_monitor::{Monitor, MonitorReport, Status as MonitorStatus};
 pub use receipt::{PipelineReceipt, StageReceipt};

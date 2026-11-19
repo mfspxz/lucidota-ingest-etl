@@ -27,6 +27,7 @@ use etl_guard::{
     mappers::{live_db_path, Receipt, ReconciliationCounts},
     run_guard, GuardConfig, GuardError, GuardRun,
 };
+use etl_monitor::{Monitor, MonitorReport};
 use etl_parse::{run_parse, ParseConfig, ParseError, ParseRun};
 use etl_stage::{
     db::{stored_source_hashes, StageDb},
@@ -176,6 +177,11 @@ pub struct PipelineRun {
     pub docs_skipped: u64,
     pub docs_quarantined: u64,
     pub docs_failed: u64,
+    /// Five-pillar monitor report (C8): freshness / quality / volume /
+    /// schema / lineage, computed from this run's own receipts and
+    /// counts. Local-only assessment — no network, no telemetry.
+    /// Rendered as the `monitors` section of `run_summary`.
+    pub monitors: MonitorReport,
 }
 
 impl PipelineRun {
@@ -410,6 +416,12 @@ pub fn run_pipeline(
         etl_guard::register_checkpoints(h, &config.run_dir)
     })?;
 
+    // Five-pillar monitor (C8): run start. The driver never reads the
+    // wall clock — the run timestamp is caller-supplied
+    // (config.discovered_at), so freshness ages are deterministic.
+    let mut monitor = Monitor::new(&config.run_id, config.discovered_at);
+    monitor.set_expected_order(&["custody", "parse", "extract", "embed", "stage", "guard"]);
+
     // Stage 1: custody.
     let custody = run_custody(
         host,
@@ -425,6 +437,23 @@ pub fn run_pipeline(
         ctx,
     )?;
     crash_check(config, "custody")?;
+    // Run inputs: every discovered doc, with its source-file mtime for
+    // the freshness pillar. The custody URI is the source path (u1
+    // scan); a relative URI resolves against the scan root. A file
+    // that cannot be stat'ed records no mtime (freshness says so)
+    // instead of failing the run. Quarantined docs are inputs too —
+    // they were discovered, and their quarantine reasons come from
+    // the partition below (single source, no double count).
+    monitor.set_input_records(custody.discovered);
+    for outcome in &custody.outcomes {
+        monitor.record_input(&outcome.uri, source_mtime(config, &outcome.uri));
+    }
+    for q in &custody.quarantined {
+        monitor.record_input(&q.uri, source_mtime(config, &q.uri));
+    }
+    // Custody in/out is not comparable: the input is the filesystem,
+    // not records.
+    monitor.record_stage("custody", 0, custody.discovered, false);
     let docs: Vec<organelle_contracts::SourceDoc> =
         custody.outcomes.iter().map(|o| o.doc.clone()).collect();
     // C7 transition gate: custody→parse. A doc that fails the shape
@@ -447,6 +476,14 @@ pub fn run_pipeline(
         &docs,
     )?;
     crash_check(config, "parse")?;
+    // Parse turns docs into chunks: a unit change, not comparable.
+    monitor.record_stage("parse", custody.discovered, parse.chunks_total, false);
+    // Chunk-level quarantines: reasons only — they do not feed the
+    // doc-level quality rate. Doc-level parse quarantines come from
+    // the partition below (single source).
+    for q in &parse.quarantined_chunks {
+        monitor.record_quarantine_event(&q.reason, 1);
+    }
     let chunks: Vec<Chunk> = parse
         .outcomes
         .iter()
@@ -472,6 +509,8 @@ pub fn run_pipeline(
         &chunks,
     )?;
     crash_check(config, "extract")?;
+    // Extract turns chunks into triples: a unit change, not comparable.
+    monitor.record_stage("extract", extract.chunks_in, extract.triples.len() as u64, false);
 
     // Idempotency filter (G1.3): exclude chunks already staged with a
     // matching source hash. The DB may not exist yet (first run) —
@@ -506,6 +545,14 @@ pub fn run_pipeline(
         &chunks_to_embed,
     )?;
     crash_check(config, "embed")?;
+    // Embed is chunk-in / chunk-out: comparable, so the volume drop
+    // rule applies. Chunk-level quarantines are reasons only;
+    // provider rejections surface as doc-level quarantines via the
+    // partition below (a rejected doc is quarantined, not skipped).
+    monitor.record_stage("embed", embed.chunks_in, embed.outcomes.len() as u64, true);
+    for q in &embed.quarantined {
+        monitor.record_quarantine_event(&q.reason, 1);
+    }
 
     // Stage 5: stage the newly embedded items. The DB may not exist
     // yet (first run on a fresh copy) — initialize it with the
@@ -551,11 +598,17 @@ pub fn run_pipeline(
         &items,
     )?;
     crash_check(config, "stage")?;
+    // Stage is item-in / item-out: comparable.
+    monitor.record_stage("stage", stage.items_in, stage.outcomes.len() as u64, true);
 
     // Doc-level partition (guard counts): computed BEFORE the guard
     // runs and asserted to cover exactly — the guard's WO-136 checks
     // the same identity, so a partition bug fails the run twice over.
-    let (docs_indexed, docs_skipped, docs_quarantined, docs_failed) =
+    // The partition also returns one quarantine reason per quarantined
+    // doc: it owns the classification, so it is the single source for
+    // the quality pillar — the quarantine numerator equals
+    // docs_quarantined exactly, by construction.
+    let ((docs_indexed, docs_skipped, docs_quarantined, docs_failed), quarantine_reasons) =
         partition_docs(&custody, &parse, &embed, &stage, &chunks);
     let partition_sum = docs_indexed + docs_skipped + docs_quarantined + docs_failed;
     if partition_sum != custody.discovered {
@@ -563,6 +616,9 @@ pub fn run_pipeline(
             "doc partition {partition_sum} != discovered {}",
             custody.discovered
         )));
+    }
+    for reason in &quarantine_reasons {
+        monitor.record_quarantine(reason);
     }
 
     // Stage 6: guard over the pipeline evidence.
@@ -577,6 +633,7 @@ pub fn run_pipeline(
         &stage,
         (docs_indexed, docs_skipped, docs_quarantined, docs_failed),
     )?;
+    monitor.record_stage("guard", guard.checks.len() as u64, guard.checks.len() as u64, true);
 
     // Seal the pipeline receipt over the six stage manifests.
     let stages: [(&str, &str, u64, u64); 6] = [
@@ -595,6 +652,14 @@ pub fn run_pipeline(
     }
     let receipt = PipelineReceipt::seal(&config.run_id, receipts, config.discovered_at);
 
+    // Monitor finish (C8): the receipt chain verifies here, so the
+    // lineage pillar judges the chain this run actually sealed. The
+    // finish time is the caller-supplied run timestamp — the driver
+    // never reads the wall clock, so start and finish share it.
+    monitor.set_chain_verified(receipt.verify());
+    monitor.finish(config.discovered_at);
+    let monitors = monitor.report();
+
     Ok(PipelineRun {
         custody,
         parse,
@@ -608,6 +673,7 @@ pub fn run_pipeline(
         docs_skipped,
         docs_quarantined,
         docs_failed,
+        monitors,
     })
 }
 
@@ -631,6 +697,29 @@ fn crash_check(config: &PipelineConfig, stage: &str) -> Result<(), PipelineError
         return Err(PipelineError::InjectedCrash(stage.to_string()));
     }
     Ok(())
+}
+
+/// Source-file mtime (unix seconds) for the freshness pillar.
+/// The custody URI is a `file://` URI (etl-custody `uri_for_path`),
+/// so the scheme is stripped before stat'ing; a relative path
+/// resolves against the scan root. `None` when the file cannot be
+/// stat'ed (moved, deleted, or a non-file URI) — the monitor reports
+/// unassessed freshness instead of failing the run.
+fn source_mtime(config: &PipelineConfig, uri: &str) -> Option<i64> {
+    let stripped = uri.strip_prefix("file://").unwrap_or(uri);
+    let path = PathBuf::from(stripped);
+    let meta = std::fs::metadata(&path).ok().or_else(|| {
+        if path.is_relative() {
+            std::fs::metadata(config.source_root.join(&path)).ok()
+        } else {
+            None
+        }
+    })?;
+    meta.modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64)
 }
 
 /// The G1.3 idempotency filter: chunks whose id is already in the
@@ -797,13 +886,15 @@ fn build_receipt_chain(
 /// Priority: failed (any chunk failed at embed) > quarantined
 /// (custody/parse doc-level, or zero chunks and not indexed) >
 /// skipped (all chunks already staged) > indexed (≥1 staged chunk).
+/// Returns the counts plus one quarantine reason per quarantined doc
+/// (the quality pillar's single source — see `run_pipeline`).
 fn partition_docs(
     custody: &CustodyRun,
     parse: &ParseRun,
     embed: &EmbedRun,
     stage: &StageRun,
     chunks: &[Chunk],
-) -> (u64, u64, u64, u64) {
+) -> ((u64, u64, u64, u64), Vec<String>) {
     let chunk_doc: HashMap<&str, &str> = chunks
         .iter()
         .map(|c| (c.chunk_id.as_str(), c.source_id.as_str()))
@@ -814,21 +905,26 @@ fn partition_docs(
         .filter_map(|f| chunk_doc.get(f.chunk_id.as_str()).copied())
         .collect();
     // Provider-rejected chunks (422 content safety) are terminal for
-    // this run — the doc counts as quarantined, not skipped.
-    let rejected_docs: HashSet<&str> = embed
+    // this run — the doc counts as quarantined, not skipped. One
+    // reason per doc (first rejection wins when a doc has several).
+    let rejected_docs: HashMap<&str, &str> = embed
         .rejected
         .iter()
-        .filter_map(|r| chunk_doc.get(r.chunk_id.as_str()).copied())
+        .filter_map(|r| {
+            chunk_doc
+                .get(r.chunk_id.as_str())
+                .map(|sid| (*sid, r.reason.as_str()))
+        })
         .collect();
     let quarantined_custody: HashSet<&str> = custody
         .quarantined
         .iter()
         .map(|q| q.uri.as_str())
         .collect();
-    let quarantined_parse: HashSet<&str> = parse
+    let quarantined_parse: HashMap<&str, &str> = parse
         .quarantined_docs
         .iter()
-        .map(|q| q.uri.as_str())
+        .map(|q| (q.uri.as_str(), q.reason.as_str()))
         .collect();
     let staged_docs: HashSet<&str> = stage
         .outcomes
@@ -846,22 +942,26 @@ fn partition_docs(
     let mut skipped = 0u64;
     let mut quarantined = 0u64;
     let mut failed = 0u64;
+    let mut quarantine_reasons: Vec<String> = Vec::new();
     // Every discovered doc: custody outcomes + custody quarantines.
     // (Parse quarantines are a subset of custody outcomes.)
     for outcome in &custody.outcomes {
         let sid = outcome.source_id.as_str();
         if failed_docs.contains(sid) {
             failed += 1;
-        } else if quarantined_parse.contains(outcome.uri.as_str())
-            || rejected_docs.contains(sid)
-        {
+        } else if let Some(reason) = quarantined_parse.get(outcome.uri.as_str()) {
             quarantined += 1;
+            quarantine_reasons.push((*reason).to_string());
+        } else if let Some(reason) = rejected_docs.get(sid) {
+            quarantined += 1;
+            quarantine_reasons.push((*reason).to_string());
         } else if staged_docs.contains(sid) {
             indexed += 1;
         } else if chunks_by_doc.get(sid).copied().unwrap_or(0) == 0 {
             // Produced no chunks and nothing staged: quarantined
             // (empty/whitespace-only docs land here).
             quarantined += 1;
+            quarantine_reasons.push("produced no chunks".to_string());
         } else {
             // Has chunks, none failed/rejected/quarantined, none
             // staged: all were already staged (G1.3 second run).
@@ -869,12 +969,20 @@ fn partition_docs(
         }
     }
     quarantined += quarantined_custody.len() as u64;
-    (indexed, skipped, quarantined, failed)
+    for q in &custody.quarantined {
+        quarantine_reasons.push(q.reason.clone());
+    }
+    debug_assert_eq!(
+        quarantine_reasons.len() as u64,
+        quarantined,
+        "one quarantine reason per quarantined doc"
+    );
+    ((indexed, skipped, quarantined, failed), quarantine_reasons)
 }
 
 /// A JSON summary of one pipeline run (queryable, numbers only).
 pub fn run_summary(run: &PipelineRun) -> Value {
-    serde_json::json!({
+    let mut summary = serde_json::json!({
         "run_id": run.receipt.run_id,
         "manifest_id": run.receipt.manifest_id,
         "receipt_verifies": run.receipt.verify(),
@@ -902,7 +1010,11 @@ pub fn run_summary(run: &PipelineRun) -> Value {
         "docs_skipped": run.docs_skipped,
         "docs_quarantined": run.docs_quarantined,
         "docs_failed": run.docs_failed,
-    })
+    });
+    // Five-pillar monitors (C8): the whole report, computed from this
+    // run's own receipts and counts — no second summary file.
+    summary["monitors"] = serde_json::to_value(&run.monitors).unwrap_or(Value::Null);
+    summary
 }
 
 #[cfg(test)]
@@ -996,6 +1108,19 @@ mod tests {
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("hello.txt"), "hello pipeline\nworld of graphs\n").unwrap();
         std::fs::write(src.join("notes.md"), "# Notes\n\nSome text about Rust and graphs.\n").unwrap();
+        src
+    }
+
+    /// A corpus with zero quarantines: both docs are markdown with
+    /// headers, so u2 format detection accepts them. (The standard
+    /// fixture's hello.txt quarantines — "unknown (no content
+    /// markers)" — which is the quality-FAIL test's input, not this
+    /// one's.)
+    fn fixture_clean_corpus(run_dir: &PathBuf) -> PathBuf {
+        let src = run_dir.join("sources");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("notes.md"), "# Notes\n\nSome text about Rust and graphs.\n").unwrap();
+        std::fs::write(src.join("more.md"), "# More\n\nFurther text about pipelines and evidence.\n").unwrap();
         src
     }
 
@@ -1261,6 +1386,102 @@ mod tests {
                 BoundaryViolation::EmptyString { boundary: "pipeline:embed-stage", field }
             );
         }
+    }
+
+    #[test]
+    fn run_summary_carries_monitors_section() {
+        let run_dir = unique_temp_dir("monitors");
+        let src = fixture_clean_corpus(&run_dir);
+        let config = test_config(&run_dir, &src, "pipe-mon-1");
+        let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
+        let provider = FakeProvider::new(8);
+        let _guard = CwdGuard::enter(&run_dir);
+        let run = run_pipeline(&host, &config, &organelle_core_adapter::flow_context(), &provider)
+            .expect("pipeline runs");
+        // Typed report on the run: fresh fixture files, full volume,
+        // six stages in order with a verified chain, no quarantines.
+        assert_eq!(run.monitors.pillars.freshness.status, etl_monitor::Status::Ok);
+        assert_eq!(run.monitors.pillars.volume.status, etl_monitor::Status::Ok);
+        assert_eq!(run.monitors.pillars.lineage.status, etl_monitor::Status::Ok);
+        assert_eq!(run.monitors.pillars.quality.status, etl_monitor::Status::Ok);
+        // No contract in force yet (C5): schema WARNs, so worst is WARN.
+        assert_eq!(run.monitors.pillars.schema.status, etl_monitor::Status::Warn);
+        assert_eq!(run.monitors.worst, etl_monitor::Status::Warn);
+        // The quality numerator equals the doc partition, by construction.
+        assert_eq!(
+            run.monitors.pillars.quality.details["quarantined_records"],
+            run.docs_quarantined
+        );
+        // And the JSON summary carries the same section under "monitors".
+        let summary = run_summary(&run);
+        assert_eq!(summary["monitors"]["worst"], "warn");
+        assert_eq!(summary["monitors"]["pillars"]["volume"]["status"], "ok");
+        assert_eq!(summary["monitors"]["pillars"]["freshness"]["status"], "ok");
+        assert_eq!(summary["monitors"]["pillars"]["lineage"]["status"], "ok");
+        assert_eq!(
+            summary["monitors"]["pillars"]["lineage"]["details"]["stages_executed"]
+                .as_array()
+                .expect("stage list")
+                .len(),
+            6
+        );
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn standard_fixture_run_flags_quality_fail() {
+        // The standard fixture quarantines hello.txt at parse (u2
+        // format detection: no content markers) — 1 of 2 docs, a 50%
+        // quarantine rate, which crosses the FAIL threshold. The
+        // monitor reports the run honestly; the fixture is the dirty
+        // input, not a broken monitor.
+        let run_dir = unique_temp_dir("monitors-dirty");
+        let src = fixture_corpus(&run_dir);
+        let config = test_config(&run_dir, &src, "pipe-mon-dirty");
+        let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
+        let provider = FakeProvider::new(8);
+        let _guard = CwdGuard::enter(&run_dir);
+        let run = run_pipeline(&host, &config, &organelle_core_adapter::flow_context(), &provider)
+            .expect("pipeline runs");
+        assert_eq!(run.docs_quarantined, 1);
+        assert_eq!(run.monitors.pillars.quality.status, etl_monitor::Status::Fail);
+        assert_eq!(run.monitors.worst, etl_monitor::Status::Fail);
+        assert_eq!(
+            run.monitors.pillars.quality.details["quarantined_records"],
+            run.docs_quarantined
+        );
+        assert_eq!(
+            run.monitors.pillars.quality.details["quarantine_rate_pct"].as_f64(),
+            Some(50.0)
+        );
+        assert!(
+            run.monitors.pillars.quality.reason.contains("no content markers"),
+            "reason carries the quarantine reason: {}",
+            run.monitors.pillars.quality.reason
+        );
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn empty_corpus_run_flags_volume_fail() {
+        let run_dir = unique_temp_dir("monitors-empty");
+        let src = run_dir.join("sources");
+        std::fs::create_dir_all(&src).unwrap();
+        let config = test_config(&run_dir, &src, "pipe-mon-empty");
+        let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
+        let provider = FakeProvider::new(8);
+        let _guard = CwdGuard::enter(&run_dir);
+        let run = run_pipeline(&host, &config, &organelle_core_adapter::flow_context(), &provider)
+            .expect("empty run completes");
+        assert_eq!(run.custody.discovered, 0);
+        assert_eq!(run.monitors.pillars.volume.status, etl_monitor::Status::Fail);
+        assert_eq!(run.monitors.worst, etl_monitor::Status::Fail);
+        let summary = run_summary(&run);
+        assert_eq!(summary["monitors"]["pillars"]["volume"]["status"], "fail");
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&run_dir);
     }
 }
 

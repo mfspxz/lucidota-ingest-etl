@@ -9,6 +9,7 @@ blake2 = { workspace = true }
 digest = { workspace = true }
 etl-bounded-io = { path = "../etl-bounded-io" }
 etl-schema = { path = "../etl-schema" }
+etl-monitor = { path = "../etl-monitor" }
 etl-scrub = { path = "../etl-scrub" }
 organelle-contracts = { path = "../organelle-contracts" }
 serde = { workspace = true }

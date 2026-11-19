@@ -30,6 +30,7 @@ pub mod receipt;
 pub mod stage;
 
 pub use checks::{Check, CheckResult};
+pub use etl_monitor::{Monitor, MonitorReport, Status as MonitorStatus};
 pub use ingest_stages::{
     validate_chunking_output, validate_normalize_output, BoundaryViolation,
 };
