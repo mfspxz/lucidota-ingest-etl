@@ -153,11 +153,14 @@ fn failing_run_emits_start_and_fail() {
     let out = base.join("out");
     // The embed binary exits nonzero immediately: the embed stage
     // fails, the pipeline fails closed, no manifest is sealed.
+    // --allow-egress (D5): without it the run fails at the egress
+    // gate (exit 2) before ever reaching the embed stage, and this
+    // test would pin the wrong failure.
     let output = run_ingest(
         &corpus,
         &out,
         "lineage-fail-1",
-        &["--embed-bin", "/bin/false"],
+        &["--embed-bin", "/bin/false", "--allow-egress"],
     );
     assert_eq!(output.status.code(), Some(1));
     assert!(!out.join("manifest.json").exists(), "no manifest on failure");
