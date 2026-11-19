@@ -23,6 +23,7 @@ edition = "2021"
 organelle-core = { path = "../../organelle/core" }
 etl-arrow = { path = "../etl-arrow" }
 etl-bounded-io = { path = "../etl-bounded-io" }
+etl-lineage = { path = "../etl-lineage" }
 etl-schema = { path = "../etl-schema" }
 etl-scrub = { path = "../etl-scrub" }
 clap = { workspace = true }

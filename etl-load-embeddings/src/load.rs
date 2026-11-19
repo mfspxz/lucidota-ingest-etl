@@ -545,11 +545,176 @@ fn dedup_pre_pass(
 /// FILE is the full record).
 const REJECTED_REPORT_CAP: usize = 100;
 
+/// Per-process loader run counter: two loads in one process with
+/// identical inputs and the same created_at second still get
+/// distinct run ids (the counter is the discriminator).
+static LOADER_RUN_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The loader run's id. The loader has no caller-supplied run id, so
+/// one is derived from the run inputs: the DB path, the sorted input
+/// file paths, the created_at stamp, the process id, and a
+/// per-process counter. Unique per load (pid + counter discriminate
+/// identical inputs); the counter also discriminates two loads in
+/// one process in the same second.
+fn loader_run_id(cfg: &LoadConfig) -> String {
+    let n = LOADER_RUN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut h = Sha256::new();
+    h.update(b"chimney-loader-run/1");
+    h.update(b"\x00");
+    h.update(cfg.db_path.to_string_lossy().as_bytes());
+    h.update(b"\x00");
+    let mut inputs: Vec<&PathBuf> = cfg.input_files.iter().collect();
+    inputs.sort();
+    for f in inputs {
+        h.update(f.to_string_lossy().as_bytes());
+        h.update(b"\x00");
+    }
+    h.update(cfg.created_at.as_bytes());
+    h.update(b"\x00");
+    h.update(std::process::id().to_string().as_bytes());
+    h.update(b"\x00");
+    h.update(n.to_string().as_bytes());
+    let digest = format!("{:x}", h.finalize());
+    format!("load-{}", &digest[..16])
+}
+
+/// The loader's lineage directory: the rejected-rows dir (the
+/// loader's file-output dir — rejected rows and whole-file
+/// rejections land there). `resolve_defaults` fills an empty
+/// rejected dir from the DB parent; a config that skipped it gets
+/// the same formula here, locally (the config itself is untouched).
+fn loader_lineage_dir(cfg: &LoadConfig) -> PathBuf {
+    if !cfg.rejected_dir.as_os_str().is_empty() {
+        return cfg.rejected_dir.clone();
+    }
+    let parent = cfg
+        .db_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    parent.join("rejected")
+}
+
 /// Run the parametrized load. Same checks, same order as the Python original,
 /// plus preflight / dedup-select / audit.
+///
+/// OpenLineage events (D3): START before preflight, COMPLETE after
+/// the report seals, FAIL on any error — all appended to
+/// `openlineage.jsonl` in the rejected-rows dir (the loader's
+/// file-output dir), next to the rejected rows. The lineage write
+/// never fails the load (START/COMPLETE warn and continue; FAIL is
+/// best-effort and never masks the load error). The loader has no
+/// monitor, so no monitors facet is ever emitted; the COMPLETE event
+/// references the sealed report id as the manifest id.
 pub fn load_embeddings(
     cfg: &LoadConfig,
     conn: &mut rusqlite::Connection,
+) -> Result<LoadReport, LoadError> {
+    let run_id = loader_run_id(cfg);
+    let started_unix = chrono::Utc::now().timestamp();
+    let lineage = etl_lineage::LineageEmitter::new(&loader_lineage_dir(cfg));
+    let lineage_ctx = etl_lineage::RunContext::new(
+        "etl-load-embeddings",
+        &run_id,
+        None,
+        RunVersion::current(),
+    );
+    let inputs: Vec<etl_lineage::Dataset> = cfg
+        .input_files
+        .iter()
+        .map(|p| etl_lineage::Dataset::file(p))
+        .collect();
+    let outputs = vec![etl_lineage::Dataset::sqlite(&cfg.db_path)];
+    if let Err(e) = lineage.emit(&etl_lineage::RunEvent::new(
+        etl_lineage::EventType::Start,
+        &lineage_ctx,
+        etl_lineage::EventSpec {
+            event_time_unix: started_unix,
+            nominal_start_unix: started_unix,
+            inputs: inputs.clone(),
+            outputs: outputs.clone(),
+            ..Default::default()
+        },
+    )) {
+        eprintln!("warning: could not write lineage START event: {e}");
+    }
+
+    let mut contracts: Vec<etl_schema::ContractRef> = Vec::new();
+    match load_embeddings_inner(cfg, conn, &mut contracts) {
+        Ok(report) => {
+            // COMPLETE: the sealed report id is the loader's
+            // manifest id; the contracts come from the sealed
+            // report; input datasets gain their governing contract
+            // facet (additive metadata — START listed the same
+            // datasets without it).
+            let completed_unix = chrono::Utc::now().timestamp();
+            let complete_ctx = etl_lineage::RunContext::new(
+                "etl-load-embeddings",
+                &run_id,
+                None,
+                report.run_version.clone(),
+            );
+            let embedding_ref = report.contracts.iter().find(|c| c.name == "embedding");
+            let version = report.run_version.clone();
+            let inputs = inputs
+                .into_iter()
+                .map(|ds| match embedding_ref {
+                    Some(r) => ds.with_contract(r, &version),
+                    None => ds,
+                })
+                .collect();
+            if let Err(e) = lineage.emit(&etl_lineage::RunEvent::new(
+                etl_lineage::EventType::Complete,
+                &complete_ctx,
+                etl_lineage::EventSpec {
+                    event_time_unix: completed_unix,
+                    nominal_start_unix: started_unix,
+                    nominal_end_unix: Some(completed_unix),
+                    inputs,
+                    outputs,
+                    manifest_id: Some(&report.report_id),
+                    contracts: &report.contracts,
+                    ..Default::default()
+                },
+            )) {
+                eprintln!("warning: could not write lineage COMPLETE event: {e}");
+            }
+            Ok(report)
+        }
+        Err(e) => {
+            // FAIL, best-effort: the contracts the run loaded before
+            // failing ride along (possibly empty when the failure was
+            // the contract load itself).
+            let failed_unix = chrono::Utc::now().timestamp();
+            lineage.emit_best_effort(&etl_lineage::RunEvent::new(
+                etl_lineage::EventType::Fail,
+                &lineage_ctx,
+                etl_lineage::EventSpec {
+                    event_time_unix: failed_unix,
+                    nominal_start_unix: started_unix,
+                    nominal_end_unix: Some(failed_unix),
+                    inputs,
+                    outputs,
+                    contracts: &contracts,
+                    error_message: Some(&e.to_string()),
+                    ..Default::default()
+                },
+            ));
+            Err(e)
+        }
+    }
+}
+
+/// The load core (see [`load_embeddings`]): preflight -> setup ->
+/// proof -> dedup-select -> per-line -> post-load -> drain -> audit
+/// -> receipt. `contracts_out` receives the shipped contracts the
+/// run loaded, so a failed run's FAIL event still names the
+/// contracts that governed it.
+fn load_embeddings_inner(
+    cfg: &LoadConfig,
+    conn: &mut rusqlite::Connection,
+    contracts_out: &mut Vec<etl_schema::ContractRef>,
 ) -> Result<LoadReport, LoadError> {
     let mut check_order: Vec<String> = Vec::new();
     let table = provider_table_map();
@@ -588,6 +753,16 @@ pub fn load_embeddings(
                 "shipped file-rejection contract unusable: {e}"
             ))
         })?;
+
+    // D3: the contracts this run loaded, for the FAIL event — a
+    // failed run's lineage still names the contracts that governed
+    // it (the sealed report carries the same four on success).
+    contracts_out.extend([
+        embedding_contract.reference(),
+        boundary_manifest_contract.reference(),
+        rejected_row_contract.reference(),
+        file_rejection_contract.reference(),
+    ]);
 
     // ---- manifest resolution (part of preflight) ----
     // --manifest given: load + validate. Absent: derive at load time for
@@ -2120,6 +2295,110 @@ mod tests {
             .expect("file-rejection contract parses")
             .validate(&rej)
             .expect("file rejection must satisfy its contract");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // D3 lineage tests: a fixture load emits START + COMPLETE with a
+    // matching runId; a rejected load emits START + FAIL. The events
+    // land in openlineage.jsonl in the rejected-rows dir (the
+    // loader's file-output dir), and validate against the
+    // OpenLineage shape.
+
+    #[test]
+    fn lineage_start_complete_on_success() {
+        let dir = tmpdir("lineage-ok");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "hello");
+        let path = dir.join("in.jsonl");
+        write_jsonl(&path, &[row_json("c1", None, 1024, 1.0)]);
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path];
+        let report = load_embeddings(&cfg, &mut conn).unwrap();
+        assert_eq!(report.stats.inserted, 1);
+        let events =
+            etl_lineage::read_events(&cfg.rejected_dir.join("openlineage.jsonl"))
+                .expect("lineage file written");
+        assert_eq!(events.len(), 2, "one START + one COMPLETE");
+        assert_eq!(events[0]["eventType"], "START");
+        assert_eq!(events[1]["eventType"], "COMPLETE");
+        assert_eq!(events[0]["run"]["runId"], events[1]["run"]["runId"]);
+        assert_eq!(events[1]["job"]["name"], "etl-load-embeddings");
+        // COMPLETE references the sealed report id as the manifest
+        // id, and the contracts facet carries the real versions from
+        // the report.
+        assert_eq!(
+            events[1]["runFacets"]["lucidota_run"]["manifest_id"],
+            report.report_id
+        );
+        assert_eq!(
+            events[1]["runFacets"]["lucidota_run_version"]["run_version"]["commit"],
+            report.run_version.commit
+        );
+        let facet_contracts = events[1]["runFacets"]["lucidota_contracts"]["contracts"]
+            .as_array()
+            .expect("contracts facet is a list");
+        assert_eq!(facet_contracts.len(), 4);
+        assert_eq!(facet_contracts[0]["name"], "embedding");
+        // The version is the live contract's, never a hardcoded copy.
+        assert_eq!(
+            facet_contracts[0]["version"],
+            etl_schema::embedding_contract().expect("embedding contract").version
+        );
+        // Input datasets gain the embedding contract facet on
+        // COMPLETE (additive metadata — START listed them bare).
+        assert_eq!(
+            events[1]["inputs"][0]["facets"]["lucidota_schema"]["contract"]["name"],
+            "embedding"
+        );
+        assert!(events[0]["inputs"][0]["facets"].is_null());
+        // No monitors facet: the loader has no monitor.
+        assert!(events[1]["runFacets"]["lucidota_monitors"].is_null());
+        for e in &events {
+            assert!(etl_lineage::validate_event_json(e).is_ok(), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lineage_start_fail_on_whole_file_rejection() {
+        let dir = tmpdir("lineage-fail");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "t");
+        let path = dir.join("nomodel.jsonl");
+        write_jsonl(&path, &[row_json("c1", None, 1024, 1.0)]);
+        let mut cfg = LoadConfig::mixed();
+        cfg.db_path = db.clone();
+        cfg.created_at = "2026-11-19T00:00:00+00:00".to_string();
+        cfg.input_files = vec![path];
+        cfg.resolve_defaults();
+        let err = load_embeddings(&cfg, &mut conn).unwrap_err();
+        assert!(err.to_string().contains("no per-row model and no manifest"));
+        let events =
+            etl_lineage::read_events(&cfg.rejected_dir.join("openlineage.jsonl"))
+                .expect("lineage file written");
+        assert_eq!(events.len(), 2, "one START + one FAIL");
+        assert_eq!(events[0]["eventType"], "START");
+        assert_eq!(events[1]["eventType"], "FAIL");
+        assert_eq!(events[0]["run"]["runId"], events[1]["run"]["runId"]);
+        let msg = events[1]["runFacets"]["errorMessage"]["message"]
+            .as_str()
+            .expect("FAIL carries an error message");
+        assert!(msg.contains("no per-row model and no manifest"), "{msg}");
+        // The contracts the run loaded before failing ride on FAIL.
+        assert_eq!(
+            events[1]["runFacets"]["lucidota_contracts"]["contracts"]
+                .as_array()
+                .expect("contracts facet is a list")
+                .len(),
+            4
+        );
+        // A failed run seals nothing: no manifest id.
+        assert!(events[1]["runFacets"]["lucidota_run"]["manifest_id"].is_null());
+        for e in &events {
+            assert!(etl_lineage::validate_event_json(e).is_ok(), "{e}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -29,6 +29,7 @@ members = [
     "etl-monitor",
     "etl-digest",
     "etl-arrow",
+    "etl-lineage",
 ]
 
 [workspace.dependencies]

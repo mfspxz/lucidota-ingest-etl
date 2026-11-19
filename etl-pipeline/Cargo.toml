@@ -15,6 +15,7 @@ edition = "2021"
 [dependencies]
 organelle-host = { path = "../../organelles/crates/organelle-host" }
 etl-bounded-io = { path = "../etl-bounded-io" }
+etl-lineage = { path = "../etl-lineage" }
 etl-monitor = { path = "../etl-monitor" }
 etl-digest = { path = "../etl-digest" }
 # D7: the run version bound into PipelineReceipt (RunVersion lives in

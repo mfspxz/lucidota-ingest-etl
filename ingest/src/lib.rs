@@ -355,6 +355,37 @@ pub fn run(args: Args) -> ExitCode {
 
     let t0 = Instant::now();
 
+    // OpenLineage events (D3): START now, COMPLETE in finish(), FAIL
+    // on either error path below. The emitter never fails the run: a
+    // START write failure warns and continues; a FAIL write is
+    // best-effort and never masks the original error. The START
+    // carries no contracts or monitors — the stages have not run yet,
+    // so neither exists; COMPLETE carries both from the sealed
+    // manifest.
+    let lineage_started_unix = chrono::Utc::now().timestamp();
+    let lineage = etl_lineage::LineageEmitter::new(&out);
+    let lineage_ctx = etl_lineage::RunContext::new(
+        "ingest",
+        &run_id,
+        None,
+        etl_schema::RunVersion::current(),
+    );
+    let lineage_inputs = vec![etl_lineage::Dataset::file(&root)];
+    let lineage_outputs = ingest_output_datasets(&out);
+    if let Err(e) = lineage.emit(&etl_lineage::RunEvent::new(
+        etl_lineage::EventType::Start,
+        &lineage_ctx,
+        etl_lineage::EventSpec {
+            event_time_unix: lineage_started_unix,
+            nominal_start_unix: lineage_started_unix,
+            inputs: lineage_inputs.clone(),
+            outputs: lineage_outputs.clone(),
+            ..Default::default()
+        },
+    )) {
+        eprintln!("warning: could not write lineage START event: {e}");
+    }
+
     // Five-pillar monitor (C8ing): built at run start with the stage
     // order this run executes; the pipeline feeds it the rest — input
     // mtimes from the walk output (freshness), per-stage counts
@@ -417,6 +448,24 @@ pub fn run(args: Args) -> ExitCode {
     let manifest: RunManifest = match pipeline.run(&genesis) {
         Ok(m) => m,
         Err(e) => {
+            // FAIL event first, best-effort — the FAIL event is the
+            // most important one, but a failed write must never mask
+            // the pipeline error. No manifest id, contracts, or
+            // monitors: a failed run seals nothing.
+            let failed_unix = chrono::Utc::now().timestamp();
+            lineage.emit_best_effort(&etl_lineage::RunEvent::new(
+                etl_lineage::EventType::Fail,
+                &lineage_ctx,
+                etl_lineage::EventSpec {
+                    event_time_unix: failed_unix,
+                    nominal_start_unix: lineage_started_unix,
+                    nominal_end_unix: Some(failed_unix),
+                    inputs: lineage_inputs.clone(),
+                    outputs: lineage_outputs.clone(),
+                    error_message: Some(&e.to_string()),
+                    ..Default::default()
+                },
+            ));
             eprintln!(
                 "PIPELINE FAILED (fail-closed, no manifest sealed): {}",
                 etl_scrub::scrub(&e.to_string())
@@ -438,21 +487,88 @@ pub fn run(args: Args) -> ExitCode {
         &model,
         seed,
         t0,
+        &lineage,
+        lineage_started_unix,
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            // FAIL event, best-effort: the pipeline sealed a manifest
+            // but finishing failed, so which sealed artifacts landed
+            // is unknown — the event claims only the failure (plus the
+            // code version, which is a property of the binary, not of
+            // the run's outputs).
+            let failed_unix = chrono::Utc::now().timestamp();
+            let fail_ctx = etl_lineage::RunContext::new(
+                "ingest",
+                &run_id,
+                None,
+                manifest.run_version.clone(),
+            );
+            lineage.emit_best_effort(&etl_lineage::RunEvent::new(
+                etl_lineage::EventType::Fail,
+                &fail_ctx,
+                etl_lineage::EventSpec {
+                    event_time_unix: failed_unix,
+                    nominal_start_unix: lineage_started_unix,
+                    nominal_end_unix: Some(failed_unix),
+                    inputs: lineage_inputs,
+                    outputs: lineage_outputs,
+                    error_message: Some(&e.to_string()),
+                    ..Default::default()
+                },
+            ));
             eprintln!("error: {}", etl_scrub::scrub(&e.to_string()));
             ExitCode::from(1)
         }
     }
 }
 
+/// The ingest run's output datasets, each with its governing
+/// contract facet. Parse-or-empty, same precedent as the stages'
+/// `contracts()`: a broken shipped contract fails the run closed in
+/// the stages, so a sealed run never sees a missing facet here — but
+/// START precedes the stages, so a missing contract degrades to no
+/// facet rather than failing the run. `digest.txt` has no dataset:
+/// it is the text twin of `digest.json`, which carries the digest
+/// contract.
+fn ingest_output_datasets(out: &Path) -> Vec<etl_lineage::Dataset> {
+    let version = etl_schema::RunVersion::current();
+    let specs: [(
+        &str,
+        fn() -> Result<etl_schema::Contract, etl_schema::ContractError>,
+    ); 9] = [
+        ("files.jsonl", etl_schema::file_contract),
+        ("chunks.jsonl", etl_schema::chunk_contract),
+        ("entities.jsonl", etl_schema::entity_contract),
+        ("edges.jsonl", etl_schema::edge_contract),
+        ("quarantine.jsonl", etl_schema::quarantine_contract),
+        ("run-params.json", etl_schema::run_params_contract),
+        ("run-summary.json", etl_schema::run_summary_contract),
+        ("manifest.json", etl_schema::manifest_contract),
+        ("digest.json", etl_schema::digest_contract),
+    ];
+    specs
+        .iter()
+        .map(|(name, load)| {
+            let ds = etl_lineage::Dataset::file(&out.join(name));
+            match load() {
+                Ok(c) => ds.with_contract(&c.reference(), &version),
+                Err(_) => ds,
+            }
+        })
+        .collect()
+}
+
 /// Post-pipeline outputs: verify the sealed manifest, write
 /// manifest.json, patch run-params.json with the corpus exclusions,
-/// write run-summary.json, seal and write the run digest, and print
-/// the summary + digest to stdout. Every failure is a typed
-/// [`IngestError`] (C9) — the old code `assert!`ed the manifest and
-/// `.expect("write …")`ed every write.
+/// write run-summary.json, seal and write the run digest, emit the
+/// OpenLineage COMPLETE event (D3), and print the summary + digest
+/// to stdout. Every failure is a typed [`IngestError`] (C9) — the
+/// old code `assert!`ed the manifest and `.expect("write …")`ed
+/// every write. The COMPLETE event is the last output, after the
+/// digest: it references the sealed manifest id. A lineage write
+/// failure warns and continues — the manifest and digest are already
+/// sealed, and a lineage failure must not fail a sealed run.
 #[allow(clippy::too_many_arguments)]
 fn finish(
     run_id: &str,
@@ -465,6 +581,8 @@ fn finish(
     model: &str,
     seed: u64,
     t0: Instant,
+    lineage: &etl_lineage::LineageEmitter,
+    lineage_started_unix: i64,
 ) -> Result<(), IngestError> {
     if !manifest.verify() {
         return Err(IngestError::ManifestVerify);
@@ -583,6 +701,34 @@ fn finish(
     let digest = build_run_digest(run_id, manifest, out, &count);
     etl_digest::write_digest(out, &digest)
         .map_err(|e| IngestError::Io(format!("write digest.txt/digest.json: {e}")))?;
+
+    // OpenLineage COMPLETE (D3): the last output, after the digest.
+    // Contracts + monitors come from the sealed manifest (real data);
+    // the run version is the sealed receipt's version.
+    let completed_unix = chrono::Utc::now().timestamp();
+    let complete_ctx = etl_lineage::RunContext::new(
+        "ingest",
+        run_id,
+        None,
+        manifest.run_version.clone(),
+    );
+    if let Err(e) = lineage.emit(&etl_lineage::RunEvent::new(
+        etl_lineage::EventType::Complete,
+        &complete_ctx,
+        etl_lineage::EventSpec {
+            event_time_unix: completed_unix,
+            nominal_start_unix: lineage_started_unix,
+            nominal_end_unix: Some(completed_unix),
+            inputs: vec![etl_lineage::Dataset::file(root)],
+            outputs: ingest_output_datasets(out),
+            manifest_id: Some(&manifest.manifest_id),
+            contracts: &manifest.contracts,
+            monitors: manifest.monitors.as_ref(),
+            error_message: None,
+        },
+    )) {
+        eprintln!("warning: could not write lineage COMPLETE event: {e}");
+    }
 
     println!("{}", etl_scrub::scrub(&summary_json));
     print!("{}", digest.to_text());
@@ -727,6 +873,7 @@ mod tests {
         let dir = unique_temp_dir("ok");
         std::fs::write(dir.join("run-params.json"), "{}").unwrap();
         let manifest = sealed_manifest();
+        let lineage = etl_lineage::LineageEmitter::new(&dir);
         let out = finish(
             "run",
             "corpus",
@@ -738,12 +885,30 @@ mod tests {
             "auto",
             0,
             Instant::now(),
+            &lineage,
+            1_763_000_000,
         );
         assert!(out.is_ok(), "{out:?}");
         assert!(dir.join("manifest.json").is_file());
         assert!(dir.join("run-summary.json").is_file());
         assert!(dir.join("digest.json").is_file());
         assert!(dir.join("digest.txt").is_file());
+        // D3: finish() emits the COMPLETE event (START is run()'s
+        // job, so this direct call yields exactly one event).
+        let events = etl_lineage::read_events(&dir.join("openlineage.jsonl"))
+            .expect("lineage file written");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["eventType"], "COMPLETE");
+        assert_eq!(events[0]["job"]["name"], "ingest");
+        assert_eq!(
+            events[0]["runFacets"]["lucidota_run"]["manifest_id"],
+            manifest.manifest_id
+        );
+        assert!(
+            etl_lineage::validate_event_json(&events[0]).is_ok(),
+            "COMPLETE event must validate: {}",
+            events[0]
+        );
         let rp: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("run-params.json")).unwrap())
                 .unwrap();
@@ -770,6 +935,7 @@ mod tests {
         let mut manifest = sealed_manifest();
         manifest.manifest_id = "deadbeef".to_string();
         assert!(!manifest.verify());
+        let lineage = etl_lineage::LineageEmitter::new(&dir);
         let e = finish(
             "run",
             "corpus",
@@ -781,11 +947,15 @@ mod tests {
             "auto",
             0,
             Instant::now(),
+            &lineage,
+            1_763_000_000,
         )
         .unwrap_err();
         assert!(matches!(e, IngestError::ManifestVerify), "{e:?}");
         assert!(e.to_string().contains("Fix: "), "{e}");
         assert!(!dir.join("manifest.json").exists(), "no outputs on failure");
+        // D3: no COMPLETE on a failed finish (run() emits the FAIL).
+        assert!(!dir.join("openlineage.jsonl").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -796,6 +966,7 @@ mod tests {
         let blocker = dir.join("not-a-dir");
         std::fs::write(&blocker, b"x").unwrap();
         let manifest = sealed_manifest();
+        let lineage = etl_lineage::LineageEmitter::new(&blocker);
         let e = finish(
             "run",
             "corpus",
@@ -807,6 +978,8 @@ mod tests {
             "auto",
             0,
             Instant::now(),
+            &lineage,
+            1_763_000_000,
         )
         .unwrap_err();
         assert!(matches!(e, IngestError::Io(_)), "{e:?}");
@@ -820,6 +993,7 @@ mod tests {
         let dir = unique_temp_dir("badjson");
         std::fs::write(dir.join("run-params.json"), "{not json").unwrap();
         let manifest = sealed_manifest();
+        let lineage = etl_lineage::LineageEmitter::new(&dir);
         let e = finish(
             "run",
             "corpus",
@@ -831,6 +1005,8 @@ mod tests {
             "auto",
             0,
             Instant::now(),
+            &lineage,
+            1_763_000_000,
         )
         .unwrap_err();
         assert!(matches!(e, IngestError::Json(_)), "{e:?}");

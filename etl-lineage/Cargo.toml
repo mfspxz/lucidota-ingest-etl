@@ -1,0 +1,15 @@
+[package]
+name = "etl-lineage"
+version = "0.1.0"
+edition = "2021"
+description = "OpenLineage-compatible run events for CHIMNEY (10/10 Wave D, D3): START/COMPLETE/FAIL + facets from every run, written as local JSONL (openlineage.jsonl in the run dir, next to the digest). LOCAL ONLY: no transport, no endpoint — lineage never leaves the box unless the operator moves the file."
+
+[dependencies]
+etl-schema = { path = "../etl-schema" }
+etl-monitor = { path = "../etl-monitor" }
+etl-scrub = { path = "../etl-scrub" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
