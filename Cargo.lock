@@ -454,13 +454,19 @@ name = "chimney"
 version = "0.1.0"
 dependencies = [
  "cf-embed",
+ "chrono",
  "clap",
  "etl-exchange",
+ "etl-lint",
  "etl-load-embeddings",
+ "etl-schema",
+ "etl-scrub",
  "fb-embed",
  "ingest",
+ "ingest-etl",
  "merge-embeddings",
  "nv-embed",
+ "rusqlite",
 ]
 
 [[package]]

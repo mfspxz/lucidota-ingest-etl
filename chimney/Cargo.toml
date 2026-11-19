@@ -2,18 +2,31 @@
 name = "chimney"
 version = "0.1.0"
 edition = "2021"
-description = "CHIMNEY: the single consolidated ETL binary — one binary, seven subcommands (ingest, nv-embed, fb-embed, cf-embed, merge-embeddings, etl-load-embeddings, etl-rpm-rs)"
+description = "CHIMNEY: the single consolidated ETL binary — one binary, eight subcommands (ingest, nv-embed, fb-embed, cf-embed, merge-embeddings, etl-load-embeddings, etl-rpm-rs, plan)"
 
 [[bin]]
 name = "chimney"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { workspace = true }
 clap = { workspace = true }
+etl-lint = { path = "../etl-lint" }
+etl-load-embeddings = { path = "../etl-load-embeddings" }
+etl-schema = { path = "../etl-schema" }
+etl-scrub = { path = "../etl-scrub" }
 ingest = { path = "../ingest" }
+ingest-etl = { path = "../ingest-etl" }
 nv-embed = { path = "../nv-embed" }
 fb-embed = { path = "../fb-embed" }
 cf-embed = { path = "../cf-embed" }
 merge-embeddings = { path = "../merge-embeddings" }
-etl-load-embeddings = { path = "../etl-load-embeddings" }
 etl-exchange = { path = "../etl-exchange" }
+# rusqlite 0.38, same version + features as etl-load-embeddings
+# (already in the lock): plan opens a --db read-only for its
+# embedded/blocked summary. No new dependency version.
+rusqlite = { version = "0.38", features = ["bundled"] }
+
+[dev-dependencies]
+# Integration tests build scratch loader-schema DBs; same lock entry.
+rusqlite = { version = "0.38", features = ["bundled"] }
