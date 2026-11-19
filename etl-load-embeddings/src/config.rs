@@ -208,6 +208,8 @@ pub enum LoadError {
     Dedup(String),
     #[error("audit error: {0}")]
     Audit(String),
+    #[error("schema contract error: {0}")]
+    Contract(String),
     #[error("bounded read: {0}")]
     BoundedRead(#[from] BoundedReadError),
     #[error("{0}")]

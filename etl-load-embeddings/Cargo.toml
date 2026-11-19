@@ -22,6 +22,7 @@ edition = "2021"
 [dependencies]
 organelle-core = { path = "../../organelle/core" }
 etl-bounded-io = { path = "../etl-bounded-io" }
+etl-schema = { path = "../etl-schema" }
 etl-scrub = { path = "../etl-scrub" }
 rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { workspace = true }

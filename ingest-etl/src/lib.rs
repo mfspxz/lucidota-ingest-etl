@@ -25,11 +25,13 @@ pub mod hash;
 pub mod ingest_stages;
 pub mod manifest;
 pub mod pipeline;
+pub mod quarantine;
 pub mod receipt;
 pub mod stage;
 
 pub use checks::{Check, CheckResult};
 pub use manifest::RunManifest;
 pub use pipeline::{Pipeline, PipelineError};
+pub use quarantine::QuarantinedRecord;
 pub use receipt::{StageReceipt, ETL_PIPELINE_VERSION};
 pub use stage::{hash_records, Metrics, Record, Stage, StageError, StageKind, StageOutput};

@@ -78,5 +78,11 @@ pub trait Stage {
     fn checks(&self) -> Vec<Check> {
         Vec::new()
     }
+    /// Schema contracts this stage enforces, as `{name, version}` refs.
+    /// The pipeline collects them into the run manifest so a run is
+    /// auditable against its contracts. Default: none.
+    fn contracts(&self) -> Vec<etl_schema::ContractRef> {
+        Vec::new()
+    }
     fn run(&self, input: &[Record]) -> Result<StageOutput, StageError>;
 }

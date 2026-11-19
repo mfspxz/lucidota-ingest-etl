@@ -68,6 +68,10 @@ impl Pipeline {
         let mut receipts = Vec::with_capacity(self.stages.len());
         let mut input_hash = source_hash.to_string();
         let mut prev_records: Vec<Record> = Vec::new();
+        // Schema contracts enforced during the run (CHIMNEY 10/10 C5):
+        // collected from every stage, deduped, sorted by (name, version)
+        // so the sealed manifest is deterministic.
+        let mut contracts: Vec<etl_schema::ContractRef> = Vec::new();
 
         for (i, stage) in self.stages.iter().enumerate() {
             let input_records: &[Record] = if i == 0 { &[] } else { &prev_records };
@@ -108,8 +112,15 @@ impl Pipeline {
             ));
             input_hash = output_hash;
             prev_records = output.records;
+            contracts.extend(stage.contracts());
         }
 
-        Ok(RunManifest::seal(&self.run_id, receipts))
+        contracts.sort();
+        contracts.dedup();
+        Ok(RunManifest::seal_with_contracts(
+            &self.run_id,
+            receipts,
+            contracts,
+        ))
     }
 }

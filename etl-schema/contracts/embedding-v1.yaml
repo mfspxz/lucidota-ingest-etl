@@ -1,0 +1,55 @@
+# Data contract: embedding row (CHIMNEY 10/10 C5, ODCS-style).
+#
+# One line of a provider-output JSONL file as consumed by the loader
+# (etl-load-embeddings/src/load.rs per-line loop). Field set pinned to
+# the three producers:
+#   - nv-embed (nv-embed/src/main.rs): chunk_id, embedding, model, model_version
+#   - fb-embed (fb-embed/src/main.rs): chunk_id, embedding, model, model_version
+#   - cf-embed (cf-embed/src/main.rs OutputLine): chunk_id, model, embedding,
+#     usage (batch usage object on the FIRST line of each batch, null otherwise)
+# The loader itself only reads chunk_id / embedding / model; model_version
+# and usage ride along and must not trip the freeze gate.
+#
+# `embedding` items accept number OR string: the loader's prescan rewrites
+# bare NaN/Infinity/-Infinity tokens to the sentinel strings "__NAN__",
+# "__POS_INF__", "__NEG_INF__" BEFORE parsing (load.rs prescan_nonfinite),
+# so a nonfinite component arrives as a string. The contract checks SHAPE;
+# extract_vec enforces the sentinel whitelist downstream (any other string
+# is a bad_dims row). Do NOT tighten items to number-only without removing
+# the prescan — real provider output carries nonfinite components.
+#
+# TODO: ODCS v3.2 `logicalType: vector` with `dimensions` is the native
+# spelling for this field, but dims are model-dependent (1024/2048/3072)
+# and pinned by the loader's provider table, not by this contract. A
+# future contract version may add a per-model vector check.
+# TODO: any producer field not pinned here (historical embed6 files were
+# produced by older tooling) surfaces as a freeze rejection in the loader's
+# rejects file — visible, not silent. If a real producer field shows up,
+# add it here as optional and bump the version.
+apiVersion: odcs/v3.2
+kind: DataContract
+id: chimney.embedding
+name: embedding
+version: 1.0.0
+description: 'One pre-computed embedding row: a chunk_id plus its vector, as written by an embed binary.'
+freeze: true
+schema:
+  required:
+    - name: chunk_id
+      logicalType: string
+      description: Chunk this vector belongs to; must join to the chunks table.
+    - name: embedding
+      logicalType: array
+      items: [number, string]
+      description: The vector (f32 components; nonfinite components arrive as prescan sentinel strings).
+  optional:
+    - name: model
+      logicalType: string
+      description: Per-row model (primary model identity in MIXED mode; may be absent when a manifest governs).
+    - name: model_version
+      logicalType: string
+      description: Provider-reported model version string (nv-embed / fb-embed).
+    - name: usage
+      logicalType: object
+      nullable: true
+      description: Batch usage object (cf-embed, first line of each batch only; null on all other lines).
