@@ -27,6 +27,7 @@ members = [
     "etl-lint",
     "etl-schema",
     "etl-monitor",
+    "etl-digest",
 ]
 
 [workspace.dependencies]

@@ -1,0 +1,18 @@
+[package]
+name = "etl-digest"
+version = "0.1.0"
+edition = "2021"
+
+# The signed run digest (CHIMNEY 10/10 B5, BENCHMARK.md §5 steal #6):
+# every run ends with a readable digest of what landed, what was
+# rejected, and what to do next — human-readable text (digest.txt,
+# the salad) plus a machine-readable JSON twin (digest.json) carrying
+# the SAME numbers. Sealed by extending the run's existing seal (the
+# manifest id + a receipt-style content hash), never a second
+# envelope. No network, no telemetry — same as etl-monitor.
+
+[dependencies]
+etl-monitor = { path = "../etl-monitor" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
