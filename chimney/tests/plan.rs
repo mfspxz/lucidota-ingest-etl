@@ -173,14 +173,16 @@ fn plan_counts_agree_with_real_run() {
     }
     // Non-UTF8 file: skipped by both plan and the real run.
     std::fs::write(corpus.join("binary.bin"), [0xff, 0xfe, 0x00, 0x01]).unwrap();
-    // NOTE: no too-large file here — the REAL run fails closed on
-    // one (WalkStage's `too_large` record carries no `sha256_raw`,
-    // so NormalizeStage's C7 output gate rejects it). That is
-    // pre-existing pipeline behavior, not plan's to fix; plan's own
-    // too_large counting is pinned separately below in
-    // `plan_reports_skipped_files`.
+    // Too-large file (C7fix): 20,000 bytes against a 10,000-byte cap
+    // (big.md at 5,000 bytes stays under it). Before the C7fix the
+    // REAL run failed closed on this — WalkStage's `too_large`
+    // record carries no `sha256_raw`, so NormalizeStage's C7 output
+    // gate rejected it — and this fixture had no too-large file.
+    // The gate now treats `sha256_raw` as optional on skips, so the
+    // run completes and plan/run agreement covers the skip too.
+    std::fs::write(corpus.join("huge.md"), "z".repeat(20_000)).unwrap();
 
-    // Real run first (same --exclude-dir).
+    // Real run first (same --exclude-dir, same --max-file-bytes).
     let real_out = base.join("real-out");
     let real = Command::new(chimney())
         .args([
@@ -196,6 +198,8 @@ fn plan_counts_agree_with_real_run() {
             "agree-1",
             "--exclude-dir",
             "vendored",
+            "--max-file-bytes",
+            "10000",
         ])
         .output()
         .unwrap();
@@ -216,7 +220,7 @@ fn plan_counts_agree_with_real_run() {
     // Plan with the same args.
     let plan_out = base.join("plan-out");
     let planned = plan_cmd(&corpus, &plan_out)
-        .args(["--exclude-dir", "vendored"])
+        .args(["--exclude-dir", "vendored", "--max-file-bytes", "10000"])
         .output()
         .unwrap();
     assert!(
@@ -225,8 +229,8 @@ fn plan_counts_agree_with_real_run() {
         String::from_utf8_lossy(&planned.stderr)
     );
     let stdout = String::from_utf8_lossy(&planned.stdout);
-    // small.md + big.md ingested; binary.bin non_utf8; hidden files
-    // in excluded dirs never seen.
+    // small.md + big.md ingested; huge.md too_large, binary.bin
+    // non_utf8; hidden files in excluded dirs never seen.
     assert!(
         stdout.contains(&format!("files: {real_files} to ingest")),
         "plan files must match real run ({real_files}): {stdout}"
@@ -235,17 +239,18 @@ fn plan_counts_agree_with_real_run() {
         stdout.contains(&format!("chunks: {real_chunks} (estimate")),
         "plan chunks must match real run ({real_chunks}): {stdout}"
     );
-    assert!(stdout.contains("skipped: 0 too_large, 1 non_utf8"), "{stdout}");
+    assert!(stdout.contains("skipped: 1 too_large, 1 non_utf8"), "{stdout}");
     assert_eq!(real_files, 2, "small.md + big.md only");
     assert_eq!(real_chunks, 4, "1 (small) + 3 (big, hard-split)");
 }
 
 #[test]
 fn plan_reports_skipped_files() {
-    // Plan-only: a too-large file (via --max-file-bytes) and a
-    // non-UTF8 file are both reported as skipped. The real run
-    // fails closed on a too-large file (see
-    // plan_counts_agree_with_real_run), so this stays plan-only.
+    // A too-large file (via --max-file-bytes) and a non-UTF8 file
+    // are both reported as skipped by plan — and (C7fix) the REAL
+    // run now completes over the same fixture instead of failing
+    // closed on the hash-less `too_large` record: the big file is
+    // skipped, not failed, and the manifest seals.
     let base = tmpdir("skipped");
     let corpus = base.join("corpus");
     std::fs::create_dir_all(&corpus).unwrap();
@@ -261,6 +266,43 @@ fn plan_reports_skipped_files() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("files: 1 to ingest"), "{stdout}");
     assert!(stdout.contains("skipped: 1 too_large, 1 non_utf8"), "{stdout}");
+
+    // The real run over the same fixture, same cap: completes, the
+    // manifest seals, and only ok.md lands in files.jsonl.
+    let real_out = base.join("real-out");
+    let real = Command::new(chimney())
+        .args([
+            "ingest",
+            "--corpus",
+            "skipped",
+            "--root",
+            corpus.to_str().unwrap(),
+            "--out",
+            real_out.to_str().unwrap(),
+            "--no-embed",
+            "--run-id",
+            "skipped-1",
+            "--max-file-bytes",
+            "100",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        real.status.success(),
+        "real ingest with a too-large file must complete: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    assert!(
+        real_out.join("manifest.json").is_file(),
+        "manifest must seal on a run with skipped files"
+    );
+    let files = std::fs::read_to_string(real_out.join("files.jsonl")).unwrap();
+    assert_eq!(files.lines().count(), 1, "only ok.md lands: {files}");
+    assert!(files.contains("ok.md"), "{files}");
+    assert!(!files.contains("large.md"), "too_large file must not land: {files}");
+    assert!(!files.contains("binary.bin"), "non_utf8 file must not land: {files}");
+    let chunks = std::fs::read_to_string(real_out.join("chunks.jsonl")).unwrap();
+    assert_eq!(chunks.lines().count(), 1, "one chunk from ok.md: {chunks}");
 }
 
 #[test]
