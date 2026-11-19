@@ -1,0 +1,31 @@
+[package]
+name = "etl-retrieve"
+version = "0.1.0"
+edition = "2021"
+description = "Hybrid retrieval over the CHIMNEY chunks/embeddings SQLite DB (CHIMNEY 10/10 Wave E, E1): FTS5 BM25 + sqlite-vec KNN fused by Reciprocal Rank Fusion (k=60). Shadow-index pattern: indexes are rebuildable derived tables, never authoritative. Brute-force fallback kept: an absent or stale vector index falls back to an exact scan. LOCAL ONLY: retrieval never calls a provider — the query embedding comes from a file."
+
+[dependencies]
+# sqlite-vec PINNED EXACT (=0.1.9) — the authorized new dependency for E1
+# (R3 §5: pin the 0.1.9 stable line, never the alpha line).
+# The crate statically links the vec0 C extension (SQLITE_CORE build);
+# etl-retrieve registers it via sqlite3_auto_extension, so there is no
+# runtime .so to find, load, or version-skew. Verified: vec_version()
+# returns v0.1.9 and the workspace builds offline after the fetch.
+sqlite-vec = "=0.1.9"
+# rusqlite 0.38, same version + features as etl-load-embeddings
+# (already in the lock). Bundled SQLite ships FTS5.
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+clap = { workspace = true }
+# Path dep, no new external dependency: reuse the canonical-DB
+# denylist (is_canonical_db) — retrieval WRITES shadow indexes into
+# the DB, so the canonical DB is refused exactly as the loader
+# refuses it.
+etl-load-embeddings = { path = "../etl-load-embeddings" }
+
+[dev-dependencies]
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde_json = { workspace = true }
