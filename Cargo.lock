@@ -404,6 +404,7 @@ dependencies = [
 name = "cf-embed"
 version = "0.1.0"
 dependencies = [
+ "etl-bounded-io",
  "etl-scrub",
  "reqwest",
  "serde",
@@ -793,6 +794,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "etl-bounded-io"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "etl-custody"
 version = "0.1.0"
 dependencies = [
@@ -814,6 +822,7 @@ name = "etl-embed"
 version = "0.1.0"
 dependencies = [
  "assembly-phase-9",
+ "etl-bounded-io",
  "etl-scrub",
  "organelle-contracts",
  "organelle-core",
@@ -912,6 +921,7 @@ name = "etl-load-embeddings"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "etl-bounded-io",
  "etl-scrub",
  "organelle-core",
  "rusqlite",
@@ -959,6 +969,7 @@ dependencies = [
 name = "etl-pipeline"
 version = "0.1.0"
 dependencies = [
+ "etl-bounded-io",
  "etl-custody",
  "etl-embed",
  "etl-exchange",
@@ -1022,6 +1033,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 name = "fb-embed"
 version = "0.1.0"
 dependencies = [
+ "etl-bounded-io",
  "etl-scrub",
  "reqwest",
  "serde",
@@ -1563,6 +1575,7 @@ dependencies = [
  "blake2",
  "chrono",
  "digest 0.10.7",
+ "etl-bounded-io",
  "etl-scrub",
  "serde",
  "serde_json",
@@ -1925,6 +1938,7 @@ dependencies = [
 name = "nv-embed"
 version = "0.1.0"
 dependencies = [
+ "etl-bounded-io",
  "etl-scrub",
  "reqwest",
  "serde",

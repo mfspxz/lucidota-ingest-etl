@@ -57,6 +57,10 @@
 //!   that did not exist yet. The handover step flips them when the doc
 //!   is written and signed.
 
+use etl_bounded_io::{
+    capture_output_bounded, read_file_capped, read_file_to_string_capped, BoundedReadError,
+    DEFAULT_MAX_PROVIDER_BYTES,
+};
 use crate::provider::{
     BatchOutcome, EmbedProvider, EmbedRequest, EmbedResponse, ProviderError,
     ProviderRejection, RoutedAwayChunk,
@@ -230,6 +234,9 @@ pub struct CfProxyProvider {
     call_seq: AtomicU64,
     binary: PathBuf,
     run_out_path: PathBuf,
+    /// Max bytes for any single provider-output read (C2). Default
+    /// 64 MiB; override with [`CfProxyProvider::with_max_provider_bytes`].
+    max_provider_bytes: u64,
 }
 
 impl CfProxyProvider {
@@ -258,7 +265,16 @@ impl CfProxyProvider {
             call_seq: AtomicU64::new(0),
             binary,
             run_out_path,
+            max_provider_bytes: DEFAULT_MAX_PROVIDER_BYTES,
         })
+    }
+
+    /// Override the bounded-read cap for provider output files
+    /// (default 64 MiB). Primarily for tests; production keeps the
+    /// default.
+    pub fn with_max_provider_bytes(mut self, limit: u64) -> Self {
+        self.max_provider_bytes = limit;
+        self
     }
 
     pub fn from_env(
@@ -332,6 +348,16 @@ impl CfProxyProvider {
         let stderr = etl_scrub::scrub(stderr);
         let stderr = stderr.as_ref();
         let lower = stderr.to_lowercase();
+        // Bounded-read failure inside the binary (C2): the proxy
+        // returned more than the cap. Permanent, never retried and
+        // never bisected — checked FIRST, before the 400 sniff: a
+        // byte count in the message could contain those digits.
+        if lower.contains("bounded-read limit") {
+            return permanent(format!(
+                "cf-embed failed (exit {exit_code:?}): {}",
+                stderr.trim()
+            ));
+        }
         if lower.contains("401") || lower.contains("unauthorized") {
             return permanent(
                 "cloudflare proxy auth failed (401): check CF_AI_PROXY_KEY".to_string(),
@@ -375,8 +401,9 @@ impl CfProxyProvider {
         out_path: &PathBuf,
         expected_ids: &[String],
     ) -> Result<Vec<EmbedResponse>, ProviderError> {
-        let raw = std::fs::read_to_string(out_path)
-            .map_err(|e| permanent(format!("read out file: {e}")))?;
+        // Bounded (C2): the output file is provider data; an
+        // oversized one fails with `ResponseTooLarge`, never OOMs.
+        let raw = read_file_to_string_capped(out_path, self.max_provider_bytes)?;
         let mut parsed: Vec<EmbedResponse> = Vec::new();
         for line in raw.lines() {
             let line = line.trim();
@@ -465,19 +492,17 @@ impl CfProxyProvider {
     }
 
     /// Append the raw lines of `src` to `dst` (byte-preserving).
-    fn append_file(src: &PathBuf, dst: &PathBuf) -> Result<(), ProviderError> {
+    /// Bounded (C2): `src` is a per-call provider output file.
+    fn append_file(src: &PathBuf, dst: &PathBuf, limit: u64) -> Result<(), ProviderError> {
         use std::io::Write;
-        let raw = match std::fs::read(src) {
+        let raw = match read_file_capped(src, limit) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => {
-                return Err(permanent(format!(
-                    "cannot read {} to accumulate into {}: {}",
-                    src.display(),
-                    dst.display(),
-                    e
-                )))
+            Err(BoundedReadError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(())
             }
+            Err(e) => return Err(e.into()),
         };
         if raw.is_empty() {
             return Ok(());
@@ -506,12 +531,19 @@ impl CfProxyProvider {
         self.write_input(&in_path, chunks)?;
         self.write_model_json(&model_path)?;
 
-        let output = std::process::Command::new(&self.binary)
-            .arg(&in_path)
-            .arg(&out_path)
-            .arg(&model_path)
-            .output()
-            .map_err(|e| permanent(format!("spawn cf-embed: {e}")))?;
+        // Bounded (C2): the child's stdout/stderr are provider output;
+        // Command::output() would buffer them unbounded.
+        let mut cmd = std::process::Command::new(&self.binary);
+        cmd.arg(&in_path).arg(&out_path).arg(&model_path);
+        let output = capture_output_bounded(
+            &mut cmd,
+            self.max_provider_bytes,
+            &format!("cf-embed {}", self.binary.display()),
+        )
+        .map_err(|e| match e {
+            BoundedReadError::TooLarge { .. } => ProviderError::from(e),
+            other => permanent(format!("spawn cf-embed: {other}")),
+        })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -522,7 +554,7 @@ impl CfProxyProvider {
         let responses = self.parse_out_file(&out_path, &expected_ids)?;
         // Accumulate into the per-model run artifact (U1 never used
         // run_out_path; the integrated provider does — mirrors fb_provider).
-        Self::append_file(&out_path, &self.run_out_path)?;
+        Self::append_file(&out_path, &self.run_out_path, self.max_provider_bytes)?;
         Ok(responses)
     }
 

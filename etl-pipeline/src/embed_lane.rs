@@ -55,9 +55,11 @@ use etl_exchange::{
     FallbackPlan, LaneBudget,
 };
 use etl_embed::cf_provider::{CfEmbedModel, CfProxyProvider, CfProxyProviderPair};
+use etl_bounded_io::{capped_lines, DEFAULT_MAX_PROVIDER_BYTES};
 use organelle_contracts::Chunk;
 use organelle_host::{CallContext, Host};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -546,6 +548,25 @@ impl EmbedProvider for PlanEmbedProvider {
                     });
                     return Err(ProviderError::Permanent { detail });
                 }
+                // Bounded-read overflow (C2) is a provider-side defect,
+                // not a quota event: log it like a permanent transport
+                // failure and surface the NAMED error (never retry, never
+                // switch providers — the next provider would hit the same
+                // oversized output).
+                Err(e @ ProviderError::ResponseTooLarge { .. }) => {
+                    let mut state = self.state.lock().map_err(|_| ProviderError::Permanent {
+                        detail: "plan provider state poisoned".into(),
+                    })?;
+                    state.log.push(AvailabilityEvent {
+                        ts: now,
+                        provider: id,
+                        model: id.model_id().to_string(),
+                        outcome: AvailabilityOutcome::TransportError,
+                        latency_ms: None,
+                        detail: e.to_string(),
+                    });
+                    return Err(e);
+                }
             }
         }
     }
@@ -617,10 +638,16 @@ fn first_acquirable_step(plan: &FallbackPlan, now: f64) -> Option<EmbedProviderI
 /// loudly there).
 fn read_skip_ids(path: &Path) -> HashSet<String> {
     let mut done = HashSet::new();
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(f) = std::fs::File::open(path) else {
         return done;
     };
-    for line in text.lines() {
+    let reader = BufReader::new(f);
+    // Bounded (C2): per-line cap on the skip file. This function is
+    // advisory/lenient by contract — on an oversized line, stop and
+    // return the set collected so far (the provider parses the same
+    // file strictly at construction and fails loudly there).
+    for line in capped_lines(reader, DEFAULT_MAX_PROVIDER_BYTES, &path.display().to_string()) {
+        let Ok(line) = line else { break };
         let line = line.trim();
         if line.is_empty() {
             continue;

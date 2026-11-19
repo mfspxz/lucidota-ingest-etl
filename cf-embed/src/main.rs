@@ -42,8 +42,12 @@
 //! (2s, 4s backoff) inside the binary; 4xx never retries (a 400 is a
 //! bad chunk — the provider bisects it out).
 
+use etl_bounded_io::{
+    capped_lines, limit_from_env, read_file_to_string_capped, read_to_end_capped,
+    DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_PROVIDER_BYTES,
+};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -52,6 +56,15 @@ const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KH
 const MAX_BATCH: usize = 100;
 const HTTP_TIMEOUT_SECS: u64 = 300;
 const MAX_ATTEMPTS: u32 = 3;
+
+/// Max bytes for any single provider read (HTTP response, file, line).
+/// Default 64 MiB; override with `CF_EMBED_MAX_RESPONSE_BYTES`.
+fn max_response_bytes() -> u64 {
+    limit_from_env(
+        "CF_EMBED_MAX_RESPONSE_BYTES",
+        DEFAULT_MAX_PROVIDER_BYTES,
+    )
+}
 
 /// The allowlist. Canonical table lives in etl-embed's `CfEmbedModel`;
 /// this mirror exists because cf-embed is a standalone binary crate
@@ -169,7 +182,21 @@ impl PostFn for ReqwestPost {
             match resp {
                 Ok(r) => {
                     let status = r.status();
-                    let text = r.text().unwrap_or_default();
+                    // Bounded (C2): the proxy body is capped; an
+                    // oversized body fails cleanly instead of OOMing,
+                    // and is never retried (the proxy returns the same
+                    // body again). A non-TooLarge read error degrades
+                    // to an empty body (the status is the signal).
+                    let text = match read_to_end_capped(r, max_response_bytes(), "proxy response")
+                    {
+                        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                        Err(e) if e.is_too_large() => {
+                            return Err(PostError {
+                                message: e.to_string(),
+                            });
+                        }
+                        Err(_) => String::new(),
+                    };
                     if status.is_success() {
                         return parse_success(&text, texts.len());
                     }
@@ -257,7 +284,9 @@ fn load_key() -> Result<String, String> {
     }
     let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
     let path = format!("{home}/workspace/keys/CF_AI_PROXY_KEY");
-    let raw = std::fs::read_to_string(&path).map_err(|e| {
+    // Bounded (C2): a key file is small; an oversized one is a
+    // misconfiguration, not a key.
+    let raw = read_file_to_string_capped(Path::new(&path), max_response_bytes()).map_err(|e| {
         format!("401 unauthorized: cannot read CF proxy key at {path}: {e}")
     })?;
     let key = raw.trim().to_string();
@@ -268,7 +297,8 @@ fn load_key() -> Result<String, String> {
 }
 
 fn load_model_config(path: &Path) -> Result<ModelConfig, String> {
-    let raw = std::fs::read_to_string(path)
+    // Bounded (C2): model.json is a small config file.
+    let raw = read_file_to_string_capped(path, max_response_bytes())
         .map_err(|e| format!("cannot read model.json {}: {e}", path.display()))?;
     let cfg: ModelConfig = serde_json::from_str(&raw).map_err(|e| {
         format!("model.json {} is not valid JSON: {e}", path.display())
@@ -295,10 +325,21 @@ fn load_model_config(path: &Path) -> Result<ModelConfig, String> {
 }
 
 fn read_input(path: &Path) -> Result<Vec<InputLine>, String> {
-    let raw = std::fs::read_to_string(path)
+    // Streamed (C2): the input file holds every chunk to embed and
+    // grows with the corpus; a whole-file read doubles peak memory
+    // (the items vec already holds all chunks by design, for batching).
+    let f = std::fs::File::open(path)
         .map_err(|e| format!("cannot read input {}: {e}", path.display()))?;
     let mut out = Vec::new();
-    for (lineno, line) in raw.lines().enumerate() {
+    for (lineno, line) in capped_lines(
+        BufReader::new(f),
+        DEFAULT_MAX_LINE_BYTES,
+        &path.display().to_string(),
+    )
+    .enumerate()
+    {
+        let line = line
+            .map_err(|e| format!("cannot read input {}: {e}", path.display()))?;
         let line = line.trim();
         if line.is_empty() {
             continue;

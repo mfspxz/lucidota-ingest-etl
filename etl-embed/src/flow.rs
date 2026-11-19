@@ -402,7 +402,9 @@ enum RetryOutcome {
 /// Call the provider with the WO-120 retry loop. `Retryable` failures
 /// retry with backoff; `Permanent` failures are a hard run error (the
 /// provider client is broken, not the input); `QuotaExhausted` is
-/// returned immediately, NEVER retried (WO-FB1-U4, G3).
+/// returned immediately, NEVER retried (WO-FB1-U4, G3);
+/// `ResponseTooLarge` is likewise never retried — the same provider
+/// returns the same oversized output (C2).
 fn embed_with_retries(
     provider: &dyn EmbedProvider,
     config: &EmbedConfig,
@@ -430,6 +432,14 @@ fn embed_with_retries(
                 // a content rejection (content rejections arrive as
                 // `rejected` rows inside Ok). Abort the run loudly.
                 return Err(RetryOutcome::Permanent(detail));
+            }
+            Err(ProviderError::ResponseTooLarge { what, limit }) => {
+                // Never retried: the same provider returns the same
+                // oversized output. A broken provider client, not a
+                // transient failure — abort the run loudly.
+                return Err(RetryOutcome::Permanent(format!(
+                    "{what} exceeds the {limit}-byte bounded-read limit"
+                )));
             }
             Err(ProviderError::QuotaExhausted { provider, detail, .. }) => {
                 // Never retried: a dead quota stays dead for the run.

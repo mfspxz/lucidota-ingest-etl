@@ -1,0 +1,8 @@
+[package]
+name = "etl-bounded-io"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded reads for provider output, model data, and HTTP responses (CHIMNEY 10/10 Wave C, backlog C2 / R6 W6)"
+
+[dependencies]
+thiserror = { workspace = true }

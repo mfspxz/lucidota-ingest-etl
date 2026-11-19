@@ -9,6 +9,7 @@ name = "fb-embed"
 path = "src/main.rs"
 
 [dependencies]
+etl-bounded-io = { path = "../etl-bounded-io" }
 etl-scrub = { path = "../etl-scrub" }
 reqwest = { workspace = true }
 serde = { workspace = true }

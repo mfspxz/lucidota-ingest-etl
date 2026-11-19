@@ -43,11 +43,15 @@
 //!     sha/total are NOT checked for growing files (they go stale by design).
 
 use crate::config::{lookup_provider_by_model, sha256_hex};
+use etl_bounded_io::{
+    capped_lines, read_file_to_string_capped, read_line_capped, BoundedReadError,
+    DEFAULT_MAX_PROVIDER_BYTES,
+};
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 /// Frozen pre-refire N per shard (ledger 14924; UNCHANGED by the refire).
@@ -119,6 +123,8 @@ pub enum ManifestError {
     Mismatch(String),
     #[error("missing: {0}")]
     Missing(String),
+    #[error("bounded read: {0}")]
+    BoundedRead(#[from] BoundedReadError),
 }
 
 impl From<ManifestError> for crate::config::LoadError {
@@ -286,9 +292,11 @@ impl BoundaryManifest {
             || self.fallback_single_model.contains_key(basename)
     }
 
-    /// Load a manifest from a JSON file + validate it.
-    pub fn load(path: &Path) -> Result<BoundaryManifest, ManifestError> {
-        let text = std::fs::read_to_string(path)?;
+    /// Load a manifest from a JSON file + validate it. Bounded (C2):
+    /// the manifest is a small config file; an oversized one fails
+    /// with `BoundedRead`, never OOMs.
+    pub fn load(path: &Path, limit: u64) -> Result<BoundaryManifest, ManifestError> {
+        let text = read_file_to_string_capped(path, limit)?;
         let m: BoundaryManifest = serde_json::from_str(&text)?;
         m.validate()?;
         Ok(m)
@@ -349,6 +357,7 @@ pub fn derive_boundary_manifest(
     frozen_files: &[(PathBuf, u64)],
     fallback_files: &[PathBuf],
     out: Option<&Path>,
+    limit: u64,
 ) -> Result<(BoundaryManifest, ManifestWrite), ManifestError> {
     let mut manifest = BoundaryManifest {
         version: 1,
@@ -370,7 +379,7 @@ pub fn derive_boundary_manifest(
             .ok_or_else(|| ManifestError::Missing(format!("bad filename: {}", path.display())))?
             .to_string();
         let (sha, total, a, b, boundary_prev, boundary_cur) =
-            scan_frozen_file(path, *n)?;
+            scan_frozen_file(path, *n, limit)?;
         if a != *n {
             return Err(ManifestError::Mismatch(format!(
                 "{}: model_a rows {} != frozen N {}",
@@ -428,7 +437,7 @@ pub fn derive_boundary_manifest(
             .and_then(|s| s.to_str())
             .ok_or_else(|| ManifestError::Missing(format!("bad filename: {}", path.display())))?
             .to_string();
-        let (total, derived) = scan_fallback_file(path)?;
+        let (total, derived) = scan_fallback_file(path, limit)?;
         let model = match derived {
             Some(m) => m,
             None => match fallback_hint(&name) {
@@ -490,6 +499,7 @@ pub fn derive_boundary_manifest(
 fn scan_frozen_file(
     path: &Path,
     n: u64,
+    limit: u64,
 ) -> Result<(String, u64, u64, u64, Option<String>, Option<String>), ManifestError> {
     let f = std::fs::File::open(path)?;
     let mut reader = BufReader::new(f);
@@ -500,9 +510,12 @@ fn scan_frozen_file(
     let mut boundary_prev: Option<String> = None;
     let mut boundary_cur: Option<String> = None;
     let mut line = String::new();
+    let what = path.display().to_string();
     loop {
         line.clear();
-        let read = reader.read_line(&mut line)?;
+        // Bounded (C2): a single provider-output line is capped; a
+        // 10 GB line fails cleanly instead of OOMing the scan.
+        let read = read_line_capped(&mut reader, &mut line, limit, &what)?;
         if read == 0 {
             break;
         }
@@ -533,12 +546,13 @@ fn scan_frozen_file(
 }
 
 /// Stream one fallback file: (total_lines, first row model if any).
-fn scan_fallback_file(path: &Path) -> Result<(u64, Option<String>), ManifestError> {
+fn scan_fallback_file(path: &Path, limit: u64) -> Result<(u64, Option<String>), ManifestError> {
     let f = std::fs::File::open(path)?;
     let reader = BufReader::new(f);
     let mut total: u64 = 0;
     let mut derived: Option<String> = None;
-    for line in reader.lines() {
+    // Bounded (C2): per-line cap on provider output.
+    for line in capped_lines(reader, limit, &path.display().to_string()) {
         let line = line?;
         total += 1;
         if derived.is_none() {
@@ -557,6 +571,7 @@ fn scan_fallback_file(path: &Path) -> Result<(u64, Option<String>), ManifestErro
 pub fn verify_boundary_manifest(
     manifest: &BoundaryManifest,
     files: &[PathBuf],
+    limit: u64,
 ) -> Result<ManifestVerification, ManifestError> {
     let manifest_bytes = serde_json::to_vec(manifest)?;
     let manifest_sha = sha256_hex(&Sha256::digest(&manifest_bytes));
@@ -582,7 +597,7 @@ pub fn verify_boundary_manifest(
                 .map(|r| r.line_end)
                 .unwrap_or(0);
             let (actual_sha, actual_total, a, b, boundary_prev, boundary_cur) =
-                scan_frozen_file(path, n)?;
+                scan_frozen_file(path, n, limit)?;
             if actual_total != entry.total_lines {
                 return Err(ManifestError::Mismatch(format!(
                     "{}: total_lines {} != manifest {}",
@@ -639,7 +654,7 @@ pub fn verify_boundary_manifest(
             });
         } else if let Some(entry) = manifest.fallback_single_model.get(&name) {
             // Fallback: model verification only (growing file).
-            let (actual_total, derived) = scan_fallback_file(path)?;
+            let (actual_total, derived) = scan_fallback_file(path, limit)?;
             if let Some(m) = derived {
                 if m != entry.model {
                     return Err(ManifestError::Mismatch(format!(
@@ -776,8 +791,13 @@ impl Organelle for PerRowModelLoad {
             .get("out")
             .and_then(|v| v.as_str())
             .map(PathBuf::from);
-        let (manifest, write) = derive_boundary_manifest(&frozen, &fallback, out.as_deref())
-            .map_err(|e| OrganelleError::ExecutionFailed(format!("derive: {e}")))?;
+        let (manifest, write) = derive_boundary_manifest(
+            &frozen,
+            &fallback,
+            out.as_deref(),
+            DEFAULT_MAX_PROVIDER_BYTES,
+        )
+        .map_err(|e| OrganelleError::ExecutionFailed(format!("derive: {e}")))?;
         let out_json = serde_json::json!({ "manifest": manifest, "write": write });
         Ok(vec![TypedValue::new(
             TypeRef::new(Layer::Global, "PerRowModelLoad"),
@@ -897,7 +917,13 @@ mod tests {
         ];
         let p = write_lines(&dir, "embed6_out0.jsonl.tmp", &lines);
         let out = dir.join("manifest.json");
-        let (m, w) = derive_boundary_manifest(&[(p.clone(), 2)], &[], Some(&out)).unwrap();
+        let (m, w) = derive_boundary_manifest(
+            &[(p.clone(), 2)],
+            &[],
+            Some(&out),
+            DEFAULT_MAX_PROVIDER_BYTES,
+        )
+        .unwrap();
         assert_eq!(w.per_file["embed6_out0.jsonl.tmp"], (5, 2, 3));
         let f = &m.files["embed6_out0.jsonl.tmp"];
         assert_eq!(f.total_lines, 5);
@@ -910,7 +936,7 @@ mod tests {
         assert_eq!(m.model_for_line("embed6_out0.jsonl.tmp", 2).unwrap().model, MODEL_B);
         assert!(m.model_for_line("embed6_out0.jsonl.tmp", 5).is_none());
 
-        let v = verify_boundary_manifest(&m, &[p.clone()]).unwrap();
+        let v = verify_boundary_manifest(&m, &[p.clone()], DEFAULT_MAX_PROVIDER_BYTES).unwrap();
         assert_eq!(v.grand_total_lines, 5);
         assert_eq!(v.grand_model_a, 2);
         assert_eq!(v.grand_model_b, 3);
@@ -921,7 +947,7 @@ mod tests {
             writeln!(f, "{}", row("c5", MODEL_B)).unwrap();
         }
         assert!(matches!(
-            verify_boundary_manifest(&m, &[p]),
+            verify_boundary_manifest(&m, &[p], DEFAULT_MAX_PROVIDER_BYTES),
             Err(ManifestError::Mismatch(_)) | Err(ManifestError::Stale(_))
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -933,7 +959,7 @@ mod tests {
         let lines: Vec<String> = vec![row("c0", MODEL_A), row("c1", MODEL_B)];
         let p = write_lines(&dir, "embed6_out0.jsonl.tmp", &lines);
         // Frozen N says 2, but only 1 model_a row exists.
-        let r = derive_boundary_manifest(&[(p, 2)], &[], None);
+        let r = derive_boundary_manifest(&[(p, 2)], &[], None, DEFAULT_MAX_PROVIDER_BYTES);
         assert!(matches!(r, Err(ManifestError::Mismatch(_))));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -948,7 +974,8 @@ mod tests {
             row("c1", "embed-english-v3.0"),
         ];
         let p = write_lines(&dir, "embed6_fb_cohere_out0.jsonl.tmp", &lines);
-        let (m, _) = derive_boundary_manifest(&[], &[p], None).unwrap();
+        let (m, _) =
+            derive_boundary_manifest(&[], &[p], None, DEFAULT_MAX_PROVIDER_BYTES).unwrap();
         let g = &m.fallback_single_model["embed6_fb_cohere_out0.jsonl.tmp"];
         assert_eq!(g.model, "embed-english-v3.0");
         assert_eq!(g.dims, 1024);
@@ -967,7 +994,8 @@ mod tests {
             "{\"chunk_id\":\"c1\",\"embedding\":[1.0]}".to_string(),
         ];
         let p = write_lines(&dir, "embed6_fb_mistral_out2.jsonl", &lines);
-        let (m, _) = derive_boundary_manifest(&[], &[p], None).unwrap();
+        let (m, _) =
+            derive_boundary_manifest(&[], &[p], None, DEFAULT_MAX_PROVIDER_BYTES).unwrap();
         let g = &m.fallback_single_model["embed6_fb_mistral_out2.jsonl"];
         assert_eq!(g.model, "mistral-embed");
         assert_eq!(g.dims, 1024);
