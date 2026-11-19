@@ -54,6 +54,7 @@
 //!     distinct-chunk_ids count; the report carries the scoped snapshot size
 //!     + the global row count + the distinct count, with a divergence note.
 
+use crate::arrow_rows::embedding_rows;
 use crate::audit::{
     assert_per_model_matches, audit_dedup, audit_mixed_load, AuditResult, MixedLoadAuditData,
 };
@@ -163,7 +164,9 @@ fn do_commit(conn: &rusqlite::Connection) -> Result<(), LoadError> {
 
 /// Pre-scan a line, replacing bare NaN/Infinity/-Infinity tokens with sentinel
 /// strings that survive serde_json parsing. Returns the rewritten line.
-fn prescan_nonfinite(line: &str) -> String {
+/// `pub(crate)` so the row source (`arrow_rows`) runs the same prescan
+/// on the JSONL leg.
+pub(crate) fn prescan_nonfinite(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
     let mut i = 0;
@@ -280,19 +283,18 @@ fn resolve_line_model(
 /// `limit` bytes (C2): a single oversized provider-output line fails
 /// cleanly instead of OOMing.
 fn first_row_model(path: &Path, limit: u64) -> Result<Option<String>, LoadError> {
-    let f = std::fs::File::open(path)?;
-    let reader = BufReader::new(f);
+    // Row-source read (D6): the first 100 rows, either leg. Empty
+    // lines never surface from the row source (JSONL) and do not
+    // exist on the Arrow leg, so the scan counts rows exactly as the
+    // old line loop counted non-empty lines.
     let mut scanned = 0;
-    for line in capped_lines(reader, limit, &path.display().to_string()) {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
+    for row in embedding_rows(path, limit)? {
+        let row = row?;
         scanned += 1;
         if scanned > 100 {
             break;
         }
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+        if let Some(v) = row.value {
             if let Some(m) = v.get("model").and_then(|x| x.as_str()) {
                 return Ok(Some(m.to_string()));
             }
@@ -399,21 +401,14 @@ fn dedup_pre_pass(
 ) -> Result<PrePass, LoadError> {
     let mut incoming: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for ctx in file_ctxs {
-        let f = std::fs::File::open(&ctx.path)?;
-        let reader = BufReader::new(f);
-        let mut line_no: u64 = 0;
-        // Bounded (C2): per-line cap on provider output.
-        for line in capped_lines(reader, limit, &ctx.path.display().to_string()) {
-            let line = line?;
-            let this_line = line_no;
-            line_no += 1;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let rewritten = prescan_nonfinite(&line);
-            let v: serde_json::Value = match serde_json::from_str(&rewritten) {
-                Ok(v) => v,
-                Err(_) => continue, // malformed: the load loop counts bad_dims
+        // Row-source read (D6): JSONL leg or Arrow leg, same rows.
+        // Bounded (C2): per-line / per-message cap on provider output.
+        for row in embedding_rows(&ctx.path, limit)? {
+            let row = row?;
+            let this_line = row.line_no;
+            let v: serde_json::Value = match row.value {
+                Some(v) => v,
+                None => continue, // malformed: the load loop counts bad_dims
             };
             let cid = match v.get("chunk_id").and_then(|x| x.as_str()) {
                 Some(c) => c.to_string(),
@@ -786,23 +781,20 @@ pub fn load_embeddings(
     conn.execute_batch("begin;")?;
 
     for (file_idx, ctx) in file_ctxs.iter().enumerate() {
-        let f = std::fs::File::open(&ctx.path)?;
-        let reader = BufReader::new(f);
-        let mut line_no: u64 = 0;
-        // Bounded (C2): per-line cap on provider output.
-        for line in capped_lines(reader, max_bytes, &ctx.path.display().to_string()) {
-            let line = line?;
-            let this_line = line_no;
-            line_no += 1;
-            if line.trim().is_empty() {
-                continue;
-            }
+        // Row-source read (D6): JSONL leg or Arrow leg, same rows.
+        // Bounded (C2): per-line / per-message cap on provider output.
+        for row in embedding_rows(&ctx.path, max_bytes)? {
+            let row = row?;
+            // The raw row text for the rejects file: the verbatim
+            // JSONL line on the JSONL leg, the canonical
+            // re-serialization on the Arrow leg.
+            let line = row.raw;
+            let this_line = row.line_no;
             stats.lines += 1;
 
-            let rewritten = prescan_nonfinite(&line);
-            let v: serde_json::Value = match serde_json::from_str(&rewritten) {
-                Ok(v) => v,
-                Err(_) => {
+            let v: serde_json::Value = match row.value {
+                Some(v) => v,
+                None => {
                     stats.bad_dims += 1;
                     continue;
                 }
@@ -2289,6 +2281,173 @@ mod tests {
         assert_eq!(report.provenance[0].rows_rejected, 0);
         assert_eq!(report.contracts.len(), 1);
         assert_eq!(report.contracts[0].version, "1.0.0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The D6 wired-path proof: the SAME embedding rows loaded via the
+    /// JSONL leg, the Arrow IPC-file leg (`.arrow`), and the Arrow
+    /// IPC-stream leg (`.arrows`) produce identical DB state and
+    /// identical stats. RowField mode (no configured model), so the
+    /// Arrow preflight sampler + `first_row_model` run for real.
+    /// Timings are printed (run with --nocapture), not asserted.
+    #[test]
+    fn arrow_leg_matches_jsonl_leg_end_to_end() {
+        let dir = tmpdir("arrow-legs");
+        // 25 rows: 1 nonfinite sentinel FIRST (it must be the 0th
+        // insert — the loader samples finiteness only when
+        // `inserted % 500 == 0`, so a later sentinel would never be
+        // sampled), 20 plain valid, 1 usage object, 1 usage-null +
+        // model_version, 1 orphan, 1 bad-dims.
+        let mut lines: Vec<String> = Vec::new();
+        let mut sentinel_vec = vec_json(1024, 0.0, 0.0);
+        sentinel_vec = sentinel_vec.replacen("0", "\"__NAN__\"", 1);
+        lines.push(format!(
+            "{{\"chunk_id\":\"c0\",\"embedding\":{sentinel_vec},\"model\":\"{MISTRAL}\"}}"
+        ));
+        for i in 1..21 {
+            lines.push(row_json(&format!("c{i}"), Some(MISTRAL), 1024, i as f32));
+        }
+        lines.push(format!(
+            "{{\"chunk_id\":\"c21\",\"embedding\":{},\"model\":\"{MISTRAL}\",\"usage\":{{\"prompt_tokens\":5}}}}",
+            vec_json(1024, 21.0, 0.0)
+        ));
+        lines.push(format!(
+            "{{\"chunk_id\":\"c22\",\"embedding\":{},\"model\":\"{MISTRAL}\",\"model_version\":\"{MISTRAL}\",\"usage\":null}}",
+            vec_json(1024, 22.0, 0.0)
+        ));
+        lines.push(row_json("c23", Some(MISTRAL), 1024, 23.0)); // orphan
+        lines.push(row_json("c24", Some(MISTRAL), 512, 24.0)); // bad dims
+
+        let jsonl_path = dir.join("in.jsonl");
+        write_jsonl(&jsonl_path, &lines);
+        // The Arrow fixtures carry the SAME Values (parsed from the
+        // same lines), so any divergence is the leg's fault.
+        let values: Vec<serde_json::Value> = lines
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let batch =
+            etl_arrow::values_to_batch(etl_arrow::SchemaKind::Embedding, &values).unwrap();
+        let arrow_path = dir.join("in.arrow");
+        std::fs::write(
+            &arrow_path,
+            etl_arrow::write_ipc_file_bytes(&etl_arrow::embedding_schema(), &[batch.clone()])
+                .unwrap(),
+        )
+        .unwrap();
+        let arrows_path = dir.join("in.arrows");
+        std::fs::write(
+            &arrows_path,
+            etl_arrow::write_ipc_stream_bytes(&etl_arrow::embedding_schema(), &[batch]).unwrap(),
+        )
+        .unwrap();
+
+        fn run_one(
+            dir: &Path,
+            tag: &str,
+            input: PathBuf,
+        ) -> (LoadReport, Vec<(String, String, i64, String, Vec<u8>)>, std::time::Duration)
+        {
+            let db = dir.join(format!("db-{tag}.sqlite"));
+            let mut conn = setup_db(&db);
+            for i in 0..23 {
+                insert_chunk(&conn, &format!("c{i}"), "t");
+            }
+            insert_chunk(&conn, "c24", "t");
+            let mut cfg = LoadConfig::mixed();
+            cfg.db_path = db.clone();
+            cfg.created_at = "2026-11-19T00:00:00+00:00".to_string();
+            cfg.input_files = vec![input];
+            cfg.resolve_defaults();
+            let start = std::time::Instant::now();
+            let report = load_embeddings(&cfg, &mut conn).unwrap();
+            let elapsed = start.elapsed();
+            let mut stmt = conn
+                .prepare(
+                    "select chunk_id, model, dimensions, config, vector from embeddings order by chunk_id",
+                )
+                .unwrap();
+            let rows: Vec<(String, String, i64, String, Vec<u8>)> = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                    ))
+                })
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            (report, rows, elapsed)
+        }
+
+        let (rep_jsonl, db_jsonl, t_jsonl) = run_one(&dir, "jsonl", jsonl_path.clone());
+        let (rep_arrow, db_arrow, t_arrow) = run_one(&dir, "arrow", arrow_path.clone());
+        let (rep_arrows, db_arrows, t_arrows) = run_one(&dir, "arrows", arrows_path.clone());
+
+        // Expected counts, all three legs.
+        for (tag, rep) in [("jsonl", &rep_jsonl), ("arrow", &rep_arrow), ("arrows", &rep_arrows)] {
+            assert_eq!(rep.stats.lines, 25, "{tag}: lines");
+            assert_eq!(rep.stats.inserted, 23, "{tag}: inserted");
+            assert_eq!(rep.stats.orphan, 1, "{tag}: orphan");
+            assert_eq!(rep.stats.bad_dims, 1, "{tag}: bad_dims");
+            assert_eq!(rep.stats.dupe, 0, "{tag}: dupe");
+            assert_eq!(rep.stats.nonfinite_sample, vec!["c0"], "{tag}: nonfinite");
+            assert_eq!(
+                rep.provenance[0].provenance,
+                Some(OutModelProvenance::RowField),
+                "{tag}: provenance"
+            );
+            assert_eq!(rep.provenance[0].rows_rejected, 0, "{tag}: rejected");
+        }
+        // Identical DB state, byte for byte (vectors included).
+        assert_eq!(db_jsonl, db_arrow, "arrow file leg DB differs");
+        assert_eq!(db_jsonl, db_arrows, "arrow stream leg DB differs");
+        assert_eq!(db_jsonl.len(), 23);
+        eprintln!(
+            "[loader timings] fixture: 25 rows x 1024 dims | JSONL load: {:?} ({} bytes) | Arrow file load: {:?} ({} bytes) | Arrow stream load: {:?} ({} bytes)",
+            t_jsonl,
+            std::fs::metadata(&jsonl_path).unwrap().len(),
+            t_arrow,
+            std::fs::metadata(&arrow_path).unwrap().len(),
+            t_arrows,
+            std::fs::metadata(&arrows_path).unwrap().len(),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An Arrow input with no per-row model and no manifest is
+    /// refused whole-file, exactly like the JSONL leg (the forward
+    /// rule, FB8-U4) — the Arrow sampler must see the same absence.
+    #[test]
+    fn arrow_leg_no_model_no_manifest_refused() {
+        let dir = tmpdir("arrow-nomodel");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "t");
+        let values =
+            vec![serde_json::json!({"chunk_id": "c1", "embedding": [0.1, 0.2]})];
+        let batch =
+            etl_arrow::values_to_batch(etl_arrow::SchemaKind::Embedding, &values).unwrap();
+        let path = dir.join("in.arrow");
+        std::fs::write(
+            &path,
+            etl_arrow::write_ipc_file_bytes(&etl_arrow::embedding_schema(), &[batch]).unwrap(),
+        )
+        .unwrap();
+        let mut cfg = LoadConfig::mixed();
+        cfg.db_path = db.clone();
+        cfg.created_at = "2026-11-19T00:00:00+00:00".to_string();
+        cfg.input_files = vec![path];
+        cfg.resolve_defaults();
+        let err = load_embeddings(&cfg, &mut conn).unwrap_err();
+        assert!(err.to_string().contains("no per-row model"), "{err}");
+        let count: i64 = conn
+            .query_row("select count(*) from embeddings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -28,6 +28,7 @@ members = [
     "etl-schema",
     "etl-monitor",
     "etl-digest",
+    "etl-arrow",
 ]
 
 [workspace.dependencies]
@@ -45,3 +46,8 @@ url = "2"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
+# D6: arrow-rs pinned EXACT (=60.1.0) — the in-process interchange
+# format (R3 §3). ipc only: no csv/json/flight. 60.1.0 is the floor AND
+# the pin: CVE-2026-111959 / RUSTSEC-2026-0442 (RunEndEncoded OOB read)
+# affects every earlier version and is fixed in 60.1.0 (2026-10-23).
+arrow = { version = "=60.1.0", default-features = false, features = ["ipc"] }

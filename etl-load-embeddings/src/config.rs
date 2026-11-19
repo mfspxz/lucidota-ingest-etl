@@ -232,6 +232,8 @@ pub enum LoadError {
     Audit(String),
     #[error("schema contract error: {0} Fix: inspect the rejected row against etl-schema/contracts/embedding-v1.yaml; fix the producer field, or add it as optional and bump the contract version")]
     Contract(String),
+    #[error("arrow interchange: {0}")]
+    Arrow(#[from] etl_arrow::EtlArrowError),
     #[error("bounded read: {0}")]
     BoundedRead(#[from] BoundedReadError),
     #[error("{0} Fix: fix the reported fault, then re-run the loader")]
@@ -240,9 +242,9 @@ pub enum LoadError {
 
 impl LoadError {
     /// Concrete next action for the user (B3). Every variant carries
-    /// one. `BoundedRead` delegates to the inner
-    /// [`BoundedReadError::suggestion`] — its Display already carries
-    /// the inner `Fix: ...`, so no second Fix line is appended here.
+    /// one. `BoundedRead` and `Arrow` delegate to the inner
+    /// suggestion — their Display already carries the inner
+    /// `Fix: ...`, so no second Fix line is appended here.
     /// All other variants append the same text to Display as `Fix: ...`.
     pub fn suggestion(&self) -> Option<&'static str> {
         Some(match self {
@@ -256,6 +258,7 @@ impl LoadError {
             LoadError::Audit(_) => "check the report path is writable, then re-run the loader",
             LoadError::Contract(_) => "inspect the rejected row against etl-schema/contracts/embedding-v1.yaml; fix the producer field, or add it as optional and bump the contract version",
             LoadError::Other(_) => "fix the reported fault, then re-run the loader",
+            LoadError::Arrow(e) => return e.suggestion(),
             LoadError::BoundedRead(e) => return e.suggestion(),
         })
     }
@@ -799,6 +802,11 @@ mod suggestion_tests {
             LoadError::Dedup("bad dedup".to_string()),
             LoadError::Audit("bad audit".to_string()),
             LoadError::Contract("unknown field foo".to_string()),
+            LoadError::Arrow(etl_arrow::EtlArrowError::TooLarge {
+                what: "IPC stream".to_string(),
+                bytes: 2,
+                limit: 1,
+            }),
             LoadError::BoundedRead(BoundedReadError::TooLarge {
                 what: "out.jsonl".to_string(),
                 limit: 1,

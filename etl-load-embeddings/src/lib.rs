@@ -23,6 +23,10 @@
 //!   intentional DB divergence from the Python loader) + tasks verify.
 //! - [`receipt`]: FB3-U6 receipt (catalogue JSON-list key + ISO `now()`).
 //! - [`audit`]: FB7-U3 mixed-load audit + FB8-U3 dedup audit + report.
+//! - [`arrow_rows`]: the embedding row source (CHIMNEY 10/10 D6) —
+//!   one iterator over the JSONL leg and the Arrow IPC leg
+//!   (`.arrow` / `.arrows` inputs); the load loop, dedup pre-pass,
+//!   `first_row_model`, and the mixed audit all read through it.
 //!
 //! The DB schema is FIXED (no schema change, no ALTER). `vector_id` is
 //! DROPPED at the DB boundary (no such column — coordinator decision,
@@ -31,6 +35,7 @@
 //! DENYLISTED — the binary refuses to open it for writing (see
 //! [`CANONICAL_DB_DENYLIST`]).
 
+pub mod arrow_rows;
 pub mod audit;
 pub mod checks;
 pub mod cli;
@@ -42,6 +47,7 @@ pub mod manifest;
 pub mod provenance;
 pub mod receipt;
 
+pub use arrow_rows::*;
 pub use audit::*;
 pub use checks::*;
 pub use config::*;
