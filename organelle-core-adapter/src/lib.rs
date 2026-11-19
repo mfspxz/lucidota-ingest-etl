@@ -63,6 +63,53 @@ fn sanitize_name(name: &str) -> String {
     out
 }
 
+/// Validate outputs with fan-out semantics.
+///
+/// organelle-core's default `validate_outputs` requires
+/// `outputs.len() == declared.len()`, which rejects legitimate
+/// fan-out: a unit with ONE declared output type (e.g. ChunkingSpec:
+/// ParsedDoc -> N Chunk; EntityNormalization: Extraction -> N Entity;
+/// EntitySplit: Entity -> N Entity) emits 0..N values of that type.
+/// The adapter's own output translation (step 5 below) already
+/// anticipates this (null / bare / array) — the validation step
+/// contradicted it, so every multi-output fan-out failed with
+/// "expected 1 outputs, got N" (found 2026-11-18 by etl-parse /
+/// etl-extract; the fix is here, at the adapter layer, not in the
+/// units and not by bypassing the adapter).
+///
+/// Rules:
+/// * outputs.len() == declared.len(): the core positional check
+///   (type of each output against its declared slot).
+/// * exactly 1 declared output: fan-out — every output must match
+///   that one type, including zero outputs (a legitimate empty
+///   fan-out, e.g. an extraction with no mentions).
+/// * otherwise: error (multi-output units keep exact arity).
+fn validate_fanout_outputs(
+    inner: &dyn CoreOrganelle,
+    outputs: &[TypedValue],
+) -> Result<(), organelle_core::OrganelleError> {
+    let expected = inner.outputs();
+    if outputs.len() == expected.len() {
+        return inner.validate_outputs(outputs);
+    }
+    if expected.len() == 1 {
+        for val in outputs {
+            if val.type_ref != expected[0] {
+                return Err(organelle_core::OrganelleError::TypeMismatch {
+                    expected: expected[0].to_string(),
+                    got: val.type_ref.to_string(),
+                });
+            }
+        }
+        return Ok(());
+    }
+    Err(organelle_core::OrganelleError::OutputInvalid(format!(
+        "expected {} outputs, got {}",
+        expected.len(),
+        outputs.len()
+    )))
+}
+
 impl CoreAdapter {
     /// Wrap `inner` with an explicitly built manifest. Use this when
     /// the manifest needs contracts or capabilities beyond the default
@@ -216,7 +263,9 @@ impl HostOrganelle for CoreAdapter {
             Ok(o) => o,
             Err(e) => return Err(OrganelleError::failed(format!("execute: {e}"))),
         };
-        if let Err(e) = self.inner.validate_outputs(&outputs) {
+        // Fan-out-aware validation: the core default rejects
+        // multi-output fan-out (see validate_fanout_outputs).
+        if let Err(e) = validate_fanout_outputs(&*self.inner, &outputs) {
             return Err(OrganelleError::failed(format!(
                 "output validation: {e}"
             )));
@@ -393,5 +442,135 @@ mod tests {
         assert_eq!(sanitize_name("RawLanding"), "rawlanding");
         assert_eq!(sanitize_name("a b_c!d"), "a-b-c-d");
         assert_eq!(sanitize_name(""), "unit");
+    }
+
+    /// A fan-out unit: one Text in, two Text out (upper + lower).
+    struct FanOut;
+
+    impl CoreOrganelle for FanOut {
+        fn name(&self) -> &str {
+            "fanout-test"
+        }
+        fn layer(&self) -> Layer {
+            Layer::Global
+        }
+        fn mutation_class(&self) -> CoreMutation {
+            CoreMutation::ReadOnly
+        }
+        fn inputs(&self) -> Vec<TypeRef> {
+            vec![TypeRef::global("Text")]
+        }
+        fn outputs(&self) -> Vec<TypeRef> {
+            vec![TypeRef::global("Text")]
+        }
+        fn execute(
+            &self,
+            inputs: &[TypedValue],
+        ) -> Result<Vec<TypedValue>, organelle_core::OrganelleError> {
+            let s = inputs[0].data.as_str().unwrap_or("");
+            Ok(vec![
+                TypedValue::new(TypeRef::global("Text"), Value::String(s.to_uppercase())),
+                TypedValue::new(TypeRef::global("Text"), Value::String(s.to_lowercase())),
+            ])
+        }
+    }
+
+    /// A fan-out unit that emits a wrong-typed value.
+    struct WrongTypedFanOut;
+
+    impl CoreOrganelle for WrongTypedFanOut {
+        fn name(&self) -> &str {
+            "wrong-typed-fanout-test"
+        }
+        fn layer(&self) -> Layer {
+            Layer::Global
+        }
+        fn mutation_class(&self) -> CoreMutation {
+            CoreMutation::ReadOnly
+        }
+        fn inputs(&self) -> Vec<TypeRef> {
+            vec![TypeRef::global("Text")]
+        }
+        fn outputs(&self) -> Vec<TypeRef> {
+            vec![TypeRef::global("Text")]
+        }
+        fn execute(
+            &self,
+            _inputs: &[TypedValue],
+        ) -> Result<Vec<TypedValue>, organelle_core::OrganelleError> {
+            Ok(vec![
+                TypedValue::new(TypeRef::global("Text"), Value::String("ok".into())),
+                TypedValue::new(TypeRef::global("Chunk"), Value::String("wrong".into())),
+            ])
+        }
+    }
+
+    /// A fan-out unit that emits nothing.
+    struct EmptyOut;
+
+    impl CoreOrganelle for EmptyOut {
+        fn name(&self) -> &str {
+            "empty-out-test"
+        }
+        fn layer(&self) -> Layer {
+            Layer::Global
+        }
+        fn mutation_class(&self) -> CoreMutation {
+            CoreMutation::ReadOnly
+        }
+        fn inputs(&self) -> Vec<TypeRef> {
+            vec![TypeRef::global("Text")]
+        }
+        fn outputs(&self) -> Vec<TypeRef> {
+            vec![TypeRef::global("Text")]
+        }
+        fn execute(
+            &self,
+            _inputs: &[TypedValue],
+        ) -> Result<Vec<TypedValue>, organelle_core::OrganelleError> {
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn adapter_allows_fanout_outputs() {
+        // Regression: the core default validator rejected fan-out
+        // ("expected 1 outputs, got N"). A single-declared-output
+        // unit may emit many values of that type.
+        let a = CoreAdapter::from_unit(Box::new(FanOut), "fo", CoreMutation::ReadOnly, None);
+        let out = a
+            .handle(&ctx_with(vec![]), &NullHost, "execute", Value::String("MiX".into()))
+            .unwrap();
+        assert_eq!(
+            out,
+            Value::Array(vec![Value::String("MIX".into()), Value::String("mix".into())])
+        );
+    }
+
+    #[test]
+    fn adapter_rejects_wrong_typed_fanout_output() {
+        // Fan-out does not waive type checking: a wrong-typed value
+        // in the fan-out still fails.
+        let a = CoreAdapter::from_unit(
+            Box::new(WrongTypedFanOut),
+            "wt",
+            CoreMutation::ReadOnly,
+            None,
+        );
+        let err = a
+            .handle(&ctx_with(vec![]), &NullHost, "execute", Value::String("x".into()))
+            .unwrap_err();
+        assert_eq!(err.code, "failed");
+    }
+
+    #[test]
+    fn adapter_allows_zero_outputs() {
+        // An empty fan-out (e.g. no mentions to normalize) is
+        // legitimate and translates to null.
+        let a = CoreAdapter::from_unit(Box::new(EmptyOut), "eo", CoreMutation::ReadOnly, None);
+        let out = a
+            .handle(&ctx_with(vec![]), &NullHost, "execute", Value::String("x".into()))
+            .unwrap();
+        assert_eq!(out, Value::Null);
     }
 }

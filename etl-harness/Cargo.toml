@@ -1,0 +1,25 @@
+[package]
+name = "etl-harness"
+version = "0.1.0"
+edition = "2021"
+
+# The harness stage (integration programme phases 14-15) — harness +
+# replay + migration — composing the wired phase-14/15 units through
+# organelle-core-adapter on the etl-host Host, with explicit mapper
+# functions for the units' Batch/Text shapes. The legitimate simulation
+# harnesses (WO-144/152 COMPOSE rows) are wired in, not rebuilt.
+# See INTEGRATION-NOTE.md §3/§5.
+
+[dependencies]
+organelle-core = { path = "../../organelle/core" }
+organelle-host = { path = "../../organelles/crates/organelle-host" }
+organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
+organelle-core-adapter = { path = "../organelle-core-adapter" }
+organelle-contracts = { path = "../organelle-contracts" }
+etl-host = { path = "../etl-host" }
+assembly-phase-14 = { package = "assembly-phase-14", path = "../../organelle/factory/jobs/etl-wire-phase-14/assembly" }
+assembly-phase-15 = { package = "assembly-phase-15", path = "../../organelle/factory/jobs/etl-wire-phase-15/assembly" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }

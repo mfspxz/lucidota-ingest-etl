@@ -8,7 +8,18 @@ members = [
     "organelle-core-adapter",
     "nv-embed",
     "phase-a-proof",
+    "etl-native",
     "merge-embeddings",
+    "etl-guard",
+    "etl-harness",
+    "etl-epic",
+    "etl-host",
+    "etl-parse",
+    "etl-extract",
+    "etl-custody",
+    "etl-embed",
+    "etl-stage",
+    "etl-pipeline",
 ]
 
 [workspace.dependencies]

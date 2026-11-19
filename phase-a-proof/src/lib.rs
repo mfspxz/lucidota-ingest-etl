@@ -21,7 +21,7 @@
 //!     different JSON schemas share the name "SourceDoc" across the
 //!     six units (u1's discovery payload, the `organelle-contracts`
 //!     SourceDoc, u3's SourceDocPayload). See
-//!     `payload_shape_divergence_is_measured`, which asserts the
+//!     `raw_units_do_not_compose_without_stage`, which asserts the
 //!     failures occur. Normalizing the payloads is Phase D work, not
 //!     something this harness papers over.
 //!
@@ -459,13 +459,16 @@ mod tests {
     }
 
     #[test]
-    fn payload_shape_divergence_is_measured() {
+    fn raw_units_do_not_compose_without_stage() {
         // NEGATIVE evidence, asserted deliberately: the TYPE chain
         // connects (see wire_table_zero_skipped), but a single payload
         // does not flow u1→u6 through execute(), because three JSON
         // schemas share the name "SourceDoc". This test pins the
-        // observed failures so the gap is measured, not assumed — and
-        // so a future Phase D normalization can flip these assertions.
+        // observed failures so the gap is measured, not assumed.
+        // Phase D normalization lives in etl-custody (mappers +
+        // flow), which composes these same units through the stage —
+        // the raw units still do not compose WITHOUT the stage, and
+        // this test stays as the documentation of that fact.
         let adapters = adapted_phase3();
 
         // Leg 1: u1's REAL output into u2. u1 emits a discovery

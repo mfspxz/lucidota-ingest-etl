@@ -1,0 +1,25 @@
+[package]
+name = "etl-native"
+version = "0.1.0"
+edition = "2021"
+
+# Phase C (integration programme §7): the 18 REBUILD units, implemented
+# natively on organelle-host with real HostRef handles. Each module is one
+# work order; every write op declares MutationClass::Write + capability
+# "etl.write", enforced by the host. WO-135 signs over the proof-ledger
+# `pl` wsign library (real Ed25519; no subprocess; no invented crypto).
+
+[dependencies]
+organelle-host = { path = "../../organelles/crates/organelle-host" }
+organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
+organelle-contracts = { path = "../organelle-contracts" }
+pl = { path = "../../proof-ledger/rs" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+chrono = { workspace = true }
+unicode-normalization = { workspace = true }
+rusqlite = { version = "0.38", features = ["bundled", "backup"] }
+
+[dev-dependencies]
+etl-host = { path = "../etl-host" }
