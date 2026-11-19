@@ -29,14 +29,17 @@
 //! per-response neurons gets the true total. Attaching it to every
 //! line would overcount by the batch size.
 //!
-//! Exit codes: 0 success; 2 usage/config error (wrong argc, unknown
-//! model, unreadable files — the provider classifies these Permanent
-//! WITHOUT bisection, so the stderr text must NOT contain "400");
-//! 1 anything else (HTTP/transport/parse failures — stderr carries
-//! the upstream status + scrubbed body so the provider's stderr
-//! classifier sees 401/400/3036/5xx; the body is scrubbed with
-//! etl-scrub first, never verbatim — a provider error body can echo
-//! a secret).
+//! Exit codes (B1 contract: 0 ok / 1 failure / 2 usage): 2 usage/
+//! config error (wrong argc, unknown model, unreadable files — the
+//! provider classifies these Permanent WITHOUT bisection, so the
+//! stderr text must NOT contain "400"); 1 anything else
+//! (HTTP/transport/parse failures — stderr carries the upstream
+//! status + scrubbed body so the provider's stderr classifier sees
+//! 401/400/3036/5xx; the body is scrubbed with etl-scrub first,
+//! never verbatim — a provider error body can echo a secret).
+//! The code is decided by the [`CfEmbedError`] variant, never by
+//! matching substrings of the error text (CHIMNEY 10/10 B1-residue:
+//! the old substring classifier is deleted).
 //!
 //! Retries: transport errors and HTTP 5xx retry up to 3 attempts
 //! (2s, 4s backoff) inside the binary; 4xx never retries (a 400 is a
@@ -152,6 +155,48 @@ impl PostError {
     }
 }
 
+/// Typed cf-embed error (CHIMNEY 10/10 B1-residue). The variant —
+/// never the message text — decides the process exit code, so a
+/// provider error body echoing a config-shaped phrase can no longer
+/// flip the code. Message strings are unchanged: the provider's
+/// stderr classifier keys on them (see `CfProxyProvider`).
+#[derive(Debug, thiserror::Error)]
+pub enum CfEmbedError {
+    /// Usage/config error: bad model.json, unknown model, unreadable
+    /// input files. Exit 2.
+    #[error("{0}")]
+    Usage(String),
+    /// Runtime failure: HTTP/transport/provider/parse/IO during the
+    /// run, missing key, HTTP client build. Exit 1.
+    #[error("{0}")]
+    Failure(String),
+}
+
+impl CfEmbedError {
+    /// The process exit code for this error (B1 contract: 0 ok /
+    /// 1 failure / 2 usage). Decided by the variant only.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            CfEmbedError::Usage(_) => 2,
+            CfEmbedError::Failure(_) => 1,
+        }
+    }
+
+    fn usage(msg: impl Into<String>) -> Self {
+        CfEmbedError::Usage(msg.into())
+    }
+
+    fn failure(msg: impl Into<String>) -> Self {
+        CfEmbedError::Failure(msg.into())
+    }
+}
+
+impl From<PostError> for CfEmbedError {
+    fn from(e: PostError) -> Self {
+        CfEmbedError::Failure(e.message)
+    }
+}
+
 /// The HTTP post, injectable so tests run without a network.
 trait PostFn {
     fn post(&self, model: &str, texts: &[String]) -> Result<PostResponse, PostError>;
@@ -164,11 +209,11 @@ struct ReqwestPost {
 }
 
 impl ReqwestPost {
-    fn new(key: String) -> Result<Self, String> {
+    fn new(key: String) -> Result<Self, CfEmbedError> {
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
             .build()
-            .map_err(|e| format!("build http client: {e}"))?;
+            .map_err(|e| CfEmbedError::failure(format!("build http client: {e}")))?;
         Ok(ReqwestPost { client, key })
     }
 }
@@ -283,60 +328,68 @@ fn parse_success(text: &str, expected: usize) -> Result<PostResponse, PostError>
     Ok(PostResponse { embeddings, usage })
 }
 
-fn load_key() -> Result<String, String> {
+fn load_key() -> Result<String, CfEmbedError> {
     if let Ok(k) = std::env::var("CF_AI_PROXY_KEY") {
         if !k.trim().is_empty() {
             return Ok(k.trim().to_string());
         }
     }
-    let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
+    let home = std::env::var("HOME").map_err(|_| CfEmbedError::failure("HOME is not set"))?;
     let path = format!("{home}/workspace/keys/CF_AI_PROXY_KEY");
     // Bounded (C2): a key file is small; an oversized one is a
     // misconfiguration, not a key.
     let raw = read_file_to_string_capped(Path::new(&path), max_response_bytes()).map_err(|e| {
-        format!("401 unauthorized: cannot read CF proxy key at {path}: {e}")
+        CfEmbedError::failure(format!(
+            "401 unauthorized: cannot read CF proxy key at {path}: {e}"
+        ))
     })?;
     let key = raw.trim().to_string();
     if key.is_empty() {
-        return Err("401 unauthorized: CF proxy key file is empty".to_string());
+        return Err(CfEmbedError::failure(
+            "401 unauthorized: CF proxy key file is empty",
+        ));
     }
     Ok(key)
 }
 
-fn load_model_config(path: &Path) -> Result<ModelConfig, String> {
+fn load_model_config(path: &Path) -> Result<ModelConfig, CfEmbedError> {
     // Bounded (C2): model.json is a small config file.
-    let raw = read_file_to_string_capped(path, max_response_bytes())
-        .map_err(|e| format!("cannot read model.json {}: {e}", path.display()))?;
+    let raw = read_file_to_string_capped(path, max_response_bytes()).map_err(|e| {
+        CfEmbedError::usage(format!("cannot read model.json {}: {e}", path.display()))
+    })?;
     let cfg: ModelConfig = serde_json::from_str(&raw).map_err(|e| {
-        format!("model.json {} is not valid JSON: {e}", path.display())
+        CfEmbedError::usage(format!(
+            "model.json {} is not valid JSON: {e}",
+            path.display()
+        ))
     })?;
     match ALLOWLIST.iter().find(|(m, _)| *m == cfg.model) {
         Some((_, dims)) => {
             if *dims != cfg.dims {
-                return Err(format!(
+                return Err(CfEmbedError::usage(format!(
                     "model.json dims {} does not match allowlist dims {} for {}",
                     cfg.dims, dims, cfg.model
-                ));
+                )));
             }
         }
         // NOTE: no "400" in this message — a config error must NOT
         // trigger the provider's 400 bisection.
         None => {
-            return Err(format!(
+            return Err(CfEmbedError::usage(format!(
                 "model {} is not in the Cloudflare allowlist",
                 cfg.model
-            ))
+            )))
         }
     }
     Ok(cfg)
 }
 
-fn read_input(path: &Path) -> Result<Vec<InputLine>, String> {
+fn read_input(path: &Path) -> Result<Vec<InputLine>, CfEmbedError> {
     // Streamed (C2): the input file holds every chunk to embed and
     // grows with the corpus; a whole-file read doubles peak memory
     // (the items vec already holds all chunks by design, for batching).
     let f = std::fs::File::open(path)
-        .map_err(|e| format!("cannot read input {}: {e}", path.display()))?;
+        .map_err(|e| CfEmbedError::usage(format!("cannot read input {}: {e}", path.display())))?;
     let mut out = Vec::new();
     for (lineno, line) in capped_lines(
         BufReader::new(f),
@@ -345,14 +398,21 @@ fn read_input(path: &Path) -> Result<Vec<InputLine>, String> {
     )
     .enumerate()
     {
-        let line = line
-            .map_err(|e| format!("cannot read input {}: {e}", path.display()))?;
+        let line = line.map_err(|e| {
+            CfEmbedError::usage(format!("cannot read input {}: {e}", path.display()))
+        })?;
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
+        // A corrupt chunk line is a runtime failure (exit 1), not a
+        // config error: the files were readable, the content is bad.
         let item: InputLine = serde_json::from_str(line).map_err(|e| {
-            format!("input {} line {}: bad JSON: {e}", path.display(), lineno + 1)
+            CfEmbedError::failure(format!(
+                "input {} line {}: bad JSON: {e}",
+                path.display(),
+                lineno + 1
+            ))
         })?;
         out.push(item);
     }
@@ -365,32 +425,33 @@ fn run(
     out_path: &Path,
     model_path: &Path,
     post: &dyn PostFn,
-) -> Result<(), String> {
+) -> Result<(), CfEmbedError> {
     let cfg = load_model_config(model_path)?;
     let items = read_input(in_path)?;
 
-    let mut out_file = std::fs::File::create(out_path)
-        .map_err(|e| format!("cannot create output {}: {e}", out_path.display()))?;
+    let mut out_file = std::fs::File::create(out_path).map_err(|e| {
+        CfEmbedError::failure(format!("cannot create output {}: {e}", out_path.display()))
+    })?;
 
     for batch in items.chunks(MAX_BATCH) {
         let texts: Vec<String> = batch.iter().map(|i| i.text.clone()).collect();
-        let resp = post.post(&cfg.model, &texts).map_err(|e| e.message)?;
+        let resp = post.post(&cfg.model, &texts)?;
         if resp.embeddings.len() != batch.len() {
-            return Err(format!(
+            return Err(CfEmbedError::failure(format!(
                 "proxy returned {} vectors for {} inputs",
                 resp.embeddings.len(),
                 batch.len()
-            ));
+            )));
         }
         for (i, (item, embedding)) in batch.iter().zip(resp.embeddings.iter()).enumerate() {
             if embedding.len() != cfg.dims {
-                return Err(format!(
+                return Err(CfEmbedError::failure(format!(
                     "proxy vector for chunk {} has length {} but model {} dims is {}",
                     item.chunk_id,
                     embedding.len(),
                     cfg.model,
                     cfg.dims
-                ));
+                )));
             }
             // Batch usage attaches to the FIRST line only (see module docs).
             let usage = if i == 0 { resp.usage.clone() } else { None };
@@ -401,14 +462,15 @@ fn run(
                 usage,
             };
             let json = serde_json::to_string(&line)
-                .map_err(|e| format!("serialize output line: {e}"))?;
-            writeln!(out_file, "{json}")
-                .map_err(|e| format!("write output {}: {e}", out_path.display()))?;
+                .map_err(|e| CfEmbedError::failure(format!("serialize output line: {e}")))?;
+            writeln!(out_file, "{json}").map_err(|e| {
+                CfEmbedError::failure(format!("write output {}: {e}", out_path.display()))
+            })?;
         }
     }
     out_file
         .sync_all()
-        .map_err(|e| format!("sync output {}: {e}", out_path.display()))?;
+        .map_err(|e| CfEmbedError::failure(format!("sync output {}: {e}", out_path.display())))?;
     Ok(())
 }
 
@@ -438,34 +500,26 @@ pub fn run_cli(args: Args) -> ExitCode {
         Ok(k) => k,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::from(1);
+            return ExitCode::from(e.exit_code());
         }
     };
     let poster = match ReqwestPost::new(key) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::from(1);
+            return ExitCode::from(e.exit_code());
         }
     };
     match run(&args.in_path, &args.out_path, &args.model_path, &poster) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            // The error's variant decides the code (Usage → 2,
+            // Failure → 1): no substring matching on the message
+            // text (B1-residue). The provider classifies both as
+            // Permanent; exit 2 additionally signals "do not
+            // bisect" (no "400" appears in Usage messages).
             eprintln!("{e}");
-            // Config errors (usage-shaped: unknown model, bad files)
-            // exit 2; everything else exits 1. The provider classifies
-            // both as Permanent; exit 2 additionally signals "do not
-            // bisect" (no "400" appears in these messages).
-            let code = if e.contains("not in the Cloudflare allowlist")
-                || e.contains("cannot read")
-                || e.contains("not valid JSON")
-                || e.contains("does not match allowlist dims")
-            {
-                2
-            } else {
-                1
-            };
-            ExitCode::from(code)
+            ExitCode::from(e.exit_code())
         }
     }
 }
@@ -605,8 +659,16 @@ mod tests {
         let out = dir.join("out.jsonl");
         let post = FakePost::ok(1024, None);
         let err = run(&input, &out, &model, &post).unwrap_err();
-        assert!(err.contains("not in the Cloudflare allowlist"), "{err}");
-        assert!(!err.contains("400"), "config error must not trigger bisection: {err}");
+        assert!(matches!(err, CfEmbedError::Usage(_)), "{err}");
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.to_string().contains("not in the Cloudflare allowlist"),
+            "{err}"
+        );
+        assert!(
+            !err.to_string().contains("400"),
+            "config error must not trigger bisection: {err}"
+        );
         assert_eq!(post.calls.load(Ordering::SeqCst), 0, "no call on bad model");
     }
 
@@ -618,7 +680,12 @@ mod tests {
         let out = dir.join("out.jsonl");
         let post = FakePost::ok(1024, None);
         let err = run(&input, &out, &model, &post).unwrap_err();
-        assert!(err.contains("does not match allowlist dims"), "{err}");
+        assert!(matches!(err, CfEmbedError::Usage(_)), "{err}");
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.to_string().contains("does not match allowlist dims"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -630,7 +697,9 @@ mod tests {
         // Fake returns 7-dim vectors for a 1024-dim model.
         let post = FakePost::ok(7, None);
         let err = run(&input, &out, &model, &post).unwrap_err();
-        assert!(err.contains("has length 7"), "{err}");
+        assert!(matches!(err, CfEmbedError::Failure(_)), "{err}");
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("has length 7"), "{err}");
     }
 
     #[test]
@@ -662,7 +731,9 @@ mod tests {
         let mut post = FakePost::ok(1024, None);
         post.fail_with = Some("HTTP 400: bad request".to_string());
         let err = run(&input, &out, &model, &post).unwrap_err();
-        assert_eq!(err, "HTTP 400: bad request");
+        assert!(matches!(err, CfEmbedError::Failure(_)), "{err}");
+        assert_eq!(err.exit_code(), 1);
+        assert_eq!(err.to_string(), "HTTP 400: bad request");
     }
 
     #[test]
@@ -697,5 +768,86 @@ mod tests {
         run(&input, &out, &model, &post).unwrap();
         assert_eq!(post.calls.load(Ordering::SeqCst), 0);
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
+    }
+
+    #[test]
+    fn exit_code_is_typed_by_variant() {
+        assert_eq!(CfEmbedError::Usage("x".into()).exit_code(), 2);
+        assert_eq!(CfEmbedError::Failure("x".into()).exit_code(), 1);
+    }
+
+    #[test]
+    fn failure_message_containing_config_phrases_still_exits_1() {
+        // B1-residue regression: the old substring classifier flipped
+        // a failure to exit 2 whenever a provider body echoed one of
+        // these phrases. The variant decides now, never the text.
+        for phrase in [
+            "not in the Cloudflare allowlist",
+            "cannot read",
+            "not valid JSON",
+            "does not match allowlist dims",
+        ] {
+            let err = CfEmbedError::Failure(format!("HTTP 500: upstream said {phrase}"));
+            assert_eq!(err.exit_code(), 1, "{phrase}");
+            let err = CfEmbedError::from(PostError {
+                message: format!("HTTP 500: upstream said {phrase}"),
+            });
+            assert_eq!(err.exit_code(), 1, "PostError {phrase}");
+        }
+    }
+
+    #[test]
+    fn post_error_converts_to_failure_exit_1() {
+        let err = CfEmbedError::from(PostError {
+            message: "HTTP 401: unauthorized".into(),
+        });
+        assert!(matches!(err, CfEmbedError::Failure(_)));
+        assert_eq!(err.exit_code(), 1);
+        assert_eq!(err.to_string(), "HTTP 401: unauthorized");
+    }
+
+    #[test]
+    fn model_config_errors_are_usage_exit_2() {
+        let dir = tmpdir("cfgusage");
+        // Missing file.
+        let err = load_model_config(&dir.join("nope.json")).unwrap_err();
+        assert!(matches!(err, CfEmbedError::Usage(_)), "{err}");
+        assert_eq!(err.exit_code(), 2);
+        // Invalid JSON.
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "{not json").unwrap();
+        let err = load_model_config(&bad).unwrap_err();
+        assert!(matches!(err, CfEmbedError::Usage(_)), "{err}");
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("not valid JSON"), "{err}");
+    }
+
+    #[test]
+    fn input_read_errors_are_usage_bad_json_is_failure() {
+        let dir = tmpdir("inusage");
+        // Missing input file: usage (2).
+        let err = read_input(&dir.join("nope.jsonl")).unwrap_err();
+        assert!(matches!(err, CfEmbedError::Usage(_)), "{err}");
+        assert_eq!(err.exit_code(), 2);
+        // Bad JSON line: failure (1) — a corrupt chunk, not a config error.
+        let bad = dir.join("bad.jsonl");
+        std::fs::write(&bad, "{not json\n").unwrap();
+        let err = read_input(&bad).unwrap_err();
+        assert!(matches!(err, CfEmbedError::Failure(_)), "{err}");
+        assert_eq!(err.exit_code(), 1);
+    }
+
+    #[test]
+    fn unwritable_output_is_failure_exit_1() {
+        let dir = tmpdir("outfail");
+        let model = write_model(&dir, "@cf/baai/bge-m3", 1024);
+        let input = write_input(&dir, 1);
+        // Output under a directory that does not exist.
+        let out = dir.join("missing-dir").join("out.jsonl");
+        let post = FakePost::ok(1024, None);
+        let err = run(&input, &out, &model, &post).unwrap_err();
+        assert!(matches!(err, CfEmbedError::Failure(_)), "{err}");
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("cannot create output"), "{err}");
     }
 }
