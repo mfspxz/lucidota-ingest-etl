@@ -18,7 +18,7 @@ organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
 organelle-core-adapter = { path = "../organelle-core-adapter" }
 organelle-contracts = { path = "../organelle-contracts" }
 etl-host = { path = "../etl-host" }
-assembly-epic = { package = "assembly-epic", path = "../../organelle/factory/jobs/etl-wire-epic/assembly" }
+assembly-epic = { package = "assembly-epic", path = "../assemblies/etl-wire-epic" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

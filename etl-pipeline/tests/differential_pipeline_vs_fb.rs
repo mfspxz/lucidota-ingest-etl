@@ -530,7 +530,9 @@ fn live_differential(id: EmbedProviderId) {
     };
     let chunks = load_fixture();
     let base = unique_temp_dir(&format!("live_{provider_arg}"));
-    let fb_bin = PathBuf::from("/home/hatch/workspace/ingest-etl/target/release/fb-embed");
+    // Release binary from THIS worktree's target dir (branch-relative).
+    let fb_bin =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/release/fb-embed");
     assert!(fb_bin.exists(), "fb-embed binary built");
 
     // REFERENCE leg: real binary, direct, paced live defaults.
@@ -591,12 +593,10 @@ fn live_differential(id: EmbedProviderId) {
         plan,
         factory: Arc::new(FbEmbedProviderFactory {
             fb_embed_bin: fb_bin.clone(),
-            nv_embed_bin: PathBuf::from(
-                "/home/hatch/workspace/ingest-etl/target/release/nv-embed",
-            ),
-            cf_embed_bin: PathBuf::from(
-                "/home/hatch/workspace/ingest-etl/target/release/cf-embed",
-            ),
+            nv_embed_bin: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../target/release/nv-embed"),
+            cf_embed_bin: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../target/release/cf-embed"),
             scratch_dir: scratch.clone(),
             run_out_dir: run_out_dir.clone(),
         }),

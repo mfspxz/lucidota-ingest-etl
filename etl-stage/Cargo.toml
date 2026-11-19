@@ -21,9 +21,9 @@ organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
 organelle-core-adapter = { path = "../organelle-core-adapter" }
 organelle-contracts = { path = "../organelle-contracts" }
 etl-host = { path = "../etl-host" }
-assembly-phase9 = { package = "assembly-phase-9", path = "../../organelle/factory/jobs/etl-wire-phase-9/assembly" }
-assembly-phase10 = { package = "assembly-phase-10", path = "../../organelle/factory/jobs/etl-wire-phase-10/assembly" }
-assembly-phase11 = { package = "assembly-phase-11", path = "../../organelle/factory/jobs/etl-wire-phase-11/assembly" }
+assembly-phase9 = { package = "assembly-phase-9", path = "../assemblies/etl-wire-phase-9" }
+assembly-phase10 = { package = "assembly-phase-10", path = "../assemblies/etl-wire-phase-10" }
+assembly-phase11 = { package = "assembly-phase-11", path = "../assemblies/etl-wire-phase-11" }
 krx-etl = { path = "../../krampus-express/krx-etl" }
 rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { workspace = true }

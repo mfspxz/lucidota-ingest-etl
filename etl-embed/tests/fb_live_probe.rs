@@ -12,7 +12,8 @@ use etl_embed::{EmbedProvider, EmbedRequest, FbEmbedProvider, FallbackProviderCo
 use std::path::PathBuf;
 
 fn fb_bin() -> PathBuf {
-    PathBuf::from("/home/hatch/workspace/ingest-etl/target/release/fb-embed")
+    // Release binary from THIS worktree's target dir (branch-relative).
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/release/fb-embed")
 }
 
 fn live_probe_enabled() -> bool {

@@ -52,8 +52,11 @@ fn main() {
     }));
     let no_embed = has(&args, "--no-embed");
     let embed_script = PathBuf::from(
-        arg(&args, "--embed-script")
-            .unwrap_or_else(|| "/home/hatch/workspace/ingest-etl/bin/nv_embed.py".to_string()),
+        arg(&args, "--embed-script").unwrap_or_else(|| {
+            // Default embed script lives in this repo's bin/ (branch-relative
+            // via CARGO_MANIFEST_DIR; never a hardcoded worktree path).
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../bin/nv_embed.py").to_string()
+        }),
     );
     let model = arg(&args, "--model").unwrap_or_else(|| "auto".to_string());
     let max_file_bytes: u64 = arg(&args, "--max-file-bytes")

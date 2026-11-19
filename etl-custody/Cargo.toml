@@ -16,7 +16,7 @@ organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
 organelle-core-adapter = { path = "../organelle-core-adapter" }
 organelle-contracts = { path = "../organelle-contracts" }
 etl-host = { path = "../etl-host" }
-assembly = { package = "assembly-phase-3", path = "../../organelle/factory/jobs/etl-wire-phase-3/assembly" }
+assembly = { package = "assembly-phase-3", path = "../assemblies/etl-wire-phase-3" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -27,4 +27,4 @@ thiserror = { workspace = true }
 # formula. Works only because rename-assemblies.sh gave each assembly
 # a unique package name (cargo refuses two `assembly v0.1.0` path
 # packages in one lockfile).
-assembly-phase1 = { package = "assembly-phase-1", path = "../../organelle/factory/jobs/etl-wire-phase-1/assembly" }
+assembly-phase1 = { package = "assembly-phase-1", path = "../assemblies/etl-wire-phase-1" }

@@ -17,8 +17,8 @@ organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
 organelle-core-adapter = { path = "../organelle-core-adapter" }
 organelle-contracts = { path = "../organelle-contracts" }
 etl-host = { path = "../etl-host" }
-assembly-phase-14 = { package = "assembly-phase-14", path = "../../organelle/factory/jobs/etl-wire-phase-14/assembly" }
-assembly-phase-15 = { package = "assembly-phase-15", path = "../../organelle/factory/jobs/etl-wire-phase-15/assembly" }
+assembly-phase-14 = { package = "assembly-phase-14", path = "../assemblies/etl-wire-phase-14" }
+assembly-phase-15 = { package = "assembly-phase-15", path = "../assemblies/etl-wire-phase-15" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

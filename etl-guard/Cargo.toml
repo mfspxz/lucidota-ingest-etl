@@ -20,8 +20,8 @@ organelle-core-adapter = { path = "../organelle-core-adapter" }
 organelle-contracts = { path = "../organelle-contracts" }
 etl-host = { path = "../etl-host" }
 etl-native = { path = "../etl-native" }
-assembly-phase-12 = { package = "assembly-phase-12", path = "../../organelle/factory/jobs/etl-wire-phase-12/assembly" }
-assembly-phase-13 = { package = "assembly-phase-13", path = "../../organelle/factory/jobs/etl-wire-phase-13/assembly" }
+assembly-phase-12 = { package = "assembly-phase-12", path = "../assemblies/etl-wire-phase-12" }
+assembly-phase-13 = { package = "assembly-phase-13", path = "../assemblies/etl-wire-phase-13" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

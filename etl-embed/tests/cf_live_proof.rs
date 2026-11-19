@@ -19,7 +19,8 @@ use etl_embed::{EmbedProvider, EmbedRequest, ProviderError};
 use std::path::PathBuf;
 
 fn cf_bin() -> PathBuf {
-    PathBuf::from("/home/hatch/workspace/ingest-etl/target/release/cf-embed")
+    // Release binary from THIS worktree's target dir (branch-relative).
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/release/cf-embed")
 }
 
 fn live_probe_enabled() -> bool {
