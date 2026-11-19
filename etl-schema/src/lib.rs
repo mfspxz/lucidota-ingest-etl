@@ -21,7 +21,9 @@
 //! - `manifest` v1.3.0 — the sealed run manifest (`manifest.json`).
 //! - `quarantine` v1.0.0 — one quarantined record (`quarantine.jsonl`).
 //! - `run-params` v1.0.0 — the run parameters (`run-params.json`).
-//! - `run-summary` v1.0.0 — the run summary (`run-summary.json`).
+//! - `run-summary` v1.1.0 — the run summary (`run-summary.json`).
+//!   v1.1.0 (D5): optional `egress_opt_in` + `egress_batches` (the
+//!   per-batch egress provenance tuples).
 //!
 //! Loader run (enforced by `etl-load-embeddings`):
 //! - `boundary-manifest` v1.0.0 — the loader's boundary manifest.
@@ -63,8 +65,10 @@
 //!   Violation paths are dotted (`receipts[0].receipt_id`,
 //!   `files["a.jsonl"].ranges[1].dims`).
 
+pub mod egress;
 pub mod version;
 
+pub use egress::{BatchProvenance, EgressBatch, EGRESS_ENV_VAR};
 pub use version::{RunVersion, UNKNOWN_VERSION};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1940,7 +1944,10 @@ schema:
     #[test]
     fn shipped_run_summary_contract_validates_a_real_shaped_record() {
         let c = run_summary_contract().expect("run-summary contract parses");
-        assert_eq!(c.version, "1.0.0");
+        // v1.1.0 (CHIMNEY 10/10 D5): optional egress_opt_in +
+        // egress_batches fields; pre-D5 summaries (without them)
+        // still validate, as this test's record proves.
+        assert_eq!(c.version, "1.1.0");
         assert!(c
             .validate(&json!({
                 "run_id": "run-1", "corpus": "test", "root": "/root",
@@ -2240,5 +2247,81 @@ schema:
             names,
             ["commit", "commit_short", "branch", "workspace_version"]
         );
+    }
+
+    #[test]
+    fn shipped_run_summary_contract_v1_1_0_validates_egress_fields() {
+        // D5: run-summary v1.1.0 adds optional `egress_opt_in` +
+        // `egress_batches` (the per-batch provenance tuples). A
+        // summary with them validates; a summary without them still
+        // validates (pre-D5 summaries); a malformed tuple fails.
+        let c = run_summary_contract().expect("run-summary contract parses");
+        assert_eq!(c.version, "1.1.0", "bump the version with the fields");
+        let base = json!({
+            "run_id": "ingest-c-0123456789abcdef",
+            "corpus": "c",
+            "root": "/corpus",
+            "out": "/out",
+            "extra_exclude_dirs": [],
+            "manifest_id": "abc",
+            "manifest_valid": true,
+            "embed_enabled": true,
+            "embed_model_requested": "auto",
+            "files": 1,
+            "chunks": 2,
+            "entities": 0,
+            "edges": 0,
+            "wall_clock_ms": 5,
+            "stages": [],
+        });
+        // Without the egress fields: still valid (optional).
+        assert!(c.validate(&base).is_ok(), "{}", c.validate(&base).unwrap_err());
+        // With them: valid.
+        let mut with_egress = base.clone();
+        with_egress["egress_opt_in"] = json!("flag");
+        with_egress["egress_batches"] = json!([{
+            "batch_index": 0,
+            "chunks": 2,
+            "provenance": {
+                "provider": "nvidia",
+                "model": "nvidia/nemotron-3.5-embed-1b",
+                "config": "nemotron-3.5-embed-1b/passage/float32",
+                "content_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            },
+        }]);
+        assert!(c.validate(&with_egress).is_ok(), "{}", c.validate(&with_egress).unwrap_err());
+        // Null opt-in + empty batches (a --no-embed run): valid.
+        let mut no_egress = base.clone();
+        no_egress["egress_opt_in"] = json!(null);
+        no_egress["egress_batches"] = json!([]);
+        assert!(c.validate(&no_egress).is_ok(), "{}", c.validate(&no_egress).unwrap_err());
+        // A tuple missing a field fails (freeze applies recursively).
+        let mut bad = base.clone();
+        bad["egress_batches"] = json!([{
+            "batch_index": 0,
+            "chunks": 2,
+            "provenance": {"provider": "nvidia", "model": "m", "config": "c"},
+        }]);
+        assert!(matches!(
+            c.validate(&bad),
+            Err(ContractViolation::MissingField { .. })
+        ));
+        // A tuple with an extra field fails.
+        let mut extra = base.clone();
+        extra["egress_batches"] = json!([{
+            "batch_index": 0,
+            "chunks": 2,
+            "provenance": {
+                "provider": "nvidia",
+                "model": "m",
+                "config": "c",
+                "content_hash": "h",
+                "surprise": true,
+            },
+        }]);
+        assert!(matches!(
+            c.validate(&extra),
+            Err(ContractViolation::UnknownField { .. })
+        ));
     }
 }

@@ -11,7 +11,12 @@
 //!   (`etl-load-embeddings/src/config.rs`)
 //! - egress estimate: bytes of chunk text that would leave the box +
 //!   the destination endpoint host (per-provider table below, pinned
-//!   to the embed crates' URL constants)
+//!   to the embed crates' URL constants) + whether the run's egress
+//!   gate applies (CHIMNEY 10/10 D5): the plan shows what WOULD
+//!   leave, the gate asks permission — the two agree by construction
+//!   (same embed-mode rule: `--no-embed` or `--embeddings-file` means
+//!   zero egress and no gate; anything else means egress and a
+//!   REQUIRED gate)
 //! - the contracts that would gate the run (the full ingest-run set
 //!   from etl-schema, 11 contracts) +
 //!   freeze status, loaded from `etl-schema`'s shipped YAMLs
@@ -513,6 +518,15 @@ pub fn run_plan(args: PlanArgs) -> ExitCode {
             stats.chunk_text_bytes
         )
     };
+    // D5: the gate and the plan agree by construction — same
+    // embed-mode rule as the egress line above (and as `ingest`'s
+    // gate: `needs_egress = !no_embed && embeddings_file.is_none()`).
+    // The plan shows what WOULD leave; the gate asks permission.
+    let gate = if no_embed || embeddings_file.is_some() {
+        "not required (no chunk text leaves the box)".to_string()
+    } else {
+        "REQUIRED — the run fails closed without --allow-egress (or CHIMNEY_ALLOW_EGRESS=1 for the run)".to_string()
+    };
 
     // Scrubbed at print time (C1): run ids, corpus names, and paths
     // are operator-supplied strings and can carry a secret. The
@@ -540,6 +554,7 @@ pub fn run_plan(args: PlanArgs) -> ExitCode {
          chunks: {} (estimate — same chunker as the run: {CHUNK_SIZE} chars / {CHUNK_OVERLAP} overlap)\n\
          embed: {embed_mode}\n\
          egress: {egress}\n\
+         egress gate: {gate}\n\
          contracts: {contracts_line}\n",
         root.display(),
         out.display(),

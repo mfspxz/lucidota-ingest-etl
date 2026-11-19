@@ -8,11 +8,18 @@
 # (etl-pipeline/src/flow.rs), which is never written to a file and
 # has a different shape (custody/parse/extract/embed/stage/guard
 # counts). This contract governs the ingest run's file only.
+#
+# v1.1.0 (D5): optional `egress_opt_in` + `egress_batches` — the
+# per-batch egress provenance tuples (etl-schema/src/egress.rs
+# `BatchProvenance`), copied from the child nv-embed's model.json by
+# EmbedStage. Optional so pre-D5 summaries (no egress fields) still
+# validate; finish() always writes both (empty array / null when the
+# run sent nothing off-box).
 apiVersion: v3.2.0
 kind: DataContract
 id: chimney.run-summary
 name: run-summary
-version: 1.0.0
+version: 1.1.0
 status: active
 description: 'The queryable numbers of one ingest run: counts per dataset, wall time, one entry per stage receipt.'
 freeze: true
@@ -82,3 +89,35 @@ schema:
             logicalType: string
             description: The stage receipt's id.
       description: One entry per sealed stage receipt.
+  optional:
+    - name: egress_opt_in
+      logicalType: string
+      nullable: true
+      description: How this run opted into egress — "flag" (--allow-egress) or "env" (CHIMNEY_ALLOW_EGRESS=1); null when the run sent nothing off-box (--no-embed or pre-computed embeddings).
+    - name: egress_batches
+      logicalType: array
+      item_shape:
+        required:
+          - name: batch_index
+            logicalType: integer
+            description: Zero-based index of the batch in the run's batching (input order).
+          - name: chunks
+            logicalType: integer
+            description: Chunk texts in the batch (embedded + deterministically rejected).
+          - name: provenance
+            logicalType: object
+            properties:
+              required:
+                - name: provider
+                  logicalType: string
+                  description: Provider name from the canonical table (nvidia for ingest runs).
+                - name: model
+                  logicalType: string
+                  description: Model revision as returned by the provider, else the requested model.
+                - name: config
+                  logicalType: string
+                  description: Config string, loader-table shape (<model-short>/<input_type>/float32).
+                - name: content_hash
+                  logicalType: string
+                  description: sha256 hex of the batch's texts as sent.
+      description: One entry per batch of chunk text this run sent to a provider (CHIMNEY 10/10 D5); empty when no embedding ran.

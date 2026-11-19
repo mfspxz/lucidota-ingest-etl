@@ -11,6 +11,8 @@ path = "src/main.rs"
 [dependencies]
 etl-bounded-io = { path = "../etl-bounded-io" }
 etl-scrub = { path = "../etl-scrub" }
+# D5: the canonical egress gate + per-batch provenance tuple.
+etl-schema = { path = "../etl-schema" }
 clap = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

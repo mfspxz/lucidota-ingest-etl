@@ -45,6 +45,7 @@ use crate::{
 use etl_bounded_io::{
     read_file_to_string_capped, BoundedReadError, DEFAULT_MAX_PROVIDER_BYTES,
 };
+use etl_schema::EgressBatch;
 use organelle_contracts::limits::{
     check_value_depth, JsonLimitError, MAX_DOC_BYTES, MAX_JSON_BYTES,
 };
@@ -55,6 +56,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 use unicode_normalization::UnicodeNormalization;
 
@@ -1154,6 +1156,18 @@ pub struct EmbedStage {
     /// per line). Resume path for orphaned embed outputs. Recorded in
     /// run-params.
     pub embeddings_file: Option<PathBuf>,
+    /// Per-run egress opt-in (CHIMNEY 10/10 D5): when true, the
+    /// spawned `nv-embed` gets `--allow-egress`. Set by the driver
+    /// from ITS gate decision — the stage never opts in on its own.
+    /// Ignored when the stage is disabled or the resume path runs
+    /// (no child is spawned either way).
+    pub allow_egress: bool,
+    /// Sink for the per-batch egress tuples the child reports in its
+    /// `model.json` `egress_batches` array (D5). The driver reads it
+    /// after the pipeline and records it in run-summary.json. `None`
+    /// = no sink (unit tests, or callers that don't need receipts —
+    /// the child still writes its own model.json either way).
+    pub egress_sink: Option<Arc<Mutex<Vec<EgressBatch>>>>,
 }
 
 impl Stage for EmbedStage {
@@ -1236,19 +1250,24 @@ impl Stage for EmbedStage {
         } else {
             // The nv-embed CLI is a drop-in for the old Python script's:
             // <in.jsonl> <out.jsonl> <model.json> [model] — same input
-            // format, same output/model.json formats.
-            let status = Command::new(&self.embed_bin)
-                .arg(&in_path)
+            // format, same output/model.json formats. The driver's
+            // per-run egress opt-in is forwarded as --allow-egress
+            // (D5): without it the child fails its own gate, so an
+            // opted-in ingest run would fail at the embed stage.
+            let mut cmd = Command::new(&self.embed_bin);
+            cmd.arg(&in_path)
                 .arg(&out_path)
                 .arg(&model_path)
-                .arg(&self.model)
-                .status()
-                .map_err(|e| {
-                    StageError::Failed(
-                        "embed".into(),
-                        format!("spawn nv-embed ({}): {e}", self.embed_bin.display()),
-                    )
-                })?;
+                .arg(&self.model);
+            if self.allow_egress {
+                cmd.arg("--allow-egress");
+            }
+            let status = cmd.status().map_err(|e| {
+                StageError::Failed(
+                    "embed".into(),
+                    format!("spawn nv-embed ({}): {e}", self.embed_bin.display()),
+                )
+            })?;
             if !status.success() {
                 return Err(StageError::Failed(
                     "embed".into(),
@@ -1321,6 +1340,45 @@ impl Stage for EmbedStage {
             }
             Err(_) => json!({}),
         };
+        // D5: per-batch egress tuples from the child's model.json.
+        // Only when the child actually ran (the resume path sends
+        // nothing off-box, so it has no tuples and no model.json).
+        // A child that ran but reports no `egress_batches` array
+        // predates per-batch receipts — fail closed: the run's
+        // receipts would silently omit every batch it sent. (The
+        // stage transports the tuples; it does not verify the content
+        // hashes — it does not know the child's batching, so it
+        // cannot recompute them. An auditor recomputes from the
+        // input file + the batch size; the chunk records' sealed
+        // `embedding_model` cross-checks the count.)
+        if self.embeddings_file.is_none() {
+            match model_info.get("egress_batches") {
+                Some(b) => {
+                    let batches: Vec<EgressBatch> =
+                        serde_json::from_value(b.clone()).map_err(|e| {
+                            StageError::Failed(
+                                "embed".into(),
+                                format!("child model.json egress_batches unparsable: {e} Fix: rebuild nv-embed from this worktree (its model.json must carry an egress_batches array of per-batch provenance tuples)"),
+                            )
+                        })?;
+                    if let Some(sink) = &self.egress_sink {
+                        let mut guard = sink.lock().map_err(|_| {
+                            StageError::Failed(
+                                "embed".into(),
+                                "egress sink lock poisoned: the driver failed while holding it Fix: re-run the ingest".to_string(),
+                            )
+                        })?;
+                        guard.extend(batches);
+                    }
+                }
+                None => {
+                    return Err(StageError::Failed(
+                        "embed".into(),
+                        "child model.json has no egress_batches array — the nv-embed binary predates per-batch egress receipts Fix: rebuild nv-embed from this worktree, or point --embed-bin at a current build".to_string(),
+                    ));
+                }
+            }
+        }
         let _ = fs::remove_file(&in_path);
         let _ = fs::remove_file(&out_path);
         let _ = fs::remove_file(&model_path);
@@ -1910,9 +1968,25 @@ mod tests {
     /// (`<in.jsonl> <out.jsonl> <model.json> [model]`) with fixed fake
     /// 3-dim vectors, and records its argv next to itself so the test
     /// can prove the stage invoked THIS binary — and nothing else.
+    /// Its model.json carries one `egress_batches` entry (D5) so the
+    /// stage's receipt transport is exercised; the content hash is a
+    /// fixed placeholder (the stage transports tuples, it does not
+    /// verify hashes).
     const STUB_NV_EMBED: &str = r#"#!/bin/sh
-# $1=in.jsonl $2=out.jsonl $3=model.json $4=model
+# $1=in.jsonl $2=out.jsonl $3=model.json $4=model [$5=--allow-egress]
 printf '%s\n' "$@" > "$(dirname "$0")/argv.log"
+: > "$2"
+while IFS= read -r line; do
+  cid=$(printf '%s' "$line" | sed -n 's/.*"chunk_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  printf '{"chunk_id":"%s","embedding":[0.1,0.2,0.3],"model":"stub","model_version":"stub"}\n' "$cid" >> "$2"
+done < "$1"
+printf '{"model":"stub","dims":3,"egress_batches":[{"batch_index":0,"chunks":2,"provenance":{"provider":"nvidia","model":"stub","config":"stub/passage/float32","content_hash":"abababababababababababababababababababababababababababababababab"}}]}\n' > "$3"
+"#;
+
+    /// Stub nv-embed WITHOUT `egress_batches` in its model.json: a
+    /// pre-D5 child. The stage must fail closed on it (D5).
+    const STUB_NV_EMBED_NO_BATCHES: &str = r#"#!/bin/sh
+# $1=in.jsonl $2=out.jsonl $3=model.json $4=model
 : > "$2"
 while IFS= read -r line; do
   cid=$(printf '%s' "$line" | sed -n 's/.*"chunk_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
@@ -1937,6 +2011,8 @@ printf '{"model":"stub","dims":3}\n' > "$3"
             model: "stub-model".to_string(),
             enabled: true,
             embeddings_file: None,
+            allow_egress: false,
+            egress_sink: None,
         };
         let out = stage
             .run(&input)
@@ -1969,12 +2045,114 @@ printf '{"model":"stub","dims":3}\n' > "$3"
             model: "stub-model".to_string(),
             enabled: true,
             embeddings_file: None,
+            allow_egress: false,
+            egress_sink: None,
         };
         let input = vec![chunk_record("c1", "a.md", 0, "hello")];
         let err = stage.run(&input).unwrap_err();
         assert!(
             err.to_string().contains("nv-embed"),
             "error must name nv-embed: {err}"
+        );
+    }
+
+    #[test]
+    fn embed_stage_forwards_opt_in_and_transports_batch_tuples() {
+        // D5: allow_egress forwards --allow-egress to the child (the
+        // stub logs argv), and the child's model.json egress_batches
+        // land in the sink for the driver's run-summary.
+        let _guard = EMBED_SPAWN_LOCK.lock().unwrap();
+        let dir = tmp_dir("embed-egress");
+        let stub = dir.join("fake-nv-embed");
+        fs::write(&stub, STUB_NV_EMBED).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let input = vec![
+            chunk_record("c1", "a.md", 0, "hello world"),
+            chunk_record("c2", "a.md", 1, "second chunk"),
+        ];
+        let stage = EmbedStage {
+            embed_bin: stub.clone(),
+            model: "stub-model".to_string(),
+            enabled: true,
+            embeddings_file: None,
+            allow_egress: true,
+            egress_sink: Some(Arc::clone(&sink)),
+        };
+        let out = stage.run(&input).expect("embed stage must succeed");
+        assert_eq!(out.records.len(), 2);
+        let argv = fs::read_to_string(dir.join("argv.log")).expect("stub argv log");
+        let argv: Vec<&str> = argv.lines().collect();
+        assert_eq!(argv.len(), 5, "stub argv: {argv:?}");
+        assert_eq!(argv[3], "stub-model");
+        assert_eq!(argv[4], "--allow-egress");
+        let batches = sink.lock().unwrap();
+        assert_eq!(batches.len(), 1, "one tuple from the stub's model.json");
+        assert_eq!(batches[0].batch_index, 0);
+        assert_eq!(batches[0].chunks, 2);
+        assert_eq!(batches[0].provenance.provider, "nvidia");
+        assert_eq!(batches[0].provenance.model, "stub");
+        assert_eq!(batches[0].provenance.config, "stub/passage/float32");
+    }
+
+    #[test]
+    fn embed_stage_fails_closed_when_child_reports_no_batches() {
+        // D5: a child that ran but reports no egress_batches predates
+        // per-batch receipts — the run fails closed instead of
+        // silently omitting every batch it sent.
+        let _guard = EMBED_SPAWN_LOCK.lock().unwrap();
+        let dir = tmp_dir("embed-nobatches");
+        let stub = dir.join("fake-nv-embed");
+        fs::write(&stub, STUB_NV_EMBED_NO_BATCHES).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let input = vec![chunk_record("c1", "a.md", 0, "hello world")];
+        let stage = EmbedStage {
+            embed_bin: stub.clone(),
+            model: "stub-model".to_string(),
+            enabled: true,
+            embeddings_file: None,
+            allow_egress: true,
+            egress_sink: Some(Arc::clone(&sink)),
+        };
+        let err = stage.run(&input).unwrap_err();
+        assert!(
+            err.to_string().contains("no egress_batches array"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("Fix: "), "{err}");
+        assert!(sink.lock().unwrap().is_empty(), "no tuples on failure");
+    }
+
+    #[test]
+    fn embed_stage_resume_path_sends_nothing_and_sinks_nothing() {
+        // D5: the --embeddings-file resume path spawns no child and
+        // sends nothing off-box, so the sink stays empty even when
+        // one is attached.
+        let _guard = EMBED_SPAWN_LOCK.lock().unwrap();
+        let dir = tmp_dir("embed-resume-sink");
+        let good = dir.join("good.jsonl");
+        fs::write(
+            &good,
+            "{\"chunk_id\":\"c1\",\"embedding\":[0.1,0.2],\"model\":\"m\",\"model_version\":\"v\"}\n",
+        )
+        .unwrap();
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let input = vec![chunk_record("c1", "a.md", 0, "hello world")];
+        let out = EmbedStage {
+            embed_bin: dir.join("unused"),
+            model: "m".to_string(),
+            enabled: true,
+            embeddings_file: Some(good),
+            allow_egress: true,
+            egress_sink: Some(Arc::clone(&sink)),
+        }
+        .run(&input)
+        .expect("resume path loads");
+        assert_eq!(out.records.len(), 1);
+        assert!(
+            sink.lock().unwrap().is_empty(),
+            "resume path sends nothing, so it receipts nothing"
         );
     }
 
@@ -2763,6 +2941,8 @@ printf '{"model":"stub","dims":3}\n' > "$3"
             model: "m".to_string(),
             enabled: true,
             embeddings_file: Some(good),
+            allow_egress: false,
+            egress_sink: None,
         }
         .run(&input)
         .expect("valid resume file loads");
@@ -2780,6 +2960,8 @@ printf '{"model":"stub","dims":3}\n' > "$3"
             model: "m".to_string(),
             enabled: true,
             embeddings_file: Some(bad),
+            allow_egress: false,
+            egress_sink: None,
         }
         .run(std::slice::from_ref(&input[0]))
         .unwrap_err();

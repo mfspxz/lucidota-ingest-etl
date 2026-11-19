@@ -749,3 +749,47 @@ fn no_embed_and_embeddings_file_mean_zero_egress() {
     assert!(stdout.contains("pre-computed embeddings from"), "{stdout}");
     assert!(stdout.contains("egress: 0 bytes (no embedding)"), "{stdout}");
 }
+
+#[test]
+fn plan_reports_egress_gate_requirement() {
+    // D5: the gate and the plan agree by construction — the plan
+    // shows what WOULD leave, the gate asks permission. Embed
+    // enabled => gate REQUIRED (names the flag); --no-embed /
+    // --embeddings-file => gate not required.
+    let base = tmpdir("gate");
+    let corpus = e2e_fixture(&base);
+    let out_dir = base.join("out");
+    let out = plan_cmd(&corpus, &out_dir).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("egress gate: REQUIRED"),
+        "embed-enabled plan must report the gate: {stdout}"
+    );
+    assert!(stdout.contains("--allow-egress"), "{stdout}");
+    assert!(stdout.contains("CHIMNEY_ALLOW_EGRESS=1"), "{stdout}");
+
+    let out = plan_cmd(&corpus, &out_dir)
+        .args(["--no-embed"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("egress gate: not required"),
+        "--no-embed plan must report no gate: {stdout}"
+    );
+
+    let emb = base.join("emb.jsonl");
+    std::fs::write(&emb, "{}\n").unwrap();
+    let out = plan_cmd(&corpus, &out_dir)
+        .args(["--embeddings-file", emb.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("egress gate: not required"),
+        "--embeddings-file plan must report no gate: {stdout}"
+    );
+}

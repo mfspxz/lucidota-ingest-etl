@@ -6,12 +6,34 @@
 //! workspace before — the factory assumed one. This is the binary.
 //!
 //! CLI (positional, 3 args — the contract `CfProxyProvider` invokes):
-//!   cf-embed <in.jsonl> <out.jsonl> <model.json>
+//!   cf-embed <in.jsonl> <out.jsonl> <model.json> [--allow-egress]
 //! - `<in.jsonl>`: one `{"chunk_id","text"}` line per chunk.
 //! - `<model.json>`: `{"model": "<cf model id>", "dims": N}`, WRITTEN
 //!   BY THE PROVIDER as input (cf-embed never writes it).
 //! - `<out.jsonl>`: one `{"chunk_id","model","embedding","usage"}`
 //!   line per chunk, in input order.
+//! - `<out>.batches.jsonl`: one per-batch provenance tuple per line
+//!   (see below).
+//!
+//! Egress gate (CHIMNEY 10/10 D5): this binary sends chunk text
+//! off-box, so every run requires an explicit per-run opt-in —
+//! `--allow-egress`, or `CHIMNEY_ALLOW_EGRESS=1` in the environment.
+//! Without either, the run fails closed before the first POST, with a
+//! `Fix:` line naming the flag (exit 2, usage — the provider
+//! classifies it Permanent without bisection). There is no persistent
+//! allow. The gate sits after model/input/output validation (the
+//! pinned CLI exit-code tests require usage errors to precede it)
+//! and before the batch loop; a gated run creates an empty output
+//! file but makes zero network calls.
+//!
+//! Per-batch receipts (D5): every batch sent records its provenance
+//! tuple — (provider, model revision, config, content hash) — in
+//! `<out>.batches.jsonl` (one [`etl_schema::egress::EgressBatch`]
+//! JSON object per line, in batch order). cf-embed writes no manifest
+//! today, and its output lines are governed by the frozen embedding
+//! contract, so the batches file IS its per-batch receipt. The tuple
+//! shape is the canonical [`etl_schema::egress::BatchProvenance`]
+//! (the loader's provenance shape at batch granularity).
 //!
 //! Route (PROVEN 2026-11-18): POST
 //! `https://lucidota-ai.cutecity.workers.dev/v1/embeddings`,
@@ -55,6 +77,7 @@ use etl_bounded_io::{
     capped_lines, limit_from_env, read_file_to_string_capped, read_to_end_capped,
     DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_PROVIDER_BYTES,
 };
+use etl_schema::{BatchProvenance, EgressBatch};
 use serde::{Deserialize, Serialize};
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -62,6 +85,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 const PROXY_URL: &str = "https://lucidota-ai.cutecity.workers.dev/v1/embeddings";
+/// Destination host for the gate denial message. Pinned to
+/// [`PROXY_URL`] — if the proxy moves, this moves with it (same rule
+/// as `chimney plan`'s endpoint table).
+const PROXY_HOST: &str = "lucidota-ai.cutecity.workers.dev";
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 const MAX_BATCH: usize = 100;
 const HTTP_TIMEOUT_SECS: u64 = 300;
@@ -420,11 +447,14 @@ fn read_input(path: &Path) -> Result<Vec<InputLine>, CfEmbedError> {
 }
 
 /// Run one invocation. Separated from main() so tests inject a fake post.
+/// `allow_egress` is the `--allow-egress` flag; the env var is read
+/// inside the gate check (see `etl_schema::egress`).
 fn run(
     in_path: &Path,
     out_path: &Path,
     model_path: &Path,
     post: &dyn PostFn,
+    allow_egress: bool,
 ) -> Result<(), CfEmbedError> {
     let cfg = load_model_config(model_path)?;
     let items = read_input(in_path)?;
@@ -433,7 +463,27 @@ fn run(
         CfEmbedError::failure(format!("cannot create output {}: {e}", out_path.display()))
     })?;
 
-    for batch in items.chunks(MAX_BATCH) {
+    // The egress gate (D5): after local validation (bad model /
+    // missing files / unwritable output already failed above, with
+    // their own exit codes — the pinned CLI tests require that
+    // precedence) and before the first POST. A gated run creates an
+    // empty output file but makes zero network calls. Usage (exit 2):
+    // the provider classifies it Permanent without bisection, and the
+    // message contains no "400".
+    if !etl_schema::egress::egress_allowed(allow_egress) {
+        return Err(CfEmbedError::usage(
+            etl_schema::egress::egress_denied_message("cf-embed", "cloudflare", PROXY_HOST),
+        ));
+    }
+    // Batches receipt (D5): one provenance tuple per batch sent.
+    // Fresh every run (cf-embed has no resume): created here, after
+    // the gate, so a gated run leaves no batches file.
+    let batches_path = format!("{}.batches.jsonl", out_path.display());
+    let mut batches_f = std::fs::File::create(&batches_path).map_err(|e| {
+        CfEmbedError::failure(format!("cannot create batches file {batches_path}: {e}"))
+    })?;
+
+    for (batch_index, batch) in items.chunks(MAX_BATCH).enumerate() {
         let texts: Vec<String> = batch.iter().map(|i| i.text.clone()).collect();
         let resp = post.post(&cfg.model, &texts)?;
         if resp.embeddings.len() != batch.len() {
@@ -443,6 +493,30 @@ fn run(
                 batch.len()
             )));
         }
+        // The batch completed its send: record its tuple now (the
+        // tuple claims the send, not the landing — a later line-write
+        // failure does not un-send the batch). The config's
+        // input_type is `passage` as a label: the proxy takes only
+        // {input, model}, and the loader table uses passage for CF.
+        let entry = EgressBatch {
+            batch_index,
+            chunks: batch.len(),
+            provenance: BatchProvenance::for_batch(
+                "cloudflare",
+                &cfg.model,
+                "passage",
+                &texts,
+            ),
+        };
+        let entry_json = serde_json::to_string(&entry).map_err(|e| {
+            CfEmbedError::failure(format!("serialize batches receipt: {e}"))
+        })?;
+        writeln!(batches_f, "{entry_json}").map_err(|e| {
+            CfEmbedError::failure(format!("write batches file {batches_path}: {e}"))
+        })?;
+        batches_f.flush().map_err(|e| {
+            CfEmbedError::failure(format!("flush batches file {batches_path}: {e}"))
+        })?;
         for (i, (item, embedding)) in batch.iter().zip(resp.embeddings.iter()).enumerate() {
             if embedding.len() != cfg.dims {
                 return Err(CfEmbedError::failure(format!(
@@ -471,6 +545,9 @@ fn run(
     out_file
         .sync_all()
         .map_err(|e| CfEmbedError::failure(format!("sync output {}: {e}", out_path.display())))?;
+    batches_f.sync_all().map_err(|e| {
+        CfEmbedError::failure(format!("sync batches file {batches_path}: {e}"))
+    })?;
     Ok(())
 }
 
@@ -492,6 +569,11 @@ pub struct Args {
     pub out_path: PathBuf,
     /// model.json input: {"model": "<cf model id>", "dims": N}.
     pub model_path: PathBuf,
+    /// Per-run opt-in to send chunk text off-box (CHIMNEY 10/10 D5).
+    /// Without it (and without CHIMNEY_ALLOW_EGRESS=1) the run fails
+    /// closed before the first POST. There is no persistent allow.
+    #[arg(long)]
+    pub allow_egress: bool,
 }
 
 /// CLI entry point shared by the `cf-embed` shim and `chimney cf-embed`.
@@ -510,7 +592,13 @@ pub fn run_cli(args: Args) -> ExitCode {
             return ExitCode::from(e.exit_code());
         }
     };
-    match run(&args.in_path, &args.out_path, &args.model_path, &poster) {
+    match run(
+        &args.in_path,
+        &args.out_path,
+        &args.model_path,
+        &poster,
+        args.allow_egress,
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             // The error's variant decides the code (Usage → 2,
@@ -617,7 +705,7 @@ mod tests {
         let input = write_input(&dir, 3);
         let out = dir.join("out.jsonl");
         let post = FakePost::ok(1024, Some(usage_with(0.5, 21)));
-        run(&input, &out, &model, &post).unwrap();
+        run(&input, &out, &model, &post, true).unwrap();
         assert_eq!(post.calls.load(Ordering::SeqCst), 1);
         let lines: Vec<String> = std::fs::read_to_string(&out)
             .unwrap()
@@ -645,7 +733,7 @@ mod tests {
         let input = write_input(&dir, 250);
         let out = dir.join("out.jsonl");
         let post = FakePost::ok(1024, None);
-        run(&input, &out, &model, &post).unwrap();
+        run(&input, &out, &model, &post, true).unwrap();
         assert_eq!(post.calls.load(Ordering::SeqCst), 3);
         assert_eq!(*post.batch_sizes.borrow(), vec![100, 100, 50]);
         assert_eq!(std::fs::read_to_string(&out).unwrap().lines().count(), 250);
@@ -658,7 +746,7 @@ mod tests {
         let input = write_input(&dir, 1);
         let out = dir.join("out.jsonl");
         let post = FakePost::ok(1024, None);
-        let err = run(&input, &out, &model, &post).unwrap_err();
+        let err = run(&input, &out, &model, &post, true).unwrap_err();
         assert!(matches!(err, CfEmbedError::Usage(_)), "{err}");
         assert_eq!(err.exit_code(), 2);
         assert!(
@@ -679,7 +767,7 @@ mod tests {
         let input = write_input(&dir, 1);
         let out = dir.join("out.jsonl");
         let post = FakePost::ok(1024, None);
-        let err = run(&input, &out, &model, &post).unwrap_err();
+        let err = run(&input, &out, &model, &post, true).unwrap_err();
         assert!(matches!(err, CfEmbedError::Usage(_)), "{err}");
         assert_eq!(err.exit_code(), 2);
         assert!(
@@ -696,7 +784,7 @@ mod tests {
         let out = dir.join("out.jsonl");
         // Fake returns 7-dim vectors for a 1024-dim model.
         let post = FakePost::ok(7, None);
-        let err = run(&input, &out, &model, &post).unwrap_err();
+        let err = run(&input, &out, &model, &post, true).unwrap_err();
         assert!(matches!(err, CfEmbedError::Failure(_)), "{err}");
         assert_eq!(err.exit_code(), 1);
         assert!(err.to_string().contains("has length 7"), "{err}");
@@ -730,7 +818,7 @@ mod tests {
         let out = dir.join("out.jsonl");
         let mut post = FakePost::ok(1024, None);
         post.fail_with = Some("HTTP 400: bad request".to_string());
-        let err = run(&input, &out, &model, &post).unwrap_err();
+        let err = run(&input, &out, &model, &post, true).unwrap_err();
         assert!(matches!(err, CfEmbedError::Failure(_)), "{err}");
         assert_eq!(err.exit_code(), 1);
         assert_eq!(err.to_string(), "HTTP 400: bad request");
@@ -765,7 +853,7 @@ mod tests {
         std::fs::write(&input, "").unwrap();
         let out = dir.join("out.jsonl");
         let post = FakePost::ok(1024, None);
-        run(&input, &out, &model, &post).unwrap();
+        run(&input, &out, &model, &post, true).unwrap();
         assert_eq!(post.calls.load(Ordering::SeqCst), 0);
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
     }
@@ -845,9 +933,117 @@ mod tests {
         // Output under a directory that does not exist.
         let out = dir.join("missing-dir").join("out.jsonl");
         let post = FakePost::ok(1024, None);
-        let err = run(&input, &out, &model, &post).unwrap_err();
+        let err = run(&input, &out, &model, &post, true).unwrap_err();
         assert!(matches!(err, CfEmbedError::Failure(_)), "{err}");
         assert_eq!(err.exit_code(), 1);
         assert!(err.to_string().contains("cannot create output"), "{err}");
+    }
+
+    // -- D5: egress gate + per-batch receipts ----------------------
+
+    #[test]
+    fn gate_denies_before_any_post() {
+        // D5: no opt-in → Usage (exit 2) with the gate message, and
+        // ZERO posts to the fake provider — the gate fires first.
+        // The output file is created (before the gate) but stays
+        // empty; no batches file is created at all (after the gate).
+        // Precondition: the ambient environment must not set
+        // CHIMNEY_ALLOW_EGRESS (no test in this workspace sets it).
+        let dir = tmpdir("gate");
+        let model = write_model(&dir, "@cf/baai/bge-m3", 1024);
+        let input = write_input(&dir, 3);
+        let out = dir.join("out.jsonl");
+        let post = FakePost::ok(1024, None);
+        let err = run(&input, &out, &model, &post, false).unwrap_err();
+        assert!(matches!(err, CfEmbedError::Usage(_)), "{err}");
+        assert_eq!(err.exit_code(), 2);
+        let msg = err.to_string();
+        assert!(msg.contains("egress not allowed"), "{msg}");
+        assert!(msg.contains("lucidota-ai.cutecity.workers.dev"), "{msg}");
+        assert!(msg.contains("Fix: "), "{msg}");
+        assert!(msg.contains("--allow-egress"), "{msg}");
+        assert!(!msg.contains("400"), "gate message must not trigger bisection: {msg}");
+        assert_eq!(post.calls.load(Ordering::SeqCst), 0, "zero provider calls");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
+        assert!(!dir.join("out.jsonl.batches.jsonl").exists());
+    }
+
+    #[test]
+    fn batches_file_records_one_tuple_per_batch() {
+        // D5: 250 inputs → 3 batches (100/100/50); the batches file
+        // carries one tuple per batch, with the canonical shape and
+        // a content hash recomputable from the input texts.
+        let dir = tmpdir("batches");
+        let model = write_model(&dir, "@cf/baai/bge-m3", 1024);
+        let input = write_input(&dir, 250);
+        let out = dir.join("out.jsonl");
+        let post = FakePost::ok(1024, None);
+        run(&input, &out, &model, &post, true).unwrap();
+        assert_eq!(post.calls.load(Ordering::SeqCst), 3);
+        let batches_path = dir.join("out.jsonl.batches.jsonl");
+        let text = std::fs::read_to_string(&batches_path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        let expected_sizes = [100usize, 100, 50];
+        for (i, line) in lines.iter().enumerate() {
+            let entry: EgressBatch = serde_json::from_str(line).unwrap();
+            assert_eq!(entry.batch_index, i);
+            assert_eq!(entry.chunks, expected_sizes[i]);
+            assert_eq!(entry.provenance.provider, "cloudflare");
+            assert_eq!(entry.provenance.model, "@cf/baai/bge-m3");
+            assert_eq!(
+                entry.provenance.config,
+                "@cf/baai/bge-m3/passage/float32"
+            );
+            // The content hash recomputes from the batch's input
+            // texts (write_input writes "text {i}" for chunk c{i}).
+            let start = i * 100;
+            let texts: Vec<String> = (start..start + expected_sizes[i])
+                .map(|n| format!("text {n}"))
+                .collect();
+            assert_eq!(
+                entry.provenance.content_hash,
+                etl_schema::egress::batch_content_hash(&texts),
+                "batch {i} content hash must recompute from its texts"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_batch_leaves_completed_batches_receipts() {
+        // D5: a batch that fails the run still leaves the earlier
+        // batches' tuples in the batches file (progressive receipt).
+        let dir = tmpdir("partial");
+        let model = write_model(&dir, "@cf/baai/bge-m3", 1024);
+        let input = write_input(&dir, 150);
+        let out = dir.join("out.jsonl");
+        // Fail on the SECOND post only: wrap the fake in a
+        // fail-after-one post.
+        struct FailSecond {
+            inner: FakePost,
+        }
+        impl PostFn for FailSecond {
+            fn post(&self, m: &str, texts: &[String]) -> Result<PostResponse, PostError> {
+                if self.inner.calls.load(Ordering::SeqCst) >= 1 {
+                    self.inner.calls.fetch_add(1, Ordering::SeqCst);
+                    return Err(PostError {
+                        message: "HTTP 500: boom".to_string(),
+                    });
+                }
+                self.inner.post(m, texts)
+            }
+        }
+        let post = FailSecond {
+            inner: FakePost::ok(1024, None),
+        };
+        let err = run(&input, &out, &model, &post, true).unwrap_err();
+        assert!(matches!(err, CfEmbedError::Failure(_)), "{err}");
+        let text =
+            std::fs::read_to_string(dir.join("out.jsonl.batches.jsonl")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "only the completed batch is receipted");
+        let entry: EgressBatch = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(entry.batch_index, 0);
+        assert_eq!(entry.chunks, 100);
     }
 }

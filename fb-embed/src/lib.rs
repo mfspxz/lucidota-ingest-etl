@@ -14,9 +14,27 @@
 //! records mixed-model vectors honestly (G0.2 boundary).
 //!
 //! CLI: `fb-embed <provider> <in.jsonl> <out.jsonl> <model.json>
-//! [--skip <done.jsonl>] [--batch N]`
+//! [--skip <done.jsonl>] [--batch N] [--allow-egress]`
 //! provider: gemini | mistral | cohere. Batch defaults to 8.
 //! Workers: `FB_EMBED_WORKERS` (default 1).
+//!
+//! Egress gate (CHIMNEY 10/10 D5): this binary sends chunk text
+//! off-box, so every run requires an explicit per-run opt-in —
+//! `--allow-egress`, or `CHIMNEY_ALLOW_EGRESS=1` in the environment.
+//! Without either, the run fails closed before any network call
+//! (before the provider key is even read), with a `Fix:` line naming
+//! the flag. There is no persistent allow.
+//!
+//! Per-batch receipts (D5): every batch sent records its provenance
+//! tuple — (provider, model revision, config, content hash) — in
+//! `model.json` (`egress_batches` array, plus `egress_opt_in`),
+//! checkpointed progressively to `<out>.batches.jsonl` (one line per
+//! completed batch, same discipline as the `.tmp` file) so a resumed
+//! run's `model.json` covers its failed predecessors' batches too.
+//! The tuple shape is the canonical
+//! [`etl_schema::egress::BatchProvenance`] (the loader's provenance
+//! shape at batch granularity). Chunks skipped via `--skip` were
+//! never sent by this run, so they get no tuple here.
 //!
 //! Auth: the provider key is read once at startup from
 //! `~/workspace/keys/{GEMINI_KEY,MISTRAL_KEY,COHERE_KEY}` (mode 600,
@@ -43,10 +61,11 @@ use etl_bounded_io::{
     capped_lines, limit_from_env, read_file_to_string_capped, read_to_end_capped,
     BoundedReadError, DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_PROVIDER_BYTES,
 };
+use etl_schema::{BatchProvenance, EgressBatch};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{BufReader, Write};
@@ -87,6 +106,14 @@ enum EmbedError {
     /// (the same provider returns the same oversized output).
     #[error("bounded read: {0}")]
     BoundedRead(#[from] BoundedReadError),
+    /// The per-run egress gate (D5): no `--allow-egress` and no
+    /// `CHIMNEY_ALLOW_EGRESS=1` — the run fails before any network
+    /// call. The message is the full denial text from
+    /// `etl_schema::egress::egress_denied_message` (what would have
+    /// left, where it would have gone, and a `Fix:` line naming the
+    /// flag); the Display is the message, verbatim.
+    #[error("{0}")]
+    EgressDenied(String),
 }
 
 /// Max bytes for any single provider read (HTTP response, file, line).
@@ -172,6 +199,39 @@ enum ProviderKind {
     Gemini,
     Mistral,
     Cohere,
+}
+
+impl ProviderKind {
+    /// Canonical provider name (the loader-table key).
+    fn name(self) -> &'static str {
+        match self {
+            ProviderKind::Gemini => "gemini",
+            ProviderKind::Mistral => "mistral",
+            ProviderKind::Cohere => "cohere",
+        }
+    }
+
+    /// input_type for the provenance tuple's config string (D5):
+    /// cohere sends `search_document` (the loader table encodes it);
+    /// Gemini and Mistral take no input_type, so `passage` is the
+    /// label the loader table uses for them.
+    fn input_type(self) -> &'static str {
+        match self {
+            ProviderKind::Cohere => "search_document",
+            _ => "passage",
+        }
+    }
+
+    /// Destination host for the gate denial message. Pinned to the
+    /// URLs in [`Provider::new`] — if a provider moves its endpoint,
+    /// this moves with it (same rule as `chimney plan`'s table).
+    fn endpoint_host(self) -> &'static str {
+        match self {
+            ProviderKind::Gemini => "generativelanguage.googleapis.com",
+            ProviderKind::Mistral => "api.mistral.ai",
+            ProviderKind::Cohere => "api.cohere.com",
+        }
+    }
 }
 
 struct Provider {
@@ -379,6 +439,23 @@ fn call_with_retries(
 // Batch embedding with 400 bisection
 // ---------------------------------------------------------------------------
 
+/// The texts of a batch AS SENT to the provider: blank texts are sent
+/// as one space (the providers reject empty strings). Shared by the
+/// send path and the provenance hash, so the hash covers exactly what
+/// left the box.
+fn sent_texts(batch: &[Item]) -> Vec<String> {
+    batch
+        .iter()
+        .map(|b| {
+            if b.text.trim().is_empty() {
+                " ".to_string()
+            } else {
+                b.text.clone()
+            }
+        })
+        .collect()
+}
+
 struct Embedder {
     client: Client,
     provider: Provider,
@@ -389,20 +466,36 @@ impl Embedder {
     /// Embed one batch. On a deterministic HTTP 400, bisect recursively
     /// until the offending text(s) are isolated; singles that 400 are
     /// rejected (recorded, not embedded) and the rest still embeds.
+    /// Returns (output lines, rejects, failed attempts, provenance).
+    ///
+    /// The provenance tuple (D5) describes the batch AS QUEUED — its
+    /// content hash covers the full batch's texts as sent, even when
+    /// bisection re-sent them as smaller sub-batches. The model is
+    /// the provider's fixed model: unlike NVIDIA, the fallback
+    /// providers do not resolve aliases in their responses, so the
+    /// requested model IS the returned model.
     fn embed_texts(
         &self,
         batch: &[Item],
+    ) -> Result<(Vec<String>, Vec<Reject>, u32, BatchProvenance), EmbedError> {
+        let texts = sent_texts(batch);
+        let (lines, rejects, retries) = self.embed_inner(batch)?;
+        let provenance = BatchProvenance::for_batch(
+            self.provider.kind.name(),
+            self.provider.model,
+            self.provider.kind.input_type(),
+            &texts,
+        );
+        Ok((lines, rejects, retries, provenance))
+    }
+
+    /// The recursive worker: one provider call per (sub-)batch, with
+    /// 400 bisection.
+    fn embed_inner(
+        &self,
+        batch: &[Item],
     ) -> Result<(Vec<String>, Vec<Reject>, u32), EmbedError> {
-        let texts: Vec<String> = batch
-            .iter()
-            .map(|b| {
-                if b.text.trim().is_empty() {
-                    " ".to_string()
-                } else {
-                    b.text.clone()
-                }
-            })
-            .collect();
+        let texts = sent_texts(batch);
         match call_with_retries(&self.provider, &self.client, &texts) {
             Ok((r, trail)) => self.lines_for(batch, &r, trail),
             Err(EmbedError::ContentRejected(code, e)) => {
@@ -421,8 +514,8 @@ impl Embedder {
                     ));
                 }
                 let mid = batch.len() / 2;
-                let (l1, r1, t1) = self.embed_texts(&batch[..mid])?;
-                let (l2, r2, t2) = self.embed_texts(&batch[mid..])?;
+                let (l1, r1, t1) = self.embed_inner(&batch[..mid])?;
+                let (l2, r2, t2) = self.embed_inner(&batch[mid..])?;
                 let mut lines = l1;
                 lines.extend(l2);
                 let mut rejects = r1;
@@ -462,9 +555,45 @@ impl Embedder {
 // ---------------------------------------------------------------------------
 
 struct BatchResult {
+    /// Zero-based index of the batch in the run's batching (input
+    /// order) — the envelope index for the provenance receipt.
+    batch_index: usize,
     lines: Vec<String>,
     rejects: Vec<Reject>,
     retries: u32,
+    /// The batch's provenance tuple (D5).
+    provenance: BatchProvenance,
+}
+
+/// Read the batches checkpoint back: one [`EgressBatch`] per line,
+/// deduped by batch_index (a re-sent batch overwrites — the later
+/// line wins), sorted by index. A corrupt line fails the run closed:
+/// the receipt is tampered with or the disk is failing, and silently
+/// dropping a batch's tuple would lie about what the run sent. The
+/// caller reads this BEFORE the `.tmp` rename, so the checkpoint
+/// stays resumable — the operator deletes the corrupt line (or the
+/// file; already-embedded batches are not re-sent, their tuples are
+/// lost) and re-runs. (Same shape as nv-embed's — the two binaries
+/// duplicate their resume/checkpoint helpers by design.)
+fn read_egress_batches(path: &Path) -> Result<Vec<EgressBatch>, EmbedError> {
+    let mut by_index: BTreeMap<usize, EgressBatch> = BTreeMap::new();
+    let f = fs::File::open(path)?;
+    for line in capped_lines(BufReader::new(f), DEFAULT_MAX_LINE_BYTES, &path.display().to_string())
+    {
+        let line = line?;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let entry: EgressBatch = serde_json::from_str(line).map_err(|e| {
+            EmbedError::Io(std::io::Error::other(format!(
+                "corrupt batches receipt {} line {line:?}: {e} Fix: delete the corrupt line (or the file — already-embedded batches are not re-sent, their tuples are lost) and re-run",
+                path.display()
+            )))
+        })?;
+        by_index.insert(entry.batch_index, entry);
+    }
+    Ok(by_index.into_values().collect())
 }
 
 /// Chunk ids already embedded in a `.tmp` / `.rejected.jsonl` /
@@ -526,6 +655,11 @@ pub struct Args {
     /// Seconds to sleep between batches.
     #[arg(long, default_value_t = PACE_SECONDS)]
     pub pace: u64,
+    /// Per-run opt-in to send chunk text off-box (CHIMNEY 10/10 D5).
+    /// Without it (and without CHIMNEY_ALLOW_EGRESS=1) the run fails
+    /// closed before any network call. There is no persistent allow.
+    #[arg(long)]
+    pub allow_egress: bool,
 }
 
 /// CLI entry point shared by the `fb-embed` shim and `chimney fb-embed`.
@@ -562,6 +696,19 @@ fn take_job<T>(queue: &Mutex<VecDeque<T>>) -> Result<Option<T>, EmbedError> {
 }
 
 fn run(args: &Args, kind: ProviderKind) -> Result<(), EmbedError> {
+    // The egress gate (D5) is the FIRST check: no opt-in, no run —
+    // before the provider key is even read, before any network call,
+    // before any file is touched. A run that fails here has made zero
+    // network calls by construction.
+    if !etl_schema::egress::egress_allowed(args.allow_egress) {
+        return Err(EmbedError::EgressDenied(
+            etl_schema::egress::egress_denied_message(
+                "fb-embed",
+                kind.name(),
+                kind.endpoint_host(),
+            ),
+        ));
+    }
     let in_path = args.in_path.clone();
     let out_path = args.out_path.clone();
     let model_path = args.model_path.clone();
@@ -599,7 +746,17 @@ fn run(args: &Args, kind: ProviderKind) -> Result<(), EmbedError> {
 
     let tmp_path = format!("{out_path}.tmp");
     let rejects_path = format!("{out_path}.rejected.jsonl");
-    let mut done_ids = load_done_ids(Path::new(&tmp_path))?;
+    let batches_path = format!("{out_path}.batches.jsonl");
+    let tmp_done = load_done_ids(Path::new(&tmp_path))?;
+    // Resume rule for the batches checkpoint (D5): a run resumes
+    // only when the `.tmp` holds completed batches. A fresh run to
+    // the same out path truncates a stale batches file from an
+    // earlier run — otherwise the new run's model.json would mix two
+    // runs' receipts. (Skipped chunks count as done for batching but
+    // are NOT a resume signal: they were embedded by another
+    // provider, so their tuples live in that run's receipts.)
+    let resuming = !tmp_done.is_empty();
+    let mut done_ids = tmp_done;
     if !done_ids.is_empty() {
         eprintln!("[fb_embed] resuming: {} chunks already done", done_ids.len());
     }
@@ -660,13 +817,15 @@ fn run(args: &Args, kind: ProviderKind) -> Result<(), EmbedError> {
                     return;
                 }
             };
-            let Some((_bi, batch)) = job else { return };
+            let Some((bi, batch)) = job else { return };
             let result = embedder
                 .embed_texts(&batch)
-                .map(|(lines, rejects, retries)| BatchResult {
+                .map(|(lines, rejects, retries, provenance)| BatchResult {
+                    batch_index: bi,
                     lines,
                     rejects,
                     retries,
+                    provenance,
                 });
             let fatal = result.is_err();
             if tx.send(result).is_err() {
@@ -688,6 +847,18 @@ fn run(args: &Args, kind: ProviderKind) -> Result<(), EmbedError> {
         .create(true)
         .append(true)
         .open(&rejects_path)?;
+    // Batches checkpoint (D5): one receipt line per completed batch,
+    // appended as batches complete — same progressive discipline as
+    // the `.tmp` file, so a killed run keeps its completed batches'
+    // receipts and a resumed run's model.json covers them.
+    let mut batches_f = if resuming {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&batches_path)?
+    } else {
+        fs::File::create(&batches_path)?
+    };
     let mut total_retries = 0u32;
     let mut total_rejects = 0usize;
     let mut completed = 0usize;
@@ -709,6 +880,16 @@ fn run(args: &Args, kind: ProviderKind) -> Result<(), EmbedError> {
                     writeln!(rej_f, "{}", serde_json::to_string(rej)?)?;
                 }
                 rej_f.flush()?;
+                // Every text the batch sent is either embedded or
+                // deterministically rejected — lines + rejects is the
+                // batch size, and the tuple covers all of it.
+                let entry = EgressBatch {
+                    batch_index: r.batch_index,
+                    chunks: r.lines.len() + r.rejects.len(),
+                    provenance: r.provenance,
+                };
+                writeln!(batches_f, "{}", serde_json::to_string(&entry)?)?;
+                batches_f.flush()?;
                 total_retries += r.retries;
                 total_rejects += r.rejects.len();
                 completed += 1;
@@ -733,11 +914,17 @@ fn run(args: &Args, kind: ProviderKind) -> Result<(), EmbedError> {
     }
     drop(out_f);
     drop(rej_f);
+    drop(batches_f);
     if let Some(e) = first_error {
         // Fail-closed: no rename, no model.json. The .tmp keeps every
-        // completed batch for the next resume.
+        // completed batch for the next resume, and the batches file
+        // keeps their receipts.
         return Err(e);
     }
+    // The batches receipt (this run's appends + any resumed batches)
+    // is read back BEFORE the rename: a corrupt receipt fails the run
+    // with the .tmp checkpoint still resumable.
+    let batches = read_egress_batches(Path::new(&batches_path))?;
     // All done: atomic rename to final path.
     fs::rename(&tmp_path, &out_path)?;
     // First non-empty line only (C2): the output file holds every
@@ -770,6 +957,11 @@ fn run(args: &Args, kind: ProviderKind) -> Result<(), EmbedError> {
         "pace_seconds": pace_secs,
         "retries": total_retries,
         "rejected": total_rejects,
+        // D5: how this run opted into egress ("flag" / "env"), and
+        // one provenance tuple per batch sent (this run's batches +
+        // any resumed from the batches checkpoint).
+        "egress_opt_in": etl_schema::egress::egress_opt_in_source(args.allow_egress),
+        "egress_batches": batches,
     });
     fs::write(&model_path, serde_json::to_string_pretty(&model_info)? + "\n")?;
     eprintln!(
@@ -841,5 +1033,134 @@ mod tests {
         assert_eq!(take_job(&fresh).unwrap(), Some(7));
         assert_eq!(take_job(&fresh).unwrap(), Some(8));
         assert_eq!(take_job(&fresh).unwrap(), None);
+    }
+
+    // -- D5: egress gate + per-batch receipts ----------------------
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "fb_embed_d5_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn gate_denies_before_key_read_network_or_file_access() {
+        // D5: no opt-in → EgressDenied, before the provider key is
+        // even read (this test needs no key files at all), before any
+        // network call, before any file is touched. The error variant
+        // IS the proof: had the gate not fired, this run would have
+        // failed with an auth error (missing key) or attempted a
+        // provider call — never the gate error.
+        // Precondition: the ambient environment must not set
+        // CHIMNEY_ALLOW_EGRESS (no test in this workspace sets it;
+        // the integration tests in tests/gate.rs control env
+        // explicitly per child process).
+        let dir = tmpdir("gate");
+        let args = Args {
+            provider: "mistral".to_string(),
+            // The input file need not exist: the gate fires first.
+            in_path: dir.join("in.jsonl").display().to_string(),
+            out_path: dir.join("out.jsonl").display().to_string(),
+            model_path: dir.join("model.json").display().to_string(),
+            skip: None,
+            batch: 8,
+            pace: PACE_SECONDS,
+            allow_egress: false,
+        };
+        let err = run(&args, ProviderKind::Mistral).unwrap_err();
+        assert!(matches!(err, EmbedError::EgressDenied(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("egress not allowed"), "{msg}");
+        assert!(msg.contains("mistral"), "{msg}");
+        assert!(msg.contains("api.mistral.ai"), "{msg}");
+        assert!(msg.contains("Fix: "), "{msg}");
+        assert!(msg.contains("--allow-egress"), "{msg}");
+        // Zero side effects: no output, no checkpoint, no receipts.
+        assert!(!dir.join("out.jsonl").exists());
+        assert!(!dir.join("out.jsonl.tmp").exists());
+        assert!(!dir.join("out.jsonl.batches.jsonl").exists());
+        assert!(!dir.join("model.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_kind_tables_agree_with_the_loader_table() {
+        // D5: the config strings the tuples carry must be the strings
+        // the loader resolves for the model (etl-load-embeddings
+        // provider_table) — pinned here per provider kind.
+        assert_eq!(
+            etl_schema::egress::config_for("gemini", "gemini-embedding-001", ProviderKind::Gemini.input_type()),
+            "gemini-embedding-001/passage/float32"
+        );
+        assert_eq!(
+            etl_schema::egress::config_for("mistral", "mistral-embed", ProviderKind::Mistral.input_type()),
+            "mistral-embed/passage/float32"
+        );
+        assert_eq!(
+            etl_schema::egress::config_for("cohere", "embed-english-v3.0", ProviderKind::Cohere.input_type()),
+            "embed-english-v3.0/search_document/float32"
+        );
+        assert_eq!(ProviderKind::Gemini.name(), "gemini");
+        assert_eq!(ProviderKind::Mistral.name(), "mistral");
+        assert_eq!(ProviderKind::Cohere.name(), "cohere");
+    }
+
+    #[test]
+    fn sent_texts_normalizes_blank_texts() {
+        let batch = vec![
+            Item {
+                chunk_id: "a".into(),
+                text: "hello".into(),
+            },
+            Item {
+                chunk_id: "b".into(),
+                text: "".into(),
+            },
+        ];
+        assert_eq!(sent_texts(&batch), vec!["hello", " "]);
+    }
+
+    #[test]
+    fn batches_checkpoint_dedupes_and_sorts_by_index() {
+        let dir = tmpdir("batches");
+        let path = dir.join("out.batches.jsonl");
+        let entry = |i: usize, h: &str| EgressBatch {
+            batch_index: i,
+            chunks: 2,
+            provenance: BatchProvenance {
+                provider: "mistral".into(),
+                model: "mistral-embed".into(),
+                config: "mistral-embed/passage/float32".into(),
+                content_hash: h.into(),
+            },
+        };
+        // Out of order + a duplicate index (the later line wins).
+        let lines = [entry(2, "c"), entry(0, "a"), entry(1, "b1"), entry(1, "b2")];
+        let mut text = String::new();
+        for e in &lines {
+            text.push_str(&serde_json::to_string(e).unwrap());
+            text.push('\n');
+        }
+        fs::write(&path, text).unwrap();
+        let back = read_egress_batches(&path).unwrap();
+        assert_eq!(back.len(), 3);
+        assert_eq!(back[0].batch_index, 0);
+        assert_eq!(back[1].batch_index, 1);
+        assert_eq!(back[1].provenance.content_hash, "b2");
+        assert_eq!(back[2].batch_index, 2);
+        // A corrupt line fails closed, with a recovery Fix.
+        fs::write(&path, "{not json\n").unwrap();
+        let err = read_egress_batches(&path).unwrap_err();
+        assert!(err.to_string().contains("corrupt batches receipt"), "{err}");
+        assert!(err.to_string().contains("Fix: "), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
