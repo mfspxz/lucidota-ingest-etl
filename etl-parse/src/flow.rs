@@ -693,7 +693,7 @@ mod tests {
         let run = run_parse(
             &host,
             &test_config(&run_dir, "run-parse-oversize"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &[doc],
         )
         .expect("flow runs");
