@@ -2,17 +2,24 @@
 name = "chimney"
 version = "0.1.0"
 edition = "2021"
-description = "CHIMNEY: the single consolidated ETL binary — one binary, eight subcommands (ingest, nv-embed, fb-embed, cf-embed, merge-embeddings, etl-load-embeddings, etl-rpm-rs, plan)"
+description = "CHIMNEY: the single consolidated ETL binary — one binary, nine subcommands (ingest, nv-embed, fb-embed, cf-embed, merge-embeddings, etl-load-embeddings, etl-rpm-rs, plan, determinism-proof)"
 
 [[bin]]
 name = "chimney"
 path = "src/main.rs"
 
 [dependencies]
-chrono = { workspace = true }
 clap = { workspace = true }
+sha2 = { workspace = true }
 etl-lint = { path = "../etl-lint" }
 etl-load-embeddings = { path = "../etl-load-embeddings" }
+# determinism-proof (D1): the G1.3 double-ingest proof as a binary
+# command, over etl-pipeline with etl-embed's deterministic
+# FakeProvider. All three are workspace path deps already in the
+# lock; no new external dependency.
+etl-pipeline = { path = "../etl-pipeline" }
+etl-embed = { path = "../etl-embed" }
+organelle-core-adapter = { path = "../organelle-core-adapter" }
 etl-schema = { path = "../etl-schema" }
 etl-scrub = { path = "../etl-scrub" }
 ingest = { path = "../ingest" }
@@ -30,3 +37,5 @@ rusqlite = { version = "0.38", features = ["bundled"] }
 [dev-dependencies]
 # Integration tests build scratch loader-schema DBs; same lock entry.
 rusqlite = { version = "0.38", features = ["bundled"] }
+# plan tests read run-summary.json; same lock entry.
+serde_json = { workspace = true }

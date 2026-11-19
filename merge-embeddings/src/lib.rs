@@ -4,8 +4,11 @@
 //! programme, under Zack's 100% Rust order, 2026-11-18). Same CLI, same
 //! file formats, same stdout log lines, same fail behavior — a run of
 //! the Python script and a run of this binary on identical inputs
-//! produce byte-identical outputs (verified by differential test;
-//! see `tmp/programme/merge-embed-test/`).
+//! produce byte-identical outputs (verified by the differential
+//! test in `tests/differential_vs_python.rs`, with goldens
+//! produced by the Python reference in
+//! `tests/fixtures/differential/`; the original out-of-repo
+//! runner was `tmp/programme/merge-embed-test/diff_test.py`).
 //!
 //! CLI: `merge-embeddings <noembed_dir> <emb_path> <out_dir> <model>`
 //! (fewer than 4 positionals is a usage error, exit 2; extra args are
@@ -55,7 +58,13 @@
 //! - A non-scalar `seq` (array/object) errors here; Python would
 //!   `repr` it into the line. `seq` is always an int in practice.
 
-mod pyjson;
+/// Order-preserving JSON parser + Python-exact serializer. Public
+/// since D1: the differential test (`tests/differential_vs_python.rs`)
+/// builds its fixtures with the same canonicalization the merge
+/// uses — the differential evidence itself lives in the checked-in
+/// golden outputs (produced by the real Python reference), not in
+/// the fixture builder.
+pub mod pyjson;
 
 use clap::Parser;
 use pyjson::{parse as parse_json, to_canonical, to_pretty2, JVal};

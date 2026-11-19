@@ -1,0 +1,29 @@
+CHIMNEY determinism re-verification — 2026-11-19 (CHIMNEY 10/10 D1)
+Worktree: ingest-etl-chimney10x-d1, branch chimney-10x-d1, base 072bd1e
+Binary: target/debug/chimney (debug build)
+
+== 1. ingest byte-identity (README claim) ==
+Fixture: 2 files (a.md '# A / Hello world.', b.md '# B / Second file here.')
+Command (run twice, different out dirs):
+  chimney ingest --corpus readme-verify --root <fixture> --out outN --no-embed
+
+run-id (both runs): ingest-readme-verify-f8af7fd49618877c
+
+sha256 (run 1 == run 2 for every data file):
+648ab7caf88693e5f6098f4e937c686ae0ffc568fb1c8ddc0f9a457cc2fb0837  files.jsonl
+41917fcc6157d9aea7f0cadf70478e77dc4de131b4f1bd7bdff9bf3d78ae6950  chunks.jsonl
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  entities.jsonl
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  edges.jsonl
+2075d4771f915c53b6a0c00c9ad88994642557e09130c85e47b0f1a5715ef9c4  run-params.json
+
+manifest.json: DIFFERS between runs (expected — receipts carry wall-clock sealed_at / stage timestamps)
+run-summary.json: DIFFERS between runs (expected — wall_clock_ms is elapsed time)
+
+== 2. determinism-proof (G1.3 as a binary command) ==
+Command: chimney determinism-proof --synthetic --work /tmp/proof-log
+[determinism-proof] corpus: synthetic 29-file G1.3 gate corpus
+[determinism-proof] work: /tmp/proof-log
+[determinism-proof] run 1: 2 provider calls, 25 embeddings, dump sha256=0aa86c892810199796238499dbd5a97f8f39b76d67ad660ed4f0cf0c25db4f12
+[determinism-proof] run 2: 0 provider calls, 25 embeddings, dump sha256=0aa86c892810199796238499dbd5a97f8f39b76d67ad660ed4f0cf0c25db4f12
+[determinism-proof] PASS — second run made zero provider calls and dumps are byte-identical (sha256=0aa86c892810199796238499dbd5a97f8f39b76d67ad660ed4f0cf0c25db4f12)
+proof exit=0

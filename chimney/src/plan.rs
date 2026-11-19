@@ -38,7 +38,8 @@ use clap::Parser;
 use etl_lint::{analyze_config, FindingKind};
 use etl_load_embeddings::config::{lookup_provider, lookup_provider_by_model, ProviderEntry};
 use ingest_etl::ingest_stages::{
-    chunk_text, normalize_text, CHUNK_OVERLAP, CHUNK_SIZE, MAX_FILE_BYTES, MAX_WALK_RECORDS,
+    chunk_text, collect_files, normalize_text, CHUNK_OVERLAP, CHUNK_SIZE, MAX_FILE_BYTES,
+    MAX_WALK_RECORDS,
 };
 use rusqlite::OpenFlags;
 use std::path::{Path, PathBuf};
@@ -89,10 +90,18 @@ pub struct PlanArgs {
     #[arg(long, default_value_t = MAX_FILE_BYTES)]
     pub max_file_bytes: u64,
 
-    /// Run id (default: ingest-<corpus>-<UTC timestamp>, same
-    /// formula as `chimney ingest`).
+    /// Run id (default: derived deterministically from the run
+    /// inputs, same formula as `chimney ingest` —
+    /// `ingest::derive_run_id`; same inputs → same run-id).
     #[arg(long)]
     pub run_id: Option<String>,
+
+    /// Seed for any nondeterminism on the run path (default 0,
+    /// same meaning as `chimney ingest --seed`). Included in the
+    /// predicted run-id, so a plan with --seed N predicts the
+    /// run-id of an ingest run with --seed N.
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
 
     /// Extra directories to exclude from the walk, comma-separated.
     #[arg(long)]
@@ -156,54 +165,6 @@ fn host_of_override(value: &str) -> Option<String> {
     } else {
         Some(host.to_string())
     }
-}
-
-/// Directories never descended into — MUST match `EXCLUDE_DIRS` in
-/// `ingest-etl/src/ingest_stages.rs` (private there, so plan carries
-/// the same list; `tests/plan.rs` proves plan counts agree with a
-/// real `chimney ingest` run on a fixture with excluded dirs).
-const EXCLUDE_DIRS: &[&str] = &[
-    ".DS_Store",
-    ".git",
-    "__pycache__",
-    "build",
-    "dist",
-    "node_modules",
-    "target",
-];
-
-/// Mirror of `collect_files` in `ingest-etl/src/ingest_stages.rs`
-/// (private there): sorted recursive walk, same exclusion rules.
-/// Read-only: `read_dir` + `is_dir`/`is_file` only.
-fn collect_files(
-    root: &Path,
-    out: &mut Vec<PathBuf>,
-    extra_exclude: &[String],
-) -> std::io::Result<()> {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(root)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
-    entries.sort_by(|a, b| {
-        a.to_string_lossy()
-            .as_bytes()
-            .cmp(b.to_string_lossy().as_bytes())
-    });
-    for e in entries {
-        let name = e
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if e.is_dir() {
-            if !EXCLUDE_DIRS.contains(&name.as_str())
-                && !extra_exclude.iter().any(|x| x == &name)
-            {
-                collect_files(&e, out, extra_exclude)?;
-            }
-        } else if e.is_file() {
-            out.push(e);
-        }
-    }
-    Ok(())
 }
 
 struct WalkStats {
@@ -357,6 +318,7 @@ pub fn run_plan(args: PlanArgs) -> ExitCode {
         model,
         max_file_bytes,
         run_id: run_id_arg,
+        seed,
         exclude_dir,
         embeddings_file,
         db,
@@ -498,15 +460,39 @@ pub fn run_plan(args: PlanArgs) -> ExitCode {
         ));
     }
 
-    // Same run-id formula as `ingest`: explicit --run-id, else
-    // ingest-<corpus>-<UTC timestamp>.
-    let run_id = run_id_arg.unwrap_or_else(|| {
-        format!(
-            "ingest-{}-{}",
-            corpus,
-            chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
-        )
-    });
+    // Same run-id formula as `ingest` (D1): explicit --run-id,
+    // else `ingest::derive_run_id` over the same inputs the real
+    // run would see. The model hashed is the one the equivalent
+    // ingest run would use: with --provider, the resolved table
+    // model; otherwise the requested model string (`auto` by
+    // default — the same string ingest hashes). A derivation
+    // failure fails the plan (exit 1), never a timestamp fallback.
+    let model_for_id: &str = if provider.is_some() {
+        &entry.model
+    } else {
+        &requested_model
+    };
+    let run_id = match run_id_arg {
+        Some(id) => id,
+        None => match ingest::derive_run_id(&ingest::RunIdInputs {
+            corpus: &corpus,
+            root: &root,
+            extra_exclude: &extra_exclude,
+            max_file_bytes,
+            no_embed,
+            model: model_for_id,
+            embeddings_file: embeddings_file.as_deref(),
+            seed,
+        }) {
+            Ok(id) => id,
+            Err(e) => {
+                return fail(&format!(
+                    "cannot derive run-id from corpus {}: {e} Fix: check the corpus directory is readable, or pass an explicit --run-id",
+                    root.display()
+                ));
+            }
+        },
+    };
 
     let embed_mode = if no_embed {
         "disabled (--no-embed)".to_string()

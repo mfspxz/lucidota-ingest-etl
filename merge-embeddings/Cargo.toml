@@ -13,3 +13,9 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 filetime = { workspace = true }
 clap = { workspace = true }
+
+[dev-dependencies]
+# Differential test: fixture mtimes (filetime) + golden hashing
+# (sha2); both already in the lock via the main dependencies.
+filetime = { workspace = true }
+sha2 = { workspace = true }

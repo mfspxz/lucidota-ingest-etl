@@ -1,0 +1,16 @@
+{
+  "corpus": "test",
+  "embed_enabled": false,
+  "nested": {
+    "a": [
+      1,
+      2.5
+    ]
+  },
+  "note": "caf\u00e9 \ud83d\ude00",
+  "ratio": 1e-05,
+  "embedding_model": "nvidia/nemotron-3.5-embed-1b",
+  "count": 12,
+  "embeddings_merged_posthoc": true,
+  "embeddings_merge_tool": "bin/merge_embeddings.py (offset-index streaming, chain recomputed)"
+}
