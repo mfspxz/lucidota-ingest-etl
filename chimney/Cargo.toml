@@ -2,7 +2,7 @@
 name = "chimney"
 version = "0.1.0"
 edition = "2021"
-description = "CHIMNEY: the single consolidated ETL binary — one binary, nine subcommands (ingest, nv-embed, fb-embed, cf-embed, merge-embeddings, etl-load-embeddings, etl-rpm-rs, plan, determinism-proof)"
+description = "CHIMNEY: the single consolidated ETL binary — one binary, ten subcommands (ingest, nv-embed, fb-embed, cf-embed, merge-embeddings, etl-load-embeddings, etl-rpm-rs, plan, determinism-proof, retrieve)"
 
 [[bin]]
 name = "chimney"
@@ -29,6 +29,9 @@ fb-embed = { path = "../fb-embed" }
 cf-embed = { path = "../cf-embed" }
 merge-embeddings = { path = "../merge-embeddings" }
 etl-exchange = { path = "../etl-exchange" }
+# E1: hybrid retrieval (FTS5 + sqlite-vec + RRF). chimney-only
+# subcommand, like plan and determinism-proof — no shim.
+etl-retrieve = { path = "../etl-retrieve" }
 # rusqlite 0.38, same version + features as etl-load-embeddings
 # (already in the lock): plan opens a --db read-only for its
 # embedded/blocked summary. No new dependency version.

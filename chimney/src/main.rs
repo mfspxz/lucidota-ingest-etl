@@ -1,20 +1,21 @@
 //! `chimney` — the single CHIMNEY binary (CHIMNEY 10/10 B2).
 //!
-//! One binary, nine subcommands, one clap arg style:
+//! One binary, ten subcommands, one clap arg style:
 //! `ingest`, `nv-embed`, `fb-embed`, `cf-embed`,
 //! `merge-embeddings`, `etl-load-embeddings`, `etl-rpm-rs`, `plan`,
-//! `determinism-proof`.
+//! `determinism-proof`, `retrieve`.
 //! `--help` / `--version` work on the binary and on every
 //! subcommand; exit codes follow the contract (0 ok / 1 failure /
 //! 2 usage).
 //!
-//! Each subcommand except `plan` and `determinism-proof` is also
-//! available as its own thin shim binary of the same name. A shim
-//! and its subcommand run the SAME library code (same `Args`, same
-//! `run`), so they cannot drift apart — every existing invocation
-//! keeps working unchanged.
-//! `plan` and `determinism-proof` are chimney-only (no shim): a
-//! dry-run preview and a double-ingest proof, not pipeline stages.
+//! Each subcommand except `plan`, `determinism-proof`, and
+//! `retrieve` is also available as its own thin shim binary of the
+//! same name. A shim and its subcommand run the SAME library code
+//! (same `Args`, same `run`), so they cannot drift apart — every
+//! existing invocation keeps working unchanged.
+//! `plan`, `determinism-proof`, and `retrieve` are chimney-only
+//! (no shim): a dry-run preview, a double-ingest proof, and a
+//! hybrid-retrieval read path — not pipeline stages.
 
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
@@ -23,13 +24,13 @@ mod determinism;
 mod plan;
 
 /// CHIMNEY: the Lucidota / Krampus Express ETL pipeline — one binary,
-/// nine subcommands.
+/// ten subcommands.
 #[derive(Parser)]
 #[command(
     name = "chimney",
     version,
     about,
-    after_help = "Each subcommand except `plan` and `determinism-proof` is also available as its own thin shim binary\n(ingest, nv-embed, fb-embed, cf-embed, merge-embeddings,\netl-load-embeddings, etl-rpm-rs) — same code, same flags.\n\nExample:\n  chimney ingest --corpus diogenes --root ./corpus --out ./out --no-embed"
+    after_help = "Each subcommand except `plan`, `determinism-proof`, and `retrieve` is also available as its own thin shim binary\n(ingest, nv-embed, fb-embed, cf-embed, merge-embeddings,\netl-load-embeddings, etl-rpm-rs) — same code, same flags.\n\nExample:\n  chimney ingest --corpus diogenes --root ./corpus --out ./out --no-embed"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -97,6 +98,14 @@ enum Commands {
     /// Example: chimney determinism-proof --synthetic --work ./proof-work
     #[command(name = "determinism-proof", version)]
     DeterminismProof(determinism::DeterminismProofArgs),
+
+    /// Hybrid retrieval over a chunks/embeddings SQLite DB: FTS5
+    /// BM25 + sqlite-vec KNN fused by RRF (k=60). Local-only: the
+    /// query embedding comes from a file, never a live embed call.
+    ///
+    /// Example: chimney retrieve --db state.sqlite --query "licence number" --vector-file query.json --limit 10
+    #[command(name = "retrieve", version)]
+    Retrieve(etl_retrieve::cli::Args),
 }
 
 fn main() -> ExitCode {
@@ -114,5 +123,6 @@ fn main() -> ExitCode {
         }
         Commands::Plan(args) => plan::run_plan(args),
         Commands::DeterminismProof(args) => determinism::run_determinism_proof(args),
+        Commands::Retrieve(args) => etl_retrieve::cli::run(args),
     }
 }
