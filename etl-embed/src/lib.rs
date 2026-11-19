@@ -6,10 +6,12 @@
 //!
 //! Flow per chunk:
 //! `provider.embed_batch → mapper (D21 vector_id) → u2 identity → u3
-//! validation → u5 FTS gate → u6 vector-adapter gate → outcome`.
-//! u1/u4/u8 are adapted but NOT called by the flow (fake vectors /
-//! simulated retry / simulated evaluation — see `adapters`); u7 is
-//! owned by etl-stage (it needs post-write index sets).
+//! validation → u5 FTS gate → local shape check → outcome`.
+//! u1 is adapted but NOT called by the flow (fake vectors — see
+//! `adapters`); u4/u6/u8 were REMOVED from the production surface
+//! (C3, 2026-11-19: simulated retry / simulated sqlite-vec check /
+//! simulated eval — deleted, not documented); u7 is owned by
+//! etl-stage (it needs post-write index sets).
 //!
 //! Outage behavior: provider errors are recorded per chunk (retryable
 //! failures, 422 rejections), never crashes. Tests never call the live

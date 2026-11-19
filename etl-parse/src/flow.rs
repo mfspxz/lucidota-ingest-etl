@@ -18,6 +18,8 @@
 //!
 //! Quarantine paths (all terminal for the doc/chunk, D5):
 //! * unreadable landed bytes / non-UTF-8 content — no text parser.
+//! * oversize landed bytes (> `MAX_DOC_BYTES`, 2 MiB) — quarantined
+//!   by the C4 size floor, never loaded whole into memory.
 //! * u1 unregistered format — typed `unsupported_format` record via u5.
 //! * u2 content format `"unknown"` — the unit's own rule (unknown
 //!   formats quarantine, never guessed). NOTE: plain text with no
@@ -40,9 +42,11 @@ use crate::mappers::{
     CrossChunkContextReport, ParserErrorKind, ParserErrorRecord,
 };
 use crate::receipt::{ParseReceipt, StageReceipt};
+use organelle_contracts::limits::MAX_DOC_BYTES;
 use organelle_contracts::{Batch, Chunk, ParsedDoc, SourceDoc, Stage};
 use organelle_host::{CallContext, Host, OrganelleError};
 use serde_json::Value;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
@@ -242,6 +246,33 @@ enum ParseOne {
     QuarantinedDoc(QuarantineRecord),
 }
 
+/// Bounded landed-file read (C4): why a read failed, without loading
+/// an unbounded file to find out.
+#[derive(Debug)]
+enum ReadLanded {
+    Unreadable(std::io::Error),
+    /// The file holds more than `MAX_DOC_BYTES`; `bytes` is the capped
+    /// count actually read (`MAX_DOC_BYTES + 1`), not the file size.
+    TooLarge { bytes: usize },
+}
+
+/// Read a landed doc with the C4 size floor enforced: open the file
+/// and take at most `MAX_DOC_BYTES + 1` bytes, so an oversize file is
+/// detected after reading ~2 MiB, never after loading the whole file.
+/// (A metadata-length pre-check would race a growing file; the
+/// take-bound read cannot.)
+fn read_landed_bytes(path: &str) -> Result<Vec<u8>, ReadLanded> {
+    let file = std::fs::File::open(path).map_err(ReadLanded::Unreadable)?;
+    let mut buf = Vec::new();
+    file.take(MAX_DOC_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(ReadLanded::Unreadable)?;
+    if buf.len() > MAX_DOC_BYTES {
+        return Err(ReadLanded::TooLarge { bytes: buf.len() });
+    }
+    Ok(buf)
+}
+
 /// Parse one doc through phases 4-5. Hard errors propagate; per-doc
 /// faults become `QuarantinedDoc`; per-chunk faults become chunk
 /// quarantines attached to the outcome.
@@ -254,12 +285,26 @@ fn parse_one_doc(
     doc: &SourceDoc,
 ) -> Result<ParseOne, ParseError> {
     // Read the landed bytes. Unreadable or non-UTF-8 → quarantine.
-    let bytes = match std::fs::read(&doc.landed_path) {
+    // Bounded (C4): read at most MAX_DOC_BYTES + 1 so an oversize
+    // landed file is quarantined, never loaded whole into memory.
+    // The +1 byte distinguishes "exactly at the limit" (accepted)
+    // from "over the limit" (quarantined).
+    let bytes = match read_landed_bytes(&doc.landed_path) {
         Ok(b) => b,
-        Err(e) => {
+        Err(ReadLanded::Unreadable(e)) => {
             return Ok(ParseOne::QuarantinedDoc(QuarantineRecord {
                 uri: doc.uri.clone(),
                 reason: format!("unreadable landed bytes: {e}"),
+                taxonomy: None,
+            }));
+        }
+        Err(ReadLanded::TooLarge { bytes }) => {
+            return Ok(ParseOne::QuarantinedDoc(QuarantineRecord {
+                uri: doc.uri.clone(),
+                reason: format!(
+                    "landed bytes exceed size limit: {bytes} bytes > {MAX_DOC_BYTES} ({} MiB)",
+                    MAX_DOC_BYTES / (1024 * 1024)
+                ),
                 taxonomy: None,
             }));
         }
@@ -631,6 +676,59 @@ mod tests {
             run_id: run_id.to_string(),
             parsed_at: 1_763_000_000,
         }
+    }
+
+    #[test]
+    fn oversize_landed_doc_quarantines_without_loading() {
+        // C4: a landed file over MAX_DOC_BYTES quarantines with a
+        // reason naming the limit — the flow never loads it whole.
+        // 2 MiB + 1 byte of markdown-shaped text.
+        let run_dir = unique_temp_dir("oversize");
+        let src = run_dir.join("sources");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut big = b"# Big\n".to_vec();
+        big.resize(MAX_DOC_BYTES + 1, b'x');
+        let doc = write_fixture(&src, "big.md", &big);
+        let host = test_host(&run_dir);
+        let run = run_parse(
+            &host,
+            &test_config(&run_dir, "run-parse-oversize"),
+            &etl_host::flow_context(),
+            &[doc],
+        )
+        .expect("flow runs");
+        assert_eq!(run.docs_in, 1);
+        assert!(run.outcomes.is_empty());
+        assert_eq!(run.quarantined_docs.len(), 1);
+        assert!(
+            run.quarantined_docs[0].reason.contains("exceed size limit"),
+            "{}",
+            run.quarantined_docs[0].reason
+        );
+        assert!(run.accounting_holds());
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn read_landed_bytes_enforces_limit() {
+        let dir = unique_temp_dir("read-landed");
+        let at = dir.join("at.bin");
+        std::fs::write(&at, vec![b'a'; MAX_DOC_BYTES]).unwrap();
+        assert_eq!(
+            read_landed_bytes(&at.to_string_lossy()).unwrap().len(),
+            MAX_DOC_BYTES
+        );
+        let over = dir.join("over.bin");
+        std::fs::write(&over, vec![b'a'; MAX_DOC_BYTES + 1]).unwrap();
+        assert!(matches!(
+            read_landed_bytes(&over.to_string_lossy()),
+            Err(ReadLanded::TooLarge { bytes }) if bytes == MAX_DOC_BYTES + 1
+        ));
+        assert!(matches!(
+            read_landed_bytes(&dir.join("missing.bin").to_string_lossy()),
+            Err(ReadLanded::Unreadable(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
