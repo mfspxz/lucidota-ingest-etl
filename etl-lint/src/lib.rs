@@ -209,11 +209,14 @@ pub const LOAD_KEYS: &[&str] = &[
     "manifest_path",
     "rejected_dir",
     "max_provider_bytes",
+    // E9: per-contract drift-mode overrides (contract -> mode).
+    "drift_overrides",
 ];
 
 /// `[load]` required keys: fields with no serde default and no
 /// `Option`. `model` / `config` / `manifest_path` are `Option`
-/// (optional); `max_provider_bytes` has a serde default (optional).
+/// (optional); `max_provider_bytes` and `drift_overrides` have serde
+/// defaults (optional).
 pub const LOAD_REQUIRED: &[&str] = &[
     "db_path",
     "input_files",
@@ -1083,6 +1086,39 @@ fn check_load(section: &Value, ctx: &Ctx, findings: &mut Vec<Finding>) {
     if obj.contains_key("max_provider_bytes") {
         check_positive(obj, "load", "max_provider_bytes", ctx, findings);
     }
+    // E9: drift_overrides must be a mapping of contract name ->
+    // drift mode (freeze | warn | absorb). The contract NAMES are
+    // the loader's to validate (fail-closed against its contract
+    // registry at run start) — the lint only checks the shape and
+    // the mode values, since it has no etl-schema dependency.
+    if let Some(overrides) = obj.get("drift_overrides") {
+        match overrides.as_object() {
+            None => findings.push(ctx.finding(
+                FindingKind::BadValue,
+                "load.drift_overrides",
+                format!(
+                    "drift_overrides must be a mapping of contract name to drift mode, got {}",
+                    type_name(overrides)
+                ),
+            )),
+            Some(map) => {
+                for (contract, mode) in map {
+                    let ok = mode
+                        .as_str()
+                        .is_some_and(|m| matches!(m, "freeze" | "warn" | "absorb"));
+                    if !ok {
+                        findings.push(ctx.finding(
+                            FindingKind::BadValue,
+                            &format!("load.drift_overrides.{contract}"),
+                            format!(
+                                "drift mode for contract \"{contract}\" must be freeze, warn, or absorb, got {mode}"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
     // Identity: model/config/dims all set or all unset (dims 0 =
     // unset), agreeing with the provider table — LoadConfig::validate.
     // Empty strings / 0 normalize to None (C9), so the match below
@@ -1580,6 +1616,34 @@ mod tests {
         assert!(ks.contains(&"fallback.pace_secs".to_string()));
         assert!(ks.contains(&"fallback.workers".to_string()));
         assert!(ks.contains(&"fallback.max_provider_bytes".to_string()));
+    }
+
+    #[test]
+    fn drift_overrides_mode_values_validated() {
+        // E9: a valid drift_overrides mapping passes; a bad mode
+        // value and a non-mapping value each get one BadValue
+        // finding. (dims 0 = unset identity, so no partial-identity
+        // finding interferes.)
+        let db = existing_file();
+        let valid = format!(
+            r#"{{"load": {{"db_path": "{db}", "input_files": ["{db}"], "input_text_files": [], "dims": 0, "batch_size": 500, "created_at": "", "rejected_dir": "", "drift_overrides": {{"embedding": "warn", "chunk": "freeze"}}}}}}"#
+        );
+        let findings = analyze_text(&valid, ConfigFormat::Json);
+        assert!(findings.is_empty(), "got: {findings:?}");
+        let bad_mode = format!(
+            r#"{{"load": {{"db_path": "{db}", "input_files": ["{db}"], "input_text_files": [], "dims": 0, "batch_size": 500, "created_at": "", "rejected_dir": "", "drift_overrides": {{"embedding": "ignore"}}}}}}"#
+        );
+        let findings = analyze_text(&bad_mode, ConfigFormat::Json);
+        assert_eq!(findings.len(), 1, "got: {findings:?}");
+        assert_eq!(findings[0].kind, FindingKind::BadValue);
+        assert!(findings[0].message.contains("freeze, warn, or absorb"));
+        let not_a_map = format!(
+            r#"{{"load": {{"db_path": "{db}", "input_files": ["{db}"], "input_text_files": [], "dims": 0, "batch_size": 500, "created_at": "", "rejected_dir": "", "drift_overrides": "warn"}}}}"#
+        );
+        let findings = analyze_text(&not_a_map, ConfigFormat::Json);
+        assert_eq!(findings.len(), 1, "got: {findings:?}");
+        assert_eq!(findings[0].kind, FindingKind::BadValue);
+        assert!(findings[0].message.contains("must be a mapping"));
     }
 
     #[test]

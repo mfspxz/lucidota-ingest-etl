@@ -232,6 +232,8 @@ pub enum LoadError {
     Audit(String),
     #[error("schema contract error: {0} Fix: inspect the rejected row against etl-schema/contracts/embedding-v1.yaml; fix the producer field, or add it as optional and bump the contract version")]
     Contract(String),
+    #[error("embedding history error: {0} Fix: a history rebuild refuses while pre-E9 rows lack versions — load the rows through this loader (or backfill them) before rebuilding")]
+    History(String),
     #[error("arrow interchange: {0}")]
     Arrow(#[from] etl_arrow::EtlArrowError),
     #[error("bounded read: {0}")]
@@ -257,6 +259,7 @@ impl LoadError {
             LoadError::Dedup(_) => "fix the dedup error (unknown model or DB fault), then re-run the loader",
             LoadError::Audit(_) => "check the report path is writable, then re-run the loader",
             LoadError::Contract(_) => "inspect the rejected row against etl-schema/contracts/embedding-v1.yaml; fix the producer field, or add it as optional and bump the contract version",
+            LoadError::History(_) => "a history rebuild refuses while pre-E9 rows lack versions — load the rows through this loader (or backfill them) before rebuilding",
             LoadError::Other(_) => "fix the reported fault, then re-run the loader",
             LoadError::Arrow(e) => return e.suggestion(),
             LoadError::BoundedRead(e) => return e.suggestion(),
@@ -304,6 +307,16 @@ pub struct LoadConfig {
     /// `resolve_defaults` and by `load_embeddings`).
     #[serde(default = "default_max_provider_bytes")]
     pub max_provider_bytes: u64,
+    /// Per-contract schema-drift mode overrides (CHIMNEY 10/10 E9):
+    /// contract name -> [`etl_schema::DriftMode`] (`freeze` / `warn` /
+    /// `absorb`). Empty = every contract governs itself (shipped
+    /// contracts are all `freeze`). An override for a contract this
+    /// run does not load fails the run closed (unknown names are a
+    /// typo, never silently ignored). The override changes only this
+    /// run's response policy — never the contract's version or its
+    /// YAML on disk.
+    #[serde(default)]
+    pub drift_overrides: std::collections::HashMap<String, etl_schema::DriftMode>,
 }
 
 fn default_max_provider_bytes() -> u64 {
@@ -341,6 +354,7 @@ impl LoadConfig {
             manifest_path: None,
             rejected_dir: PathBuf::new(),
             max_provider_bytes: DEFAULT_MAX_PROVIDER_BYTES,
+            drift_overrides: std::collections::HashMap::new(),
         }
     }
 
@@ -358,6 +372,7 @@ impl LoadConfig {
             manifest_path: None,
             rejected_dir: PathBuf::new(),
             max_provider_bytes: DEFAULT_MAX_PROVIDER_BYTES,
+            drift_overrides: std::collections::HashMap::new(),
         }
     }
 

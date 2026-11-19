@@ -82,6 +82,15 @@ pub struct Args {
     #[arg(long)]
     pub max_provider_bytes: Option<u64>,
 
+    /// Schema-drift mode override for one contract (repeatable):
+    /// `--drift-mode embedding=warn`. Modes: `freeze` (reject, the
+    /// default), `warn` (accept + record the drift in the run's drift
+    /// report), `absorb` (accept + record + write a contract-bump
+    /// proposal — a written artifact, never an auto-bump). An
+    /// unknown contract name or mode is a usage error.
+    #[arg(long, value_name = "CONTRACT=MODE")]
+    pub drift_mode: Vec<String>,
+
     /// Provider output JSONL files to load (at least one).
     #[arg(required = true)]
     pub inputs: Vec<PathBuf>,
@@ -120,6 +129,7 @@ pub fn run(args: Args) -> ExitCode {
         rejected_dir,
         batch_size,
         max_provider_bytes,
+        drift_mode,
         inputs,
     } = args;
 
@@ -168,6 +178,22 @@ pub fn run(args: Args) -> ExitCode {
     }
     if let Some(n) = max_provider_bytes {
         cfg.max_provider_bytes = n;
+    }
+    // Drift-mode overrides (E9): `CONTRACT=MODE`, repeatable; a
+    // duplicate contract takes the LAST value. A malformed entry or
+    // an unknown mode is a usage error (exit 2); an unknown contract
+    // name fails the run closed inside load_embeddings.
+    for spec in &drift_mode {
+        let Some((name, mode)) = spec.split_once('=') else {
+            return usage_error(&format!(
+                "--drift-mode expects CONTRACT=MODE (e.g. embedding=warn), got '{spec}'"
+            ));
+        };
+        let mode: etl_schema::DriftMode = match mode.parse() {
+            Ok(m) => m,
+            Err(e) => return usage_error(&format!("--drift-mode: {e}")),
+        };
+        cfg.drift_overrides.insert(name.to_string(), mode);
     }
     cfg.resolve_defaults();
     if let Err(e) = cfg.validate() {
@@ -259,8 +285,72 @@ mod tests {
             rejected_dir: None,
             batch_size: None,
             max_provider_bytes: None,
+            drift_mode: vec![],
             inputs: vec![std::env::temp_dir().join("does-not-exist.jsonl")],
         };
         assert_eq!(run(args), ExitCode::from(2));
+    }
+
+    #[test]
+    fn drift_mode_flag_parses_contract_equals_mode() {
+        // E9: --drift-mode is repeatable CONTRACT=MODE; a malformed
+        // entry or an unknown mode is a usage error (exit 2), and a
+        // well-formed flag reaches the config (proven here through
+        // Args parsing — the load itself is covered by the load.rs
+        // drift tests).
+        use clap::Parser;
+        let args = Args::try_parse_from([
+            "etl-load-embeddings",
+            "--db",
+            "/tmp/x.sqlite",
+            "--drift-mode",
+            "embedding=warn",
+            "--drift-mode",
+            "embedding=absorb",
+            "in.jsonl",
+        ])
+        .expect("parses");
+        assert_eq!(args.drift_mode, vec!["embedding=warn", "embedding=absorb"]);
+        assert!(Args::try_parse_from([
+            "etl-load-embeddings",
+            "--db",
+            "/tmp/x.sqlite",
+            "--drift-mode",
+            "embedding",
+            "in.jsonl",
+        ])
+        .is_ok(), "clap accepts the raw value; run() rejects the shape");
+        let bad = Args {
+            db: std::env::temp_dir().join("etl_load_cli_drift_test.sqlite"),
+            provider: None,
+            model: None,
+            config: None,
+            dims: None,
+            input_text: vec![],
+            created_at: None,
+            manifest: None,
+            rejected_dir: None,
+            batch_size: None,
+            max_provider_bytes: None,
+            drift_mode: vec!["embedding".to_string()],
+            inputs: vec![std::env::temp_dir().join("does-not-exist.jsonl")],
+        };
+        assert_eq!(run(bad), ExitCode::from(2));
+        let bad_mode = Args {
+            db: std::env::temp_dir().join("etl_load_cli_drift_test.sqlite"),
+            provider: None,
+            model: None,
+            config: None,
+            dims: None,
+            input_text: vec![],
+            created_at: None,
+            manifest: None,
+            rejected_dir: None,
+            batch_size: None,
+            max_provider_bytes: None,
+            drift_mode: vec!["embedding=yolo".to_string()],
+            inputs: vec![std::env::temp_dir().join("does-not-exist.jsonl")],
+        };
+        assert_eq!(run(bad_mode), ExitCode::from(2));
     }
 }

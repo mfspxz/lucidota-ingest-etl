@@ -47,8 +47,12 @@
 //!
 //! Pipeline: walk -> normalize -> chunk -> embed -> graph -> validate -> load.
 //! Writes <out>/{files,chunks,entities,edges}.jsonl (hash-chained),
-//! run-params.json, manifest.json, run-summary.json, and the signed run
-//! digest (B5): digest.txt + digest.json, printed to stdout at the end.
+//! run-params.json, manifest.json, run-summary.json, drift.json (E9 —
+//! the run's schema-drift report, always written, empty when no drift
+//! was observed), and the signed run digest (B5): digest.txt +
+//! digest.json, printed to stdout at the end. Absorb-mode contract
+//! bump proposals (E9) land under <out>/contract-proposals/ as
+//! written artifacts, never auto-applied.
 //!
 //! This library is the single implementation behind both the `ingest`
 //! shim binary and the `chimney ingest` subcommand: same [`Args`],
@@ -500,6 +504,13 @@ pub fn run(args: Args) -> ExitCode {
         format!("{:x}", h.finalize())
     };
 
+    // Schema-drift sink (E9): drain any stale drift from a previous
+    // run in this process (the binary runs one pipeline per process,
+    // but a library caller may run several) so this run's drift.json
+    // holds only this run's drift. The quarantine sink needs no
+    // equivalent: LoadStage drains it every run.
+    let _ = ingest_etl::drift::drain_drift();
+
     let manifest: RunManifest = match pipeline.run(&genesis) {
         Ok(m) => m,
         Err(e) => {
@@ -775,6 +786,49 @@ fn finish(
     etl_digest::write_digest(out, &digest)
         .map_err(|e| IngestError::Io(format!("write digest.txt/digest.json: {e}")))?;
 
+    // Schema-drift report (E9): drain the thread-local drift sink the
+    // stages fed, write drift.json (ALWAYS — an empty report proves
+    // the gate ran, same rationale as quarantine.jsonl), and write
+    // absorb-mode bump proposals (written artifacts, never
+    // auto-applied — `from_report` returns None unless the report's
+    // mode is Absorb). Written AFTER the digest: the digest counts
+    // landed datasets only, so drift.json is not a digest input and
+    // cannot disturb the seal. A failed drift.json write fails the
+    // run (it is a run output, as run-summary.json is); a failed
+    // proposal write warns and continues — the drift is already
+    // recorded in drift.json, and the proposal can be regenerated
+    // from it.
+    let drift = ingest_etl::drift::drain_drift();
+    let drift_json = serde_json::to_string_pretty(&drift)
+        .map_err(|e| IngestError::Json(format!("serialize drift.json: {e}")))?;
+    fs::write(out.join("drift.json"), etl_scrub::scrub(&drift_json).into_owned())
+        .map_err(|e| IngestError::Io(format!("write drift.json: {e}")))?;
+    for report in drift.contracts.values() {
+        if let Some(proposal) =
+            etl_schema::ContractBumpProposal::from_report(report, run_id)
+        {
+            let dir = out.join("contract-proposals");
+            let path = dir.join(proposal.file_name());
+            let write = (|| -> Result<(), IngestError> {
+                std::fs::create_dir_all(&dir).map_err(|e| {
+                    IngestError::Io(format!("mkdir contract-proposals: {e}"))
+                })?;
+                let json = serde_json::to_string_pretty(&proposal).map_err(|e| {
+                    IngestError::Json(format!("serialize proposal: {e}"))
+                })?;
+                fs::write(&path, etl_scrub::scrub(&json).into_owned())
+                    .map_err(|e| IngestError::Io(format!("write proposal: {e}")))?;
+                Ok(())
+            })();
+            if let Err(e) = write {
+                eprintln!(
+                    "warning: could not write drift proposal {}: {e}",
+                    path.display()
+                );
+            }
+        }
+    }
+
     // OpenLineage COMPLETE (D3): the last output, after the digest.
     // Contracts + monitors come from the sealed manifest (real data);
     // the run version is the sealed receipt's version.
@@ -968,6 +1022,13 @@ mod tests {
         assert!(dir.join("run-summary.json").is_file());
         assert!(dir.join("digest.json").is_file());
         assert!(dir.join("digest.txt").is_file());
+        // E9: drift.json is ALWAYS written — an empty report proves
+        // the gate ran. (This direct finish() call ran no stages, so
+        // the sink is empty and the report has no contracts.)
+        let drift: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("drift.json")).unwrap())
+                .unwrap();
+        assert_eq!(drift["contracts"], json!({}));
         // D3: finish() emits the COMPLETE event (START is run()'s
         // job, so this direct call yields exactly one event).
         let events = etl_lineage::read_events(&dir.join("openlineage.jsonl"))
@@ -1057,6 +1118,100 @@ mod tests {
             eb[0]["provenance"]["content_hash"],
             etl_schema::egress::batch_content_hash(&["hello", "world"])
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_writes_drift_json_and_absorb_proposals() {
+        // E9: a run whose drift sink holds an absorb-mode report gets
+        // drift.json AND a written bump proposal under
+        // contract-proposals/ — and the shipped contract is untouched
+        // (a proposal is a written artifact, never an auto-bump).
+        let dir = unique_temp_dir("drift");
+        std::fs::write(dir.join("run-params.json"), "{}").unwrap();
+        let manifest = sealed_manifest();
+        let _ = ingest_etl::drift::drain_drift();
+        let mut report = etl_schema::DriftReport::new(
+            "embedding",
+            "1.1.0",
+            etl_schema::DriftMode::Absorb,
+        );
+        report.records_checked = 2;
+        report.records_with_drift = 2;
+        report.entries.push(etl_schema::DriftEntry {
+            field: "provider_note".to_string(),
+            kind: etl_schema::DriftKind::Added,
+            expected: None,
+            found: Some("string".to_string()),
+            count: 2,
+        });
+        ingest_etl::drift::record_drift(report);
+        let lineage = etl_lineage::LineageEmitter::new(&dir);
+        let out = finish(
+            "run",
+            "corpus",
+            Path::new("/root"),
+            &dir,
+            &manifest,
+            &[],
+            true,
+            "auto",
+            0,
+            &[],
+            None,
+            Instant::now(),
+            &lineage,
+            1_763_000_000,
+        );
+        assert!(out.is_ok(), "{out:?}");
+        let drift: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("drift.json")).unwrap())
+                .unwrap();
+        assert_eq!(drift["contracts"]["embedding"]["mode"], "absorb");
+        assert_eq!(drift["contracts"]["embedding"]["records_checked"], 2);
+        assert_eq!(
+            drift["contracts"]["embedding"]["entries"][0]["field"],
+            "provider_note"
+        );
+        assert_eq!(
+            drift["contracts"]["embedding"]["entries"][0]["kind"],
+            "added"
+        );
+        // The proposal: added-only drift is a minor bump, 1.1.0 -> 1.2.0.
+        let proposals: Vec<PathBuf> = std::fs::read_dir(dir.join("contract-proposals"))
+            .expect("contract-proposals dir written")
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(proposals.len(), 1, "one proposal: {proposals:?}");
+        assert_eq!(
+            proposals[0].file_name().unwrap().to_str().unwrap(),
+            "embedding-1.1.0-to-1.2.0.proposal.json"
+        );
+        let proposal: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&proposals[0]).unwrap()).unwrap();
+        assert_eq!(proposal["contract"], "embedding");
+        assert_eq!(proposal["from_version"], "1.1.0");
+        assert_eq!(proposal["proposed_version"], "1.2.0");
+        assert_eq!(proposal["bump"], "minor");
+        assert_eq!(proposal["generated_by_run"], "run");
+        assert_eq!(proposal["added_fields"][0]["path"], "provider_note");
+        assert_eq!(proposal["added_fields"][0]["logical_type"], "string");
+        assert!(
+            proposal["note"].as_str().unwrap_or("").contains("PROPOSAL ONLY"),
+            "every proposal carries the caveat: {proposal}"
+        );
+        // The shipped contract is untouched: still v1.1.0, no
+        // provider_note anywhere in the YAML.
+        let yaml = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../etl-schema/contracts/embedding-v1.yaml"),
+        )
+        .unwrap();
+        assert!(yaml.contains("version: 1.1.0"), "{yaml}");
+        assert!(!yaml.contains("provider_note"), "{yaml}");
+        // finish() drained the sink — a second run in this process
+        // starts clean.
+        assert!(ingest_etl::drift::drift_snapshot().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
