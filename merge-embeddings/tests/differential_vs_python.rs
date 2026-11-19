@@ -523,7 +523,8 @@ enum Golden {
 
 /// Load a case's golden outputs: `out/<name>` files are full
 /// bytes; `out/<name>.sha256` sidecars (`"<hex>  <len>\n"`) stand
-/// in for large files.
+/// in for large files. `.sig` sidecars are repo signing metadata
+/// (pl wsign), not merge-embeddings outputs, and are skipped.
 fn load_goldens(case: &str) -> (i32, Vec<u8>, BTreeMap<String, Golden>) {
     let dir = fixtures_dir().join(case);
     let exit_code: i32 = std::fs::read_to_string(dir.join("exit_code.txt"))
@@ -540,6 +541,14 @@ fn load_goldens(case: &str) -> (i32, Vec<u8>, BTreeMap<String, Golden>) {
     {
         let entry = entry.unwrap();
         let name = entry.file_name().to_string_lossy().into_owned();
+        // .sig sidecars are repo signing metadata (pl wsign), not
+        // merge-embeddings outputs — the binary never produces them.
+        // (Coordinator fix-up: the lane signed the goldens after its
+        // last test run, so the sidecars broke the file-list
+        // comparison on the next run.)
+        if name.ends_with(".sig") {
+            continue;
+        }
         if let Some(base) = name.strip_suffix(".sha256") {
             let text = std::fs::read_to_string(entry.path()).unwrap();
             let mut parts = text.trim().split_whitespace();
