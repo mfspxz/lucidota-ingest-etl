@@ -150,8 +150,19 @@ fn reconcile(input: &Value) -> Result<Value, OrganelleError> {
     let mut span_min: Option<i64> = None;
     let mut span_max: Option<i64> = None;
     for ((s, v, o), events) in &groups {
-        let min_ts = events.iter().map(|e| e.ts).min().unwrap();
-        let max_ts = events.iter().map(|e| e.ts).max().unwrap();
+        // Groups are built by pushing at least one event each, so the
+        // None arms are unreachable in practice — but a violated
+        // invariant is a typed error (C9), never a panic.
+        let min_ts = events
+            .iter()
+            .map(|e| e.ts)
+            .min()
+            .ok_or_else(|| failed("tl.reconcile: empty event group"))?;
+        let max_ts = events
+            .iter()
+            .map(|e| e.ts)
+            .max()
+            .ok_or_else(|| failed("tl.reconcile: empty event group"))?;
         span_min = Some(span_min.map_or(min_ts, |m: i64| m.min(min_ts)));
         span_max = Some(span_max.map_or(max_ts, |m: i64| m.max(max_ts)));
         triples.push(Triple {

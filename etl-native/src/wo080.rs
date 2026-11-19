@@ -10,7 +10,7 @@
 //! (`ent:` + stable_id of the canonical key). ReadOnly, pure.
 
 use crate::common::{as_object, build_manifest, failed, read_op};
-use organelle_contracts::{stable_id, Entity, EntityMention, Extraction};
+use organelle_contracts::{try_stable_id, Entity, EntityMention, Extraction};
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 use organelle_manifest::OrganelleManifest;
 use serde_json::Value;
@@ -96,7 +96,7 @@ impl UnionFind {
 
 /// Normalize mentions into canonical entities. Shared by the organelle
 /// op (and, via host call, by the WO-159 end-to-end pipeline).
-pub fn normalize_mentions(mentions: &[EntityMention]) -> Vec<Entity> {
+pub fn normalize_mentions(mentions: &[EntityMention]) -> Result<Vec<Entity>, OrganelleError> {
     // Clean mentions, keeping first-seen order.
     struct Clean {
         surface: String,
@@ -191,7 +191,11 @@ pub fn normalize_mentions(mentions: &[EntityMention]) -> Vec<Entity> {
             .collect();
         merged_from.sort();
         merged_from.dedup();
-        let entity_id = format!("ent:{}", stable_id(&group_key(&canonical)));
+        let entity_id = format!(
+            "ent:{}",
+            try_stable_id(&group_key(&canonical))
+                .map_err(|e| failed(format!("en.normalize: stable_id: {e}")))?
+        );
         entities.push(Entity {
             entity_id,
             canonical_name: canonical,
@@ -199,7 +203,7 @@ pub fn normalize_mentions(mentions: &[EntityMention]) -> Vec<Entity> {
             merged_from,
         });
     }
-    entities
+    Ok(entities)
 }
 
 fn normalize(input: &Value) -> Result<Value, OrganelleError> {
@@ -210,7 +214,7 @@ fn normalize(input: &Value) -> Result<Value, OrganelleError> {
         .unwrap_or_else(|| input.clone());
     let extraction: Extraction = serde_json::from_value(ext_val)
         .map_err(|e| failed(format!("en.normalize: not an Extraction: {e}")))?;
-    let entities = normalize_mentions(&extraction.entities);
+    let entities = normalize_mentions(&extraction.entities)?;
     Ok(serde_json::json!({ "entities": entities }))
 }
 

@@ -13,7 +13,7 @@
 use crate::common::{
     as_object, build_manifest, failed, read_op, sha256_json, write_op, CAP_ETL_WRITE,
 };
-use organelle_contracts::{stable_id, Entity};
+use organelle_contracts::{try_stable_id, Entity};
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 use organelle_manifest::OrganelleManifest;
 use serde_json::Value;
@@ -139,7 +139,7 @@ fn append_record(
     Ok(record)
 }
 
-fn merge_entities(inputs: &[Entity], canonical_name: &str) -> Entity {
+fn merge_entities(inputs: &[Entity], canonical_name: &str) -> Result<Entity, OrganelleError> {
     let mut aliases: Vec<String> = Vec::new();
     let mut merged_from: Vec<String> = Vec::new();
     for e in inputs {
@@ -156,12 +156,17 @@ fn merge_entities(inputs: &[Entity], canonical_name: &str) -> Entity {
     aliases.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
     merged_from.sort();
     merged_from.dedup();
-    Entity {
-        entity_id: format!("ent:{}", stable_id(&canonical_name.to_lowercase())),
+    let entity_id = format!(
+        "ent:{}",
+        try_stable_id(&canonical_name.to_lowercase())
+            .map_err(|e| failed(format!("rm.merge: stable_id: {e}")))?
+    );
+    Ok(Entity {
+        entity_id,
         canonical_name: canonical_name.to_string(),
         aliases,
         merged_from,
-    }
+    })
 }
 
 impl Organelle for ReversibleMerges {
@@ -211,7 +216,7 @@ impl Organelle for ReversibleMerges {
                     if canonical.trim().is_empty() {
                         return Err(failed("rm.merge: canonical_name must not be empty"));
                     }
-                    let merged = merge_entities(&inputs, canonical);
+                    let merged = merge_entities(&inputs, canonical)?;
                     let merge_id = format!(
                         "merge:{}",
                         sha256_json(&serde_json::json!({

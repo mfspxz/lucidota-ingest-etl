@@ -7,17 +7,18 @@
 //! `krx_core::receipt::content_hash` in krampus-express.
 
 use blake2::{Blake2b512, Digest};
-use std::fmt::Write as _;
 
 /// blake2b-256 hex digest of `bytes`.
 pub fn content_hash(bytes: &[u8]) -> String {
     let mut h = Blake2b512::new();
     h.update(bytes);
     let out = h.finalize();
-    // blake2b-256 = first 32 bytes of the 64-byte output
+    // blake2b-256 = first 32 bytes of the 64-byte output. Written with
+    // push_str, not `write!` (C9): formatting into a String is
+    // infallible, so there is no Result to unwrap in the first place.
     let mut s = String::with_capacity(64);
     for b in &out[..32] {
-        write!(s, "{b:02x}").expect("write to String cannot fail");
+        s.push_str(&format!("{b:02x}"));
     }
     s
 }

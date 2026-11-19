@@ -577,6 +577,21 @@ fn stage_one(
 
 /// Publish one validated batch: u3 → Published, then u9 deletion
 /// propagation with zero deletions (documented no-op plan).
+/// WO-116's u3-publication output must be a Published batch. A
+/// non-Published batch is a typed error (C9: this was a
+/// `debug_assert_eq!`, which panicked in debug builds and silently
+/// mis-recorded in release).
+fn require_published(batch: &Batch) -> Result<(), StageError> {
+    if batch.stage == Stage::Published {
+        Ok(())
+    } else {
+        Err(StageError::Json(format!(
+            "u3 output stage is {:?}, expected Published",
+            batch.stage
+        )))
+    }
+}
+
 fn publish_one(
     host: &Arc<Host>,
     ctx: &CallContext,
@@ -592,7 +607,7 @@ fn publish_one(
     .map_err(|e| org_err("u3-publication", e))?;
     let batch: Batch = serde_json::from_value(v)
         .map_err(|e| StageError::Json(format!("u3 output is not a Batch: {e}")))?;
-    debug_assert_eq!(batch.stage, Stage::Published);
+    require_published(&batch)?;
     let env = deletion_envelope(&batch, &[]).map_err(StageError::Mapper)?;
     let v = call_unit(&p10.deletion, ctx, host.as_ref(), env)
         .map_err(|e| org_err("u9-deletion", e))?;
@@ -894,6 +909,22 @@ mod tests {
         assert!(run.accounting_holds());
         assert!(run.receipt.verify());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn published_check_is_a_typed_error_not_a_panic() {
+        // C9: the u3-publication stage check was a debug_assert_eq!.
+        let published = Batch {
+            batch_id: "b1".into(),
+            stage: Stage::Published,
+            manifest_hash: "mh".into(),
+            receipt_chain_head: "rh".into(),
+        };
+        assert!(require_published(&published).is_ok());
+        let validated = Batch { stage: Stage::Validated, ..published };
+        let e = require_published(&validated).unwrap_err();
+        assert!(matches!(e, StageError::Json(_)), "{e:?}");
+        assert!(e.to_string().contains("expected Published"), "{e}");
     }
 
     #[test]

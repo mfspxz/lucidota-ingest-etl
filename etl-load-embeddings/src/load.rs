@@ -1367,7 +1367,14 @@ fn reject_row(
         writers.insert(basename.to_string(), BufWriter::new(f));
         rejected_files.push(path);
     }
-    let w = writers.get_mut(basename).expect("writer just created");
+    // The writer was inserted just above (or already existed), so
+    // get_mut always finds it — but a missing writer is a typed error
+    // (C9), never a panic.
+    let w = writers.get_mut(basename).ok_or_else(|| {
+        LoadError::Other(format!(
+            "internal: rejected-rows writer missing for {basename} after creation"
+        ))
+    })?;
     // FB7-U1's rejected-row shape: {chunk_id, model, line, reject_reason, row}.
     // The record is scrubbed at write time (CHIMNEY 10/10 C1): the raw
     // row and the reason quote input-file content, which can carry a

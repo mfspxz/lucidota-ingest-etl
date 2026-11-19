@@ -38,7 +38,8 @@
 //! The wiring units are factory-generated ("Do not hand-edit") and are
 //! NEVER edited. Translation lives here, in the stage.
 
-use organelle_contracts::{Batch, Stage, State, Triple};
+use crate::dedup::DedupError;
+use organelle_contracts::{try_stable_id, Batch, Stage, State, Triple};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -97,10 +98,11 @@ impl DedupKey {
 
     /// The seen-set id: sha256 (64-hex) over the canonical JSON of the
     /// key — the same 64-hex id shape krx-dedup's fail-closed load
-    /// validates.
-    pub fn key_id(&self) -> String {
-        let json = serde_json::to_string(self).expect("DedupKey serializes");
-        sha256_hex(json.as_bytes())
+    /// validates. Fallible (C9): serialization of a concrete key
+    /// cannot fail in practice, but a violated invariant is a typed
+    /// `DedupError::KeyId`, never a panic.
+    pub fn key_id(&self) -> Result<String, DedupError> {
+        try_stable_id(self).map_err(|e| DedupError::KeyId { detail: e.to_string() })
     }
 }
 
@@ -255,8 +257,8 @@ mod tests {
         let a = triple(State::Claimed, vec![anchor("s1", "c1")]);
         let b = triple(State::Proven, vec![anchor("s2", "c9")]);
         assert_eq!(DedupKey::from_triple(&a), DedupKey::from_triple(&b));
-        assert_eq!(DedupKey::from_triple(&a).key_id(), DedupKey::from_triple(&b).key_id());
-        assert_eq!(DedupKey::from_triple(&a).key_id().len(), 64);
+        assert_eq!(DedupKey::from_triple(&a).key_id().unwrap(), DedupKey::from_triple(&b).key_id().unwrap());
+        assert_eq!(DedupKey::from_triple(&a).key_id().unwrap().len(), 64);
     }
 
     #[test]

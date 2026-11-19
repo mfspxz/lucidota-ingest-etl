@@ -89,10 +89,13 @@ impl StageReceipt {
         });
         // Covered ONLY when present: None hashes byte-identically to
         // the pre-provenance format (old receipts still verify).
+        // `v` is a fresh json! object literal above, so the object arm
+        // always matches — but a non-object here skips the insert
+        // (C9) instead of panicking.
         if let Some(p) = &self.provenance {
-            v.as_object_mut()
-                .expect("receipt json is an object")
-                .insert("provenance".to_string(), serde_json::to_value(p).unwrap_or_default());
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("provenance".to_string(), serde_json::to_value(p).unwrap_or_default());
+            }
         }
         sha256_hex(v.to_string().as_bytes())
     }

@@ -188,9 +188,14 @@ impl Organelle for ScopedPostLoadChecks {
             .map_err(|e| OrganelleError::ExecutionFailed(format!("open db: {e}")))?;
         let checks = perform_checks(&conn, &pairs, &norms)
             .map_err(|e| OrganelleError::ExecutionFailed(format!("checks: {e}")))?;
+        // `checks` is a concrete serializable struct, so to_value
+        // cannot fail in practice — but a violated invariant is a
+        // typed error (C9), never a panic.
+        let checks_json = serde_json::to_value(checks)
+            .map_err(|e| OrganelleError::ExecutionFailed(format!("serialize checks: {e}")))?;
         Ok(vec![TypedValue::new(
             TypeRef::new(Layer::Global, "ScopedPostLoadChecks"),
-            serde_json::to_value(checks).unwrap(),
+            checks_json,
         )])
     }
 }

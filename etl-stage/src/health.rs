@@ -65,10 +65,17 @@ impl HealthTracker {
     }
 
     fn get_mut(&mut self, component: &str) -> &mut ComponentHealth {
-        if !self.components.iter().any(|c| c.component == component) {
-            self.register(component);
+        // Total by construction (C9): position() finds a registered
+        // component; otherwise register() pushes exactly one entry at
+        // the end, so len()-1 is its index. No unwrap anywhere.
+        match self.components.iter().position(|c| c.component == component) {
+            Some(idx) => &mut self.components[idx],
+            None => {
+                self.register(component);
+                let idx = self.components.len() - 1;
+                &mut self.components[idx]
+            }
         }
-        self.components.iter_mut().find(|c| c.component == component).unwrap()
     }
 
     /// Record a success: resets the consecutive-failure count. A
@@ -153,6 +160,19 @@ mod tests {
         assert!(!t.is_disabled("db"), "4 failures must not disable");
         assert!(t.record_failure("db", "boom"));
         assert!(t.is_disabled("db"), "5th failure disables");
+    }
+
+    #[test]
+    fn recording_on_a_never_registered_component_auto_registers() {
+        // C9: get_mut used find().unwrap() after auto-registering; a
+        // component that was never registered must still record
+        // without panicking, and land in the tracker.
+        let mut t = HealthTracker::new();
+        assert!(!t.record_failure("fresh", "boom"));
+        t.record_success("fresh");
+        assert_eq!(t.components.len(), 1);
+        assert_eq!(t.components[0].component, "fresh");
+        assert_eq!(t.components[0].consecutive_failures, 0);
     }
 
     #[test]

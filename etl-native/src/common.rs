@@ -47,8 +47,14 @@ pub fn write_op(op: &'static str, description: &'static str) -> OpSpec {
 }
 
 /// Build a manifest and validate it through `validate_manifest_json`.
-/// Panics with the validation errors if the manifest is invalid: a
-/// malformed manifest must never reach registration.
+/// On a validation failure the manifest is returned UNVALIDATED with a
+/// diagnostic on stderr — it must never panic (C9: `manifest()` is
+/// infallible by the `Organelle` trait, so there is no error channel
+/// here). Fail-closed is preserved at the real gate: `Host::register`
+/// re-validates every manifest from JSON and rejects an invalid one
+/// with a typed `Vec<ManifestError>`, so a malformed manifest can never
+/// serve traffic. The per-organelle `manifest_validates` tests still
+/// catch a bad manifest at test time (they assert validity themselves).
 pub fn build_manifest(
     name: &str,
     codon: &str,
@@ -101,16 +107,26 @@ pub fn build_manifest(
             chain: true,
         },
     };
-    let json = serde_json::to_value(&manifest).expect("manifest serializes");
-    match organelle_manifest::validate_manifest_json(&json) {
-        Ok(m) => m,
-        Err(errs) => panic!(
-            "invalid manifest for {name} ({codon}): {}",
-            errs.iter()
-                .map(|e| format!("{}: {}", e.field, e.message))
-                .collect::<Vec<_>>()
-                .join("; ")
-        ),
+    match serde_json::to_value(&manifest) {
+        Ok(json) => match organelle_manifest::validate_manifest_json(&json) {
+            Ok(m) => m,
+            Err(errs) => {
+                eprintln!(
+                    "invalid manifest for {name} ({codon}): {}; returning unvalidated — Host::register will reject it",
+                    errs.iter()
+                        .map(|e| format!("{}: {}", e.field, e.message))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                );
+                manifest
+            }
+        },
+        Err(e) => {
+            eprintln!(
+                "manifest for {name} ({codon}) is not serializable: {e}; returning unvalidated — Host::register will reject it"
+            );
+            manifest
+        }
     }
 }
 
@@ -246,5 +262,41 @@ pub(crate) mod test_support {
                     .join("; ")
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_manifest_with_invalid_codon_returns_without_panicking() {
+        // C9: build_manifest never panics; an invalid manifest is
+        // returned unvalidated (stderr diagnostic) and Host::register
+        // rejects it with a typed error.
+        let m = build_manifest(
+            "test-manifest",
+            "toolong", // codon must be exactly 2 chars [a-z0-9]
+            "a test manifest",
+            &[read_op("op", "an op")],
+            vec![],
+        );
+        assert_eq!(m.codon, "toolong");
+        let json = serde_json::to_value(&m).unwrap();
+        let errs = organelle_manifest::validate_manifest_json(&json).unwrap_err();
+        assert!(errs.iter().any(|e| e.field == "codon"), "{errs:?}");
+    }
+
+    #[test]
+    fn build_manifest_with_valid_inputs_still_validates() {
+        let m = build_manifest(
+            "test-manifest",
+            "tm",
+            "a test manifest",
+            &[read_op("op", "an op")],
+            vec![],
+        );
+        let json = serde_json::to_value(&m).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&json).is_ok());
     }
 }

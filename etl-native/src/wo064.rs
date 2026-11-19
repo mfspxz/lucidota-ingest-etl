@@ -106,23 +106,29 @@ fn last_fragment(text: &str) -> String {
 
 /// First sentence fragment of `text`: up to and including the first
 /// terminator, or the whole text when there is none. Capped at 500 chars.
-fn first_fragment(text: &str) -> String {
+/// Fallible (C9): `find` guarantees a char at the returned index, so the
+/// error arm is unreachable in practice — but a violated invariant is a
+/// typed error, never a panic.
+fn first_fragment(text: &str) -> Result<String, OrganelleError> {
     let t = text.trim();
     let frag = match t.find(|c| is_terminal(c)) {
         Some(i) => {
-            let end = i + t[i..].chars().next().unwrap().len_utf8();
+            let first = t[i..].chars().next().ok_or_else(|| {
+                failed("cx.resolve: first_fragment: no char at terminator index")
+            })?;
+            let end = i + first.len_utf8();
             t[..end].trim()
         }
         None => t,
     };
-    if frag.chars().count() > 500 {
+    Ok(if frag.chars().count() > 500 {
         frag.chars().take(500).collect()
     } else {
         frag.to_string()
-    }
+    })
 }
 
-fn analyze_pair(a: &Chunk, b: &Chunk) -> Value {
+fn analyze_pair(a: &Chunk, b: &Chunk) -> Result<Value, OrganelleError> {
     let (_a_start, a_end) = a.byte_range;
     let (b_start, _b_end) = b.byte_range;
     let gap = b_start.saturating_sub(a_end) as i64;
@@ -183,7 +189,7 @@ fn analyze_pair(a: &Chunk, b: &Chunk) -> Value {
                 Some(format!(
                     "{} {}",
                     last_fragment(&a.text),
-                    first_fragment(&b.text)
+                    first_fragment(&b.text)?
                 )),
             )
         } else {
@@ -191,7 +197,7 @@ fn analyze_pair(a: &Chunk, b: &Chunk) -> Value {
         }
     };
 
-    serde_json::json!({
+    Ok(serde_json::json!({
         "source_id": a.source_id,
         "chunk_a": a.chunk_id,
         "chunk_b": b.chunk_id,
@@ -201,7 +207,7 @@ fn analyze_pair(a: &Chunk, b: &Chunk) -> Value {
         "continued_sentence": continued_sentence,
         "split_entity": split_entity,
         "split_word": split_word,
-    })
+    }))
 }
 
 fn resolve(input: &Value) -> Result<Value, OrganelleError> {
@@ -227,7 +233,7 @@ fn resolve(input: &Value) -> Result<Value, OrganelleError> {
         if pair[0].source_id != pair[1].source_id {
             continue;
         }
-        resolutions.push(analyze_pair(&pair[0], &pair[1]));
+        resolutions.push(analyze_pair(&pair[0], &pair[1])?);
     }
     let boundary_count = resolutions.len();
     Ok(serde_json::json!({
@@ -302,6 +308,22 @@ mod tests {
         assert_eq!(out["boundary_count"], 1);
         assert_eq!(out["resolutions"][0]["split_entity"], "New York City");
         assert_eq!(out["resolutions"][0]["gap_bytes"], 0);
+    }
+
+    #[test]
+    fn continued_sentence_with_multibyte_text_does_not_split_chars() {
+        // C9: first_fragment walks chars past a multi-byte prefix; the
+        // continued sentence must keep the multi-byte chars intact.
+        let out = call(vec![
+            chunk("c1", "s1", "Le café au lait est", 0, 20),
+            chunk("c2", "s1", "délicieux. Ensuite.", 20, 39),
+        ]);
+        assert_eq!(out["boundary_count"], 1);
+        assert_eq!(out["resolutions"][0]["split_sentence"], true);
+        assert_eq!(
+            out["resolutions"][0]["continued_sentence"],
+            "Le café au lait est délicieux."
+        );
     }
 
     #[test]

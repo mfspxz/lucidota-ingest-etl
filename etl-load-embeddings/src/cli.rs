@@ -20,7 +20,7 @@
 //! - NO DEFAULT_FILES (H6): zero positional inputs is a usage error
 //!   (exit 2). The canonical DB is DENYLISTED (exit 2, refusing).
 
-use crate::{is_canonical_db, load_embeddings, LoadConfig, LoadError};
+use crate::{is_canonical_db, load_embeddings, ConfigError, LoadConfig, LoadError};
 use clap::Parser;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -92,6 +92,21 @@ fn usage_error(msg: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
+/// Pick the base load config from --provider / --model. Both set is a
+/// usage error (C9: clap's conflicts_with enforces it on the CLI path,
+/// but run() is also callable as a library fn — a conflict is a typed
+/// error, never a panic).
+fn select_config(provider: &Option<String>, model: &Option<String>) -> Result<LoadConfig, ConfigError> {
+    match (provider, model) {
+        (Some(p), None) => LoadConfig::for_provider(p),
+        (None, Some(m)) => LoadConfig::for_model(m),
+        (None, None) => Ok(LoadConfig::mixed()),
+        (Some(_), Some(_)) => Err(ConfigError::Usage(
+            "--provider and --model conflict: pass at most one".to_string(),
+        )),
+    }
+}
+
 pub fn run(args: Args) -> ExitCode {
     let Args {
         db: db_path,
@@ -125,23 +140,12 @@ pub fn run(args: Args) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let mut cfg: LoadConfig = match (&provider, &model) {
-        (Some(p), None) => match LoadConfig::for_provider(p) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("error: {}", etl_scrub::scrub(&e.to_string()));
-                return ExitCode::from(2);
-            }
-        },
-        (None, Some(m)) => match LoadConfig::for_model(m) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("error: {}", etl_scrub::scrub(&e.to_string()));
-                return ExitCode::from(2);
-            }
-        },
-        (None, None) => LoadConfig::mixed(),
-        (Some(_), Some(_)) => unreachable!("clap conflicts_with checked above"),
+    let mut cfg: LoadConfig = match select_config(&provider, &model) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {}", etl_scrub::scrub(&e.to_string()));
+            return ExitCode::from(2);
+        }
     };
     if let Some(c) = config_override {
         cfg.config = Some(c);
@@ -210,5 +214,53 @@ pub fn run(args: Args) -> ExitCode {
             eprintln!("error: {}", etl_scrub::scrub(&e.to_string()));
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_config_conflict_is_a_typed_error_not_a_panic() {
+        // C9: passing both --provider and --model was unreachable!()
+        // (clap enforces it on the CLI path, but run() is also a
+        // library fn). It is a Usage error with a Fix line now.
+        let e = select_config(&Some("nvidia".to_string()), &Some("m".to_string())).unwrap_err();
+        assert!(matches!(e, ConfigError::Usage(_)), "{e:?}");
+        assert!(e.to_string().contains("--provider and --model conflict"), "{e}");
+        assert!(e.to_string().contains("Fix: "), "{e}");
+    }
+
+    #[test]
+    fn select_config_single_sides_still_work() {
+        let c = select_config(&Some("nvidia".to_string()), &None).unwrap();
+        assert_eq!(c.model.as_deref(), Some("nvidia/nemotron-3.5-embed-1b"));
+        let c = select_config(&None, &Some("nvidia/nemotron-3-embed-1b".to_string())).unwrap();
+        assert_eq!(c.dims, 2048);
+        let c = select_config(&None, &None).unwrap();
+        assert!(c.model.is_none(), "mixed mode has no configured model");
+        assert_eq!(c.dims, 0);
+    }
+
+    #[test]
+    fn run_with_both_provider_and_model_exits_2_not_a_panic() {
+        // C9 end-to-end: the conflict reaches run() as a library call
+        // and exits 2 (usage error) instead of panicking.
+        let args = Args {
+            db: std::env::temp_dir().join("etl_load_cli_conflict_test.sqlite"),
+            provider: Some("nvidia".to_string()),
+            model: Some("nvidia/nemotron-3.5-embed-1b".to_string()),
+            config: None,
+            dims: None,
+            input_text: vec![],
+            created_at: None,
+            manifest: None,
+            rejected_dir: None,
+            batch_size: None,
+            max_provider_bytes: None,
+            inputs: vec![std::env::temp_dir().join("does-not-exist.jsonl")],
+        };
+        assert_eq!(run(args), ExitCode::from(2));
     }
 }

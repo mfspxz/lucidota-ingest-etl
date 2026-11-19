@@ -469,7 +469,17 @@ impl EmbedProvider for PlanEmbedProvider {
                 let state = self.state.lock().map_err(|_| ProviderError::Permanent {
                     detail: "plan provider state poisoned".into(),
                 })?;
-                let provider = &state.current.as_ref().unwrap().1;
+                // The lock was released between acquire and use, so
+                // another thread can clear `current` in between — a
+                // real race (C9), not dead code: a vanished provider
+                // is a typed error, never a panic.
+                let provider = &state
+                    .current
+                    .as_ref()
+                    .ok_or_else(|| ProviderError::Permanent {
+                        detail: "plan provider vanished between acquire and use".into(),
+                    })?
+                    .1;
                 provider.embed_batch(items)
             };
             let now = wall_now();

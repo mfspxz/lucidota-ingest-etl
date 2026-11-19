@@ -1085,18 +1085,16 @@ fn check_load(section: &Value, ctx: &Ctx, findings: &mut Vec<Finding>) {
     }
     // Identity: model/config/dims all set or all unset (dims 0 =
     // unset), agreeing with the provider table — LoadConfig::validate.
-    let model = expect_string(obj, "load", "model", ctx, findings);
-    let config = expect_string(obj, "load", "config", ctx, findings);
-    let dims = expect_usize(obj, "load", "dims", ctx, findings);
-    let model_set = model.as_ref().is_some_and(|m| !m.is_empty());
-    let config_set = config.as_ref().is_some_and(|c| !c.is_empty());
-    let dims_set = dims.is_some_and(|d| d != 0);
-    match (model_set, config_set, dims_set) {
-        (false, false, false) => {}
-        (true, true, true) => {
-            let model = model.unwrap();
-            let config = config.unwrap();
-            let dims = dims.unwrap();
+    // Empty strings / 0 normalize to None (C9), so the match below
+    // binds the values directly instead of unwrapping them.
+    let model = expect_string(obj, "load", "model", ctx, findings)
+        .filter(|m| !m.is_empty());
+    let config = expect_string(obj, "load", "config", ctx, findings)
+        .filter(|c| !c.is_empty());
+    let dims = expect_usize(obj, "load", "dims", ctx, findings).filter(|d| *d != 0);
+    match (model, config, dims) {
+        (None, None, None) => {}
+        (Some(model), Some(config), Some(dims)) => {
             match lookup_model(&model) {
                 None => {
                     findings.push(ctx.finding(

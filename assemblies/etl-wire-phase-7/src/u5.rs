@@ -33,7 +33,13 @@ fn assign_canonical(input: CanonicalEntityAssignmentInput) -> Result<Entity, Org
     }
 
     let mut iter = input.candidates.into_iter();
-    let primary = iter.next().expect("non-empty checked above");
+    // The empty case returned above, so next() is Some — but a
+    // violated invariant is a typed error (C9), never a panic.
+    let Some(primary) = iter.next() else {
+        return Err(OrganelleError::ExecutionFailed(
+            "canonical entity assignment requires at least one candidate".into(),
+        ));
+    };
 
     let canonical_name = primary.canonical_name.clone();
     let canonical_key = normalize_alias_key(&canonical_name);

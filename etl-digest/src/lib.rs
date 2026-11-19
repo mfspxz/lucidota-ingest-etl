@@ -353,10 +353,16 @@ pub fn derive_next_steps(
 /// the bytes as rendered, so callers must not scrub or reformat
 /// after this point (scrub inputs before sealing instead).
 pub fn write_digest(dir: &Path, digest: &RunDigest) -> std::io::Result<()> {
-    std::fs::write(
-        dir.join("digest.json"),
-        serde_json::to_string_pretty(&digest.to_json()).unwrap(),
-    )?;
+    // `digest.to_json()` is a concrete Value, so serialization cannot
+    // fail in practice — but a violated invariant is a typed io error
+    // (C9), never a panic.
+    let json = serde_json::to_string_pretty(&digest.to_json()).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("serialize digest.json: {e}"),
+        )
+    })?;
+    std::fs::write(dir.join("digest.json"), json)?;
     std::fs::write(dir.join("digest.txt"), digest.to_text())?;
     Ok(())
 }

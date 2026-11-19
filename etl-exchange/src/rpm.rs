@@ -64,9 +64,15 @@ fn run_op(op: &serde_json::Value) -> Result<serde_json::Value, String> {
             let (granted, view) =
                 bucket.acquire(n, now).map_err(|e| e.to_string())?;
             let mut v = view_json(&view);
-            v.as_object_mut()
-                .expect("view is an object")
-                .insert("granted".to_string(), serde_json::json!(granted));
+            // view_json always builds a json! object, so the object
+            // arm always matches — but a non-object here is a typed
+            // error (C9), never a panic.
+            match v.as_object_mut() {
+                Some(obj) => {
+                    obj.insert("granted".to_string(), serde_json::json!(granted));
+                }
+                None => return Err("internal: view_json did not return an object".to_string()),
+            }
             Ok(v)
         }
         "peek" => Ok(view_json(&bucket.peek(now))),

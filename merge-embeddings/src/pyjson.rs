@@ -76,8 +76,11 @@ impl JVal {
 
     /// Set a key on an object: replace in place if present (Python dict
     /// keeps the original position), else append at the end.
-    /// Panics if `self` is not an object (callers check first).
-    pub fn set(&mut self, key: &str, val: JVal) {
+    /// Returns `Err` if `self` is not an object (C9: the old code
+    /// panicked; callers check first, so this is unreachable in
+    /// practice — but a violated invariant is a typed error, never a
+    /// panic).
+    pub fn set(&mut self, key: &str, val: JVal) -> Result<(), String> {
         match self {
             JVal::Object(kvs) => {
                 if let Some(slot) = kvs.iter_mut().find(|(k, _)| k == key) {
@@ -85,8 +88,9 @@ impl JVal {
                 } else {
                     kvs.push((key.to_string(), val));
                 }
+                Ok(())
             }
-            _ => panic!("JVal::set on non-object"),
+            _ => Err("JVal::set on non-object".to_string()),
         }
     }
 
@@ -264,7 +268,11 @@ fn write_scalar(v: &JVal, ascii: bool, out: &mut String) {
         JVal::BigInt(raw) => out.push_str(raw),
         JVal::Float(f) => out.push_str(&py_float(*f)),
         JVal::Str(s) => escape_str(s, ascii, out),
-        _ => unreachable!("write_scalar called on a container"),
+        // Containers are delegated to the canonical writer (C9): both
+        // callers dispatch on scalars only, so this arm is unreachable
+        // in practice — but a container here serializes correctly
+        // instead of panicking.
+        _ => write_canonical(v, out),
     }
 }
 
@@ -590,7 +598,15 @@ impl<'a> Parser<'a> {
                                         );
                                     }
                                     let cp = 0x10000 + ((n - 0xD800) << 10) + (lo - 0xDC00);
-                                    out.push(char::from_u32(cp).unwrap());
+                                    // cp is in 0x10000..=0x10FFFF by the
+                                    // surrogate-range checks above, so
+                                    // from_u32 cannot fail — but a
+                                    // violated invariant is a typed
+                                    // error (C9), never a panic.
+                                    let Some(c) = char::from_u32(cp) else {
+                                        return self.err("computed code point out of range");
+                                    };
+                                    out.push(c);
                                 } else {
                                     return self.err(
                                         "lone surrogate in string escape \
@@ -603,7 +619,14 @@ impl<'a> Parser<'a> {
                                      (Python accepts; this port rejects)",
                                 );
                             } else {
-                                out.push(char::from_u32(n).unwrap());
+                                // n is a \uXXXX value outside the
+                                // surrogate range, so from_u32 cannot
+                                // fail — but a violated invariant is a
+                                // typed error (C9), never a panic.
+                                let Some(c) = char::from_u32(n) else {
+                                    return self.err("escape code point out of range");
+                                };
+                                out.push(c);
                             }
                         }
                         _ => return self.err("invalid escape"),
@@ -665,7 +688,12 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
         }
-        let text = std::str::from_utf8(&self.b[start..self.pos]).unwrap();
+        // The scanned bytes are ASCII digits/sign/dot/exponent by
+        // construction, so from_utf8 cannot fail — but a violated
+        // invariant is a typed error (C9), never a panic.
+        let Ok(text) = std::str::from_utf8(&self.b[start..self.pos]) else {
+            return self.err("number bytes are not valid UTF-8");
+        };
         if is_float {
             // Valid JSON number grammar is a subset of Rust's float
             // grammar; overflow yields inf like Python.
@@ -837,9 +865,18 @@ mod tests {
     #[test]
     fn set_replaces_in_place_or_appends() {
         let mut v = parse(br#"{"a": 1, "b": 2}"#).unwrap();
-        v.set("b", JVal::Int(9));
-        v.set("c", JVal::Int(3));
+        v.set("b", JVal::Int(9)).unwrap();
+        v.set("c", JVal::Int(3)).unwrap();
         assert_eq!(to_canonical(&v), r#"{"a":1,"b":9,"c":3}"#);
+    }
+
+    #[test]
+    fn set_on_non_object_is_a_typed_error_not_a_panic() {
+        // C9: the old set() panicked on a non-object.
+        let mut v = parse(b"[1, 2]").unwrap();
+        assert_eq!(v.set("k", JVal::Int(1)).unwrap_err(), "JVal::set on non-object");
+        let mut v = parse(b"42").unwrap();
+        assert!(v.set("k", JVal::Int(1)).is_err());
     }
 
     #[test]

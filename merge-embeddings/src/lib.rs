@@ -263,10 +263,16 @@ fn merge_loop(
                     ));
                 }
             };
-            payload.set("embedding", vec);
-            payload.set("embedding_dim", JVal::Int(dim as i64));
-            payload.set("embedding_model", JVal::Str(model.to_string()));
-            payload.set("embedding_model_version", JVal::Str(model.to_string()));
+            payload.set("embedding", vec).map_err(MergeError::Message)?;
+            payload
+                .set("embedding_dim", JVal::Int(dim as i64))
+                .map_err(MergeError::Message)?;
+            payload
+                .set("embedding_model", JVal::Str(model.to_string()))
+                .map_err(MergeError::Message)?;
+            payload
+                .set("embedding_model_version", JVal::Str(model.to_string()))
+                .map_err(MergeError::Message)?;
             let canon = to_canonical(payload);
             let line_hash = sha256_hex(
                 format!("{prev}\x00{canon}").as_bytes(),
@@ -394,12 +400,15 @@ fn run(args: &Args) -> Result<(), MergeError> {
                 "run-params.json is not a JSON object".to_string(),
             ));
         }
-        rp.set("embeddings_merged_posthoc", JVal::Bool(true));
+        rp.set("embeddings_merged_posthoc", JVal::Bool(true))
+            .map_err(MergeError::Message)?;
         rp.set(
             "embeddings_merge_tool",
             JVal::Str(TOOL_LABEL.to_string()),
-        );
-        rp.set("embedding_model", JVal::Str(model.clone()));
+        )
+        .map_err(MergeError::Message)?;
+        rp.set("embedding_model", JVal::Str(model.clone()))
+            .map_err(MergeError::Message)?;
         fs::write(&rp_path, to_pretty2(&rp))?;
     }
     Ok(())

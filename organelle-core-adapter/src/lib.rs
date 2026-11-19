@@ -286,7 +286,11 @@ impl HostOrganelle for CoreAdapter {
         let data: Vec<Value> = outputs.into_iter().map(|v| v.data).collect();
         match data.len() {
             0 => Ok(Value::Null),
-            1 => Ok(data.into_iter().next().unwrap()),
+            // len == 1, so next() is Some — but a violated invariant is
+            // a typed error (C9), never a panic.
+            1 => Ok(data.into_iter().next().ok_or_else(|| {
+                OrganelleError::failed("single-output unit returned no output")
+            })?),
             _ => Ok(Value::Array(data)),
         }
     }

@@ -328,7 +328,13 @@ fn call_with_retries(
             }
         }
     }
-    unreachable!("loop always returns or errors")
+    // Every iteration returns or continues, so this is reached only if
+    // the loop is ever restructured without a terminal arm — a typed
+    // error (C9), never a panic.
+    Err(EmbedError::transport_after_retries(
+        MAX_ATTEMPTS,
+        "retry loop exhausted without a terminal result".to_string(),
+    ))
 }
 
 /// Probe embedding candidates with a real /v1/embeddings call; the model
@@ -571,6 +577,19 @@ pub fn run_cli(args: Args) -> ExitCode {
     }
 }
 
+/// Pop one batch off the shared worker queue. A poisoned lock (a
+/// worker panicked while holding it) is a typed `Io` error (C9), never
+/// a panic: the caller reports it like any other fatal batch error and
+/// the run fails closed with the `.tmp` checkpoint intact.
+fn take_job<T>(queue: &Mutex<VecDeque<T>>) -> Result<Option<T>, EmbedError> {
+    match queue.lock() {
+        Ok(mut q) => Ok(q.pop_front()),
+        Err(_) => Err(EmbedError::Io(std::io::Error::other(
+            "batch queue lock poisoned: a worker failed while holding it; re-run to resume from the .tmp checkpoint",
+        ))),
+    }
+}
+
 fn run(args: &Args) -> Result<(), EmbedError> {
     let in_path = args.in_path.clone();
     let out_path = args.out_path.clone();
@@ -666,7 +685,17 @@ fn run(args: &Args) -> Result<(), EmbedError> {
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-            let job = queue.lock().unwrap().pop_front();
+            // A poisoned queue lock is a typed error (C9), never a
+            // panic: report it like any other fatal batch error so the
+            // run fails closed with the .tmp checkpoint intact.
+            let job = match take_job(&queue) {
+                Ok(j) => j,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    stop.store(true, Ordering::SeqCst);
+                    return;
+                }
+            };
             let Some((_bi, batch)) = job else { return };
             let result = embedder
                 .embed_texts(&batch)
@@ -827,5 +856,26 @@ mod tests {
     fn error_constructors_keep_status_and_clean_text() {
         let e = EmbedError::http_after_retries(429, 3, "rate limited, retry later".into());
         assert_eq!(e.to_string(), "HTTP 429 after 3 attempts: rate limited, retry later");
+    }
+
+    #[test]
+    fn take_job_reports_a_poisoned_queue_as_a_typed_error() {
+        // C9: poison the mutex (a thread panics while holding the
+        // lock), then take_job must return Err, never panic.
+        let queue: Arc<Mutex<VecDeque<i32>>> = Arc::new(Mutex::new(vec![1, 2].into()));
+        let q2 = Arc::clone(&queue);
+        let h = thread::spawn(move || {
+            let _guard = q2.lock().unwrap();
+            panic!("poison the queue for the test");
+        });
+        assert!(h.join().is_err(), "the poisoning thread must panic");
+        assert!(queue.is_poisoned());
+        let e = take_job(&queue).unwrap_err();
+        assert!(e.to_string().contains("poisoned"), "{e}");
+        // And the happy path still pops in order.
+        let fresh: Mutex<VecDeque<i32>> = Mutex::new(vec![7, 8].into());
+        assert_eq!(take_job(&fresh).unwrap(), Some(7));
+        assert_eq!(take_job(&fresh).unwrap(), Some(8));
+        assert_eq!(take_job(&fresh).unwrap(), None);
     }
 }
