@@ -284,7 +284,7 @@ fn db_summary(db_path: &Path) -> Result<(i64, i64), String> {
 fn fix_for(kind: FindingKind) -> &'static str {
     match kind {
         FindingKind::UnknownKey => {
-            "remove or rename the key; valid keys live in the load/fallback/pipeline sections"
+            "remove or rename the key; valid keys live in the load/fallback/pipeline/sources sections"
         }
         FindingKind::MissingField => "add the missing required field to the config",
         FindingKind::UnresolvedPath => "point the path at an existing file or directory",
@@ -300,6 +300,12 @@ fn fix_for(kind: FindingKind) -> &'static str {
         FindingKind::ParseError => "repair the syntax error at the reported location",
         FindingKind::Unreadable => {
             "check the path exists and has a .toml, .yaml, .yml, or .json extension"
+        }
+        FindingKind::SecretValue => {
+            "remove the secret value; reference credentials by name, never by value"
+        }
+        FindingKind::InvalidKind => {
+            "use a known source kind: directory, file, or http"
         }
     }
 }

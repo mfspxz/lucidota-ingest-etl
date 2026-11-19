@@ -49,6 +49,8 @@
 //! base_backoff_ms = 100
 //! max_backoff_ms = 10000
 //! max_items = 10000
+//! [sources]   # etl-sources::SourcesConfig (lane E7)
+//! manifests = ["sources/corpus-md.yaml"]
 //! ```
 //!
 //! Unknown top-level keys and unknown keys inside a section are
@@ -284,7 +286,14 @@ pub const PIPELINE_REQUIRED: &[&str] = &[
 ];
 
 /// Top-level section names.
-pub const SECTIONS: &[&str] = &["load", "fallback", "pipeline"];
+pub const SECTIONS: &[&str] = &["load", "fallback", "pipeline", "sources"];
+
+/// `[sources]` keys = `SourcesConfig` fields
+/// (`etl-sources/src/lib.rs`, lane E7).
+pub const SOURCES_KEYS: &[&str] = &["manifests"];
+
+/// `[sources]` required keys.
+pub const SOURCES_REQUIRED: &[&str] = &["manifests"];
 
 /// Valid `fail_after_stage` values, from the `PipelineConfig` doc
 /// comment (`etl-pipeline/src/flow.rs`).
@@ -320,6 +329,11 @@ pub enum FindingKind {
     /// The file could not be read, is too large, or has an unknown
     /// extension.
     Unreadable,
+    /// A value shaped like a secret — a credential value where only
+    /// a reference by name belongs (lane E7: manifests).
+    SecretValue,
+    /// A source kind not in the known set (lane E7: manifests).
+    InvalidKind,
 }
 
 impl FindingKind {
@@ -333,6 +347,8 @@ impl FindingKind {
             FindingKind::BadValue => "bad-value",
             FindingKind::ParseError => "parse-error",
             FindingKind::Unreadable => "unreadable",
+            FindingKind::SecretValue => "secret-value",
+            FindingKind::InvalidKind => "invalid-kind",
         }
     }
 }
@@ -543,7 +559,7 @@ fn analyze_text_with_base(
                 FindingKind::ParseError,
                 file,
                 None,
-                "top-level config must be a mapping/table of sections (load, fallback, pipeline)"
+                "top-level config must be a mapping/table of sections (load, fallback, pipeline, sources)"
                     .to_string(),
             ));
             return findings;
@@ -562,7 +578,7 @@ fn analyze_text_with_base(
             findings.push(ctx.unknown_key(
                 key,
                 format!(
-                    "unknown top-level key \"{key}\" (known sections: load, fallback, pipeline)"
+                    "unknown top-level key \"{key}\" (known sections: load, fallback, pipeline, sources)"
                 ),
             ));
         }
@@ -576,6 +592,9 @@ fn analyze_text_with_base(
     }
     if let Some(section) = doc.get("pipeline") {
         check_pipeline(section, &ctx, &mut findings);
+    }
+    if let Some(section) = doc.get("sources") {
+        check_sources(section, &ctx, &mut findings);
     }
     findings
 }
@@ -1001,12 +1020,15 @@ fn check_path_exists(
 
 /// A list of paths; each element must be a string naming an existing
 /// path. `allow_empty_list` false means an empty list is itself a
-/// `BadValue` (mirrors `ConfigError::NoInputs` for input_files).
+/// `BadValue` (mirrors `ConfigError::NoInputs` for input_files);
+/// `what` names one list item in that message ("input file",
+/// "source manifest").
 fn check_path_list(
     obj: &serde_json::Map<String, Value>,
     section: &str,
     key: &str,
     allow_empty_list: bool,
+    what: &str,
     ctx: &Ctx,
     findings: &mut Vec<Finding>,
 ) {
@@ -1025,7 +1047,7 @@ fn check_path_list(
         findings.push(ctx.finding(
             FindingKind::BadValue,
             &dotted(section, key),
-            format!("\"{key}\" must list at least one input file"),
+            format!("\"{key}\" must list at least one {what}"),
         ));
         return;
     }
@@ -1069,8 +1091,8 @@ fn check_load(section: &Value, ctx: &Ctx, findings: &mut Vec<Finding>) {
     // Paths (mirrors LoadConfig::validate: db + inputs must exist;
     // rejected_dir is NOT existence-checked — it is derived/created).
     check_path_exists(obj, "load", "db_path", false, ctx, findings);
-    check_path_list(obj, "load", "input_files", false, ctx, findings);
-    check_path_list(obj, "load", "input_text_files", true, ctx, findings);
+    check_path_list(obj, "load", "input_files", false, "input file", ctx, findings);
+    check_path_list(obj, "load", "input_text_files", true, "input file", ctx, findings);
     if obj.contains_key("manifest_path") {
         check_path_exists(obj, "load", "manifest_path", false, ctx, findings);
     }
@@ -1298,6 +1320,43 @@ fn check_pipeline(section: &Value, ctx: &Ctx, findings: &mut Vec<Finding>) {
                     FAIL_AFTER_STAGES.join(", ")
                 ),
             ));
+        }
+    }
+}
+
+/// `[sources]` (lane E7): the source manifests a run loads. Each
+/// manifest path must exist and be YAML — the manifest's own
+/// contents are validated by `etl-sources`, not here.
+fn check_sources(section: &Value, ctx: &Ctx, findings: &mut Vec<Finding>) {
+    let Some(obj) = check_section_shape(
+        section,
+        "sources",
+        SOURCES_KEYS,
+        SOURCES_REQUIRED,
+        ctx,
+        findings,
+    ) else {
+        return;
+    };
+    check_path_list(obj, "sources", "manifests", false, "source manifest", ctx, findings);
+    if let Some(list) = obj.get("manifests").and_then(|v| v.as_array()) {
+        for (i, item) in list.iter().enumerate() {
+            if let Some(raw) = item.as_str() {
+                let ext = Path::new(raw)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ext != "yaml" && ext != "yml" {
+                    findings.push(ctx.finding(
+                        FindingKind::BadValue,
+                        "sources.manifests",
+                        format!(
+                            "\"manifests[{i}]\" must be a YAML source manifest (.yaml or .yml), got {raw}"
+                        ),
+                    ));
+                }
+            }
         }
     }
 }
@@ -1697,6 +1756,65 @@ mod tests {
         assert_eq!(ConfigFormat::from_extension(Path::new("a")), None);
     }
 
+    // -- [sources] section (lane E7) -----------------------------------
+
+    /// The shipped proof manifest — exists in every checkout.
+    fn proof_manifest() -> String {
+        format!(
+            "{}/../etl-sources/manifests/corpus-md.yaml",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    #[test]
+    fn sources_section_valid_and_checked() {
+        let text = format!(
+            r#"{{"sources": {{"manifests": ["{}"]}}}}"#,
+            proof_manifest()
+        );
+        let findings = analyze_text(&text, ConfigFormat::Json);
+        assert!(findings.is_empty(), "expected zero findings, got: {findings:?}");
+
+        // Unknown key inside the section.
+        let text = format!(
+            r#"{{"sources": {{"manifest": ["{}"]}}}}"#,
+            proof_manifest()
+        );
+        let findings = analyze_text(&text, ConfigFormat::Json);
+        assert!(kinds(&findings).contains(&FindingKind::UnknownKey), "got: {findings:?}");
+        assert!(kinds(&findings).contains(&FindingKind::MissingField), "got: {findings:?}");
+
+        // Unresolved manifest path.
+        let findings = analyze_text(
+            r#"{"sources": {"manifests": ["no-such-manifest.yaml"]}}"#,
+            ConfigFormat::Json,
+        );
+        assert!(
+            kinds(&findings).contains(&FindingKind::UnresolvedPath),
+            "got: {findings:?}"
+        );
+
+        // Empty list: a sources section must list at least one manifest.
+        let findings =
+            analyze_text(r#"{"sources": {"manifests": []}}"#, ConfigFormat::Json);
+        assert!(kinds(&findings).contains(&FindingKind::BadValue), "got: {findings:?}");
+
+        // Non-YAML manifest path.
+        let findings = analyze_text(
+            &format!(
+                r#"{{"sources": {{"manifests": ["{}"]}}}}"#,
+                existing_file()
+            ),
+            ConfigFormat::Json,
+        );
+        assert!(kinds(&findings).contains(&FindingKind::BadValue), "got: {findings:?}");
+
+        // Manifests must be a list.
+        let findings =
+            analyze_text(r#"{"sources": {"manifests": "x.yaml"}}"#, ConfigFormat::Json);
+        assert!(kinds(&findings).contains(&FindingKind::BadValue), "got: {findings:?}");
+    }
+
     // -- Drift tests: the lint's key tables must match the structs'
     // -- fields in source. If a struct gains/loses/renames a field,
     // -- this fails loudly instead of the lint silently disagreeing
@@ -1754,6 +1872,12 @@ mod tests {
             struct_fields(pipe_src, "PipelineConfig"),
             table_set(PIPELINE_KEYS),
             "PIPELINE_KEYS drifted from PipelineConfig"
+        );
+        let sources_src = include_str!("../../etl-sources/src/lib.rs");
+        assert_eq!(
+            struct_fields(sources_src, "SourcesConfig"),
+            table_set(SOURCES_KEYS),
+            "SOURCES_KEYS drifted from SourcesConfig"
         );
     }
 

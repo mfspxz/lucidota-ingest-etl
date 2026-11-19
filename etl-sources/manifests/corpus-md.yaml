@@ -1,0 +1,26 @@
+# Proof source (CHIMNEY 10/10 lane E7): the pipeline's corpus source,
+# converted from its hardcoded definition to a manifest.
+#
+# The hardcoded definition this replaces: the u1 SourceDiscovery
+# ScanConfig built in code in etl-custody (run_custody) from
+# PipelineConfig — root + include_extensions + exclude_dirs +
+# max_depth, passed as JSON to the discovery unit. Same fields, same
+# semantics (u1 walk: sorted, symlinks skipped, exact extension
+# match, files at depth <= max_depth), now declarative.
+#
+# Location is relative to this file: ../../corpus-inputs is the
+# in-tree sample corpus (hypertimeline-sample.jsonl).
+version: 1
+name: corpus-inputs
+kind: directory
+location: ../../corpus-inputs
+schedule: once
+options:
+  include_extensions: [jsonl]
+  exclude_dirs: []
+  max_depth: 8
+output:
+  dataset: chimney-corpus
+  contract:
+    name: file
+    version: 1.0.0
