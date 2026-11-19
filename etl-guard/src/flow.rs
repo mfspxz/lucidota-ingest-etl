@@ -40,9 +40,9 @@ use thiserror::Error;
 /// not errors (see `CheckStatus::Failed`).
 #[derive(Debug, Error)]
 pub enum GuardError {
-    #[error("CWD mismatch: the pipeline must run with CWD = run dir {expected}, current CWD is {actual}")]
+    #[error("CWD mismatch: the pipeline must run with CWD = run dir {expected}, current CWD is {actual} Fix: cd to the run dir shown as expected, then re-run the guard from there")]
     CwdMismatch { expected: String, actual: String },
-    #[error("organelle error in {unit}: {detail}")]
+    #[error("organelle error in {unit}: {detail} Fix: re-run the guard; if the unit keeps failing, check the unit inputs under the run dir")]
     Organelle {
         unit: &'static str,
         /// Debug-formatted at construction: OrganelleError does not
@@ -50,18 +50,35 @@ pub enum GuardError {
         /// as a #[source].
         detail: String,
     },
-    #[error("host call failed (sc.{op}): {detail}")]
+    #[error("host call failed (sc.{op}): {detail} Fix: check the host call inputs in the run dir, then re-run the guard")]
     HostCall { op: &'static str, detail: String },
-    #[error("live DB missing for backup (WO-140 would create an empty one and back up nothing): {0}")]
+    #[error("live DB missing for backup (WO-140 would create an empty one and back up nothing): {0} Fix: run the pipeline stages first so the live DB exists at <run_dir>/live-<manifest_hash>.sqlite, then re-run the guard")]
     LiveDbMissing(String),
-    #[error("backup file missing after WO-140 reported success: {0}")]
+    #[error("backup file missing after WO-140 reported success: {0} Fix: re-run the guard; if WO-140 keeps reporting success without a file, check the run dir permissions")]
     BackupMissing(String),
-    #[error("malformed unit output ({unit}): {detail}")]
+    #[error("malformed unit output ({unit}): {detail} Fix: re-run the guard; if the unit keeps emitting malformed output, check the unit inputs under the run dir")]
     MalformedOutput { unit: &'static str, detail: String },
-    #[error("io error: {0}")]
+    #[error("io error: {0} Fix: check the file path exists and is readable, then re-run the guard")]
     Io(String),
-    #[error("json error: {0}")]
+    #[error("json error: {0} Fix: fix the malformed JSON in the guard input file, then re-run the guard")]
     Json(String),
+}
+
+impl GuardError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            GuardError::CwdMismatch { .. } => "cd to the run dir shown as expected, then re-run the guard from there",
+            GuardError::Organelle { .. } => "re-run the guard; if the unit keeps failing, check the unit inputs under the run dir",
+            GuardError::HostCall { .. } => "check the host call inputs in the run dir, then re-run the guard",
+            GuardError::LiveDbMissing(_) => "run the pipeline stages first so the live DB exists at <run_dir>/live-<manifest_hash>.sqlite, then re-run the guard",
+            GuardError::BackupMissing(_) => "re-run the guard; if WO-140 keeps reporting success without a file, check the run dir permissions",
+            GuardError::MalformedOutput { .. } => "re-run the guard; if the unit keeps emitting malformed output, check the unit inputs under the run dir",
+            GuardError::Io(_) => "check the file path exists and is readable, then re-run the guard",
+            GuardError::Json(_) => "fix the malformed JSON in the guard input file, then re-run the guard",
+        })
+    }
 }
 
 fn org_err(unit: &'static str, e: OrganelleError) -> GuardError {
@@ -926,5 +943,42 @@ mod tests {
         assert!(backup_db_path(&run_dir, &batch).exists());
         drop(_guard);
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_guard_errors() -> Vec<GuardError> {
+        vec![
+            GuardError::CwdMismatch {
+                expected: "/run".to_string(),
+                actual: "/elsewhere".to_string(),
+            },
+            GuardError::Organelle { unit: "u1", detail: "boom".to_string() },
+            GuardError::HostCall { op: "sign", detail: "boom".to_string() },
+            GuardError::LiveDbMissing("/run/live-x.sqlite".to_string()),
+            GuardError::BackupMissing("/run/backup.sqlite".to_string()),
+            GuardError::MalformedOutput { unit: "u1", detail: "boom".to_string() },
+            GuardError::Io("io boom".to_string()),
+            GuardError::Json("json boom".to_string()),
+        ]
+    }
+
+    #[test]
+    fn guard_error_suggestion_present() {
+        for e in all_guard_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn guard_error_display_has_fix() {
+        for e in all_guard_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

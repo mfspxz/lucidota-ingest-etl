@@ -52,10 +52,21 @@ pub struct AvailabilitySummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Error)]
 pub enum LogError {
-    #[error("io error: {0}")]
+    #[error("io error: {0} Fix: check the availability log path's parent directory exists and is writable, then re-run")]
     Io(String),
-    #[error("malformed line {line}: {detail}")]
+    #[error("malformed line {line}: {detail} Fix: fix or delete the malformed line in the availability log file, then re-run")]
     MalformedLine { line: usize, detail: String },
+}
+
+impl LogError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            LogError::Io(_) => "check the availability log path's parent directory exists and is writable, then re-run",
+            LogError::MalformedLine { .. } => "fix or delete the malformed line in the availability log file, then re-run",
+        })
+    }
 }
 
 impl From<std::io::Error> for LogError {
@@ -384,5 +395,33 @@ mod tests {
         let arr = out[0].data.as_array().unwrap();
         assert_eq!(arr.len(), 1);
         let _ = fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_log_errors() -> Vec<LogError> {
+        vec![
+            LogError::Io("io boom".to_string()),
+            LogError::MalformedLine { line: 3, detail: "boom".to_string() },
+        ]
+    }
+
+    #[test]
+    fn log_error_suggestion_present() {
+        for e in all_log_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn log_error_display_has_fix() {
+        for e in all_log_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

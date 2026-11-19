@@ -50,17 +50,33 @@ impl fmt::Display for JsonLimitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             JsonLimitError::TooLarge { bytes, max } => {
-                write!(f, "JSON input too large: {bytes} bytes exceeds limit of {max}")
+                write!(f, "JSON input too large: {bytes} bytes exceeds limit of {max}")?
             }
             JsonLimitError::TooDeep { depth, max } => {
-                write!(f, "JSON input too deeply nested: depth {depth} exceeds limit of {max}")
+                write!(f, "JSON input too deeply nested: depth {depth} exceeds limit of {max}")?
             }
-            JsonLimitError::InvalidJson(detail) => write!(f, "invalid JSON: {detail}"),
+            JsonLimitError::InvalidJson(detail) => write!(f, "invalid JSON: {detail}")?,
         }
+        if let Some(s) = self.suggestion() {
+            write!(f, " Fix: {s}")?;
+        }
+        Ok(())
     }
 }
 
 impl std::error::Error for JsonLimitError {}
+
+impl JsonLimitError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            JsonLimitError::TooLarge { .. } => "split the JSON input into chunks under 1048576 bytes",
+            JsonLimitError::TooDeep { .. } => "flatten the JSON input to under 64 levels of nesting",
+            JsonLimitError::InvalidJson(_) => "fix the malformed JSON at the reported position, then re-run",
+        })
+    }
+}
 
 /// Maximum container-nesting depth of raw JSON text, counted by a
 /// string-aware pre-scan: brackets inside strings (and escaped quotes)
@@ -239,5 +255,34 @@ mod tests {
             check_value_depth(&over),
             Err(JsonLimitError::TooDeep { depth: 100, .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_json_limit_errors() -> Vec<JsonLimitError> {
+        vec![
+            JsonLimitError::TooLarge { bytes: 2, max: 1 },
+            JsonLimitError::TooDeep { depth: 65, max: MAX_JSON_DEPTH },
+            JsonLimitError::InvalidJson("bad json".to_string()),
+        ]
+    }
+
+    #[test]
+    fn json_limit_error_suggestion_present() {
+        for e in all_json_limit_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn json_limit_error_display_has_fix() {
+        for e in all_json_limit_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

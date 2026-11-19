@@ -44,17 +44,17 @@ pub const DEFAULT_MAX_LINE_BYTES: u64 = DEFAULT_MAX_PROVIDER_BYTES;
 pub enum BoundedReadError {
     /// The read exceeded its byte cap. `what` names the thing read
     /// (path, URL label, or stream); `limit` is the cap in bytes.
-    #[error("{what} exceeds the {limit}-byte bounded-read limit")]
+    #[error("{what} exceeds the {limit}-byte bounded-read limit Fix: raise the cap (--max-provider-bytes, or NV_EMBED_MAX_RESPONSE_BYTES / FB_EMBED_MAX_RESPONSE_BYTES / CF_EMBED_MAX_RESPONSE_BYTES; default 67108864) or split the input into smaller reads")]
     TooLarge { what: String, limit: u64 },
     /// An underlying I/O failure while reading `what`.
-    #[error("io error reading {what}: {source}")]
+    #[error("io error reading {what}: {source} Fix: check the file path exists and is readable, then re-run")]
     Io {
         what: String,
         #[source]
         source: io::Error,
     },
     /// The bytes read were not valid UTF-8 where a `String` was required.
-    #[error("invalid UTF-8 in {what}: {source}")]
+    #[error("invalid UTF-8 in {what}: {source} Fix: re-encode the input as UTF-8, or re-run the step that produced it")]
     InvalidUtf8 {
         what: String,
         #[source]
@@ -69,6 +69,16 @@ impl BoundedReadError {
     /// `TooLarge` — a retry would fetch the same oversized output.
     pub fn is_too_large(&self) -> bool {
         matches!(self, BoundedReadError::TooLarge { .. })
+    }
+
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            BoundedReadError::TooLarge { .. } => "raise the cap (--max-provider-bytes, or NV_EMBED_MAX_RESPONSE_BYTES / FB_EMBED_MAX_RESPONSE_BYTES / CF_EMBED_MAX_RESPONSE_BYTES; default 67108864) or split the input into smaller reads",
+            BoundedReadError::Io { .. } => "check the file path exists and is readable, then re-run",
+            BoundedReadError::InvalidUtf8 { .. } => "re-encode the input as UTF-8, or re-run the step that produced it",
+        })
     }
 }
 
@@ -480,5 +490,40 @@ mod tests {
         let out = capture_output_bounded(&mut cmd, 1024, "failing child").unwrap();
         assert_eq!(out.status.code(), Some(3));
         assert_eq!(out.stderr, b"boom\n");
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_bounded_read_errors() -> Vec<BoundedReadError> {
+        vec![
+            BoundedReadError::TooLarge { what: "out.jsonl".to_string(), limit: 1024 },
+            BoundedReadError::Io {
+                what: "out.jsonl".to_string(),
+                source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+            },
+            BoundedReadError::InvalidUtf8 {
+                what: "out.jsonl".to_string(),
+                source: String::from_utf8(vec![0xff]).unwrap_err(),
+            },
+        ]
+    }
+
+    #[test]
+    fn bounded_read_error_suggestion_present() {
+        for e in all_bounded_read_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn bounded_read_error_display_has_fix() {
+        for e in all_bounded_read_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

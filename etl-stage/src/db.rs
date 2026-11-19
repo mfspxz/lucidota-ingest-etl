@@ -66,14 +66,27 @@ static DB_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Error)]
 pub enum DbError {
-    #[error("refusing to open the canonical DB (working copy only): {0}")]
+    #[error("refusing to open the canonical DB (working copy only): {0} Fix: copy the canonical DB to a working path outside ~/drive-archive-embed/extracted/drive-run/ and pass that --db path")]
     CanonicalDb(String),
-    #[error("db path does not exist: {0}")]
+    #[error("db path does not exist: {0} Fix: create the DB file first, or pass an existing --db path")]
     MissingDb(String),
-    #[error("sqlite error: {0}")]
+    #[error("sqlite error: {0} Fix: check the --db path is a valid SQLite file with the stage schema; re-run ensure_schema on a fresh copy")]
     Sqlite(String),
-    #[error("io error: {0}")]
+    #[error("io error: {0} Fix: check the file path exists and is readable, then re-run")]
     Io(String),
+}
+
+impl DbError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            DbError::CanonicalDb(_) => "copy the canonical DB to a working path outside ~/drive-archive-embed/extracted/drive-run/ and pass that --db path",
+            DbError::MissingDb(_) => "create the DB file first, or pass an existing --db path",
+            DbError::Sqlite(_) => "check the --db path is a valid SQLite file with the stage schema; re-run ensure_schema on a fresh copy",
+            DbError::Io(_) => "check the file path exists and is readable, then re-run",
+        })
+    }
 }
 
 fn sql_err(e: rusqlite::Error) -> DbError {
@@ -679,5 +692,35 @@ mod tests {
         assert_eq!(fcount, 0);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_db_errors() -> Vec<DbError> {
+        vec![
+            DbError::CanonicalDb("/home/x/drive-archive-embed/extracted/drive-run/state.sqlite".to_string()),
+            DbError::MissingDb("/no/db.sqlite".to_string()),
+            DbError::Sqlite("sqlite boom".to_string()),
+            DbError::Io("io boom".to_string()),
+        ]
+    }
+
+    #[test]
+    fn db_error_suggestion_present() {
+        for e in all_db_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn db_error_display_has_fix() {
+        for e in all_db_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

@@ -154,14 +154,27 @@ pub struct Registry {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RegistryError {
-    #[error("registry io error: {0}")]
+    #[error("registry io error: {0} Fix: check the registry.json path exists and is readable, then re-run")]
     Io(#[from] std::io::Error),
-    #[error("registry json error: {0}")]
+    #[error("registry json error: {0} Fix: fix the JSON in registry.json, or delete it to start from an empty registry")]
     Json(#[from] serde_json::Error),
-    #[error("registry seal mismatch: expected {expected}, computed {computed}")]
+    #[error("registry seal mismatch: expected {expected}, computed {computed} Fix: re-seal the registry (regenerate registry.json.sha256 with sha256sum) or restore registry.json from backup")]
     SealMismatch { expected: String, computed: String },
-    #[error("registry seal sidecar missing: {0}")]
+    #[error("registry seal sidecar missing: {0} Fix: generate the seal sidecar with: sha256sum registry.json > registry.json.sha256")]
     SealMissing(String),
+}
+
+impl RegistryError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            RegistryError::Io(_) => "check the registry.json path exists and is readable, then re-run",
+            RegistryError::Json(_) => "fix the JSON in registry.json, or delete it to start from an empty registry",
+            RegistryError::SealMismatch { .. } => "re-seal the registry (regenerate registry.json.sha256 with sha256sum) or restore registry.json from backup",
+            RegistryError::SealMissing(_) => "generate the seal sidecar with: sha256sum registry.json > registry.json.sha256",
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -581,5 +594,39 @@ mod tests {
             .and_then(|v| v.as_array())
             .unwrap();
         assert!(!feasible.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_registry_errors() -> Vec<RegistryError> {
+        let json_err = serde_json::from_str::<serde_json::Value>("{bad").unwrap_err();
+        vec![
+            RegistryError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")),
+            RegistryError::Json(json_err),
+            RegistryError::SealMismatch {
+                expected: "aaa".to_string(),
+                computed: "bbb".to_string(),
+            },
+            RegistryError::SealMissing("/x/registry.json.sha256".to_string()),
+        ]
+    }
+
+    #[test]
+    fn registry_error_suggestion_present() {
+        for e in all_registry_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn registry_error_display_has_fix() {
+        for e in all_registry_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

@@ -247,16 +247,32 @@ pub enum BudgetError {
 impl std::fmt::Display for BudgetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BudgetError::Io(s) => write!(f, "budget io error: {}", s),
-            BudgetError::Corrupt(s) => write!(f, "budget corrupt: {}", s),
+            BudgetError::Io(s) => write!(f, "budget io error: {}", s)?,
+            BudgetError::Corrupt(s) => write!(f, "budget corrupt: {}", s)?,
             BudgetError::Exhausted { used, estimate } => {
-                write!(f, "budget exhausted: {}/{}", used, estimate)
+                write!(f, "budget exhausted: {}/{}", used, estimate)?
             }
         }
+        if let Some(s) = self.suggestion() {
+            write!(f, " Fix: {s}")?;
+        }
+        Ok(())
     }
 }
 
 impl std::error::Error for BudgetError {}
+
+impl BudgetError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            BudgetError::Io(_) => "check the budget state file path exists and is writable, then re-run",
+            BudgetError::Corrupt(_) => "delete the corrupt budget state file to reset the lane budget, then re-run",
+            BudgetError::Exhausted { .. } => "raise the lane estimate, or wait for the next lane window before embedding more",
+        })
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BudgetFile {
@@ -1054,5 +1070,34 @@ mod tests {
         let out = o.execute(&[input]).unwrap();
         assert_eq!(out[0].data["neuron_seed"], 2000);
         assert_eq!(out[0].data["provider"], "Cloudflare");
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_budget_errors() -> Vec<BudgetError> {
+        vec![
+            BudgetError::Io("io boom".to_string()),
+            BudgetError::Corrupt("corrupt".to_string()),
+            BudgetError::Exhausted { used: 10, estimate: 5 },
+        ]
+    }
+
+    #[test]
+    fn budget_error_suggestion_present() {
+        for e in all_budget_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn budget_error_display_has_fix() {
+        for e in all_budget_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

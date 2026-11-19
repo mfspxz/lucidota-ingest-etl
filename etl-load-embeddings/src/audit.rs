@@ -448,10 +448,21 @@ pub struct DedupAuditReport {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReportError {
-    #[error("io error: {0}")]
+    #[error("io error: {0} Fix: check the report path's parent directory exists and is writable, then re-run")]
     Io(String),
-    #[error("serialization error: {0}")]
+    #[error("serialization error: {0} Fix: check the report file is valid JSON, or delete it and re-run to regenerate the report")]
     Serde(String),
+}
+
+impl ReportError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            ReportError::Io(_) => "check the report path's parent directory exists and is writable, then re-run",
+            ReportError::Serde(_) => "check the report file is valid JSON, or delete it and re-run to regenerate the report",
+        })
+    }
 }
 
 /// Write the dedup audit report; returns the sha256 of the written file.
@@ -829,5 +840,33 @@ mod tests {
         };
         d.recompute_matches();
         assert!(d.matches);
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_report_errors() -> Vec<ReportError> {
+        vec![
+            ReportError::Io("io boom".to_string()),
+            ReportError::Serde("serde boom".to_string()),
+        ]
+    }
+
+    #[test]
+    fn report_error_suggestion_present() {
+        for e in all_report_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn report_error_display_has_fix() {
+        for e in all_report_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

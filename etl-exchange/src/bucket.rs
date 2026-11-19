@@ -33,11 +33,24 @@ pub struct BucketError {
 
 impl std::fmt::Display for BucketError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.message)
+        write!(f, "{}", self.message)?;
+        if let Some(s) = self.suggestion() {
+            write!(f, " Fix: {s}")?;
+        }
+        Ok(())
     }
 }
 
 impl std::error::Error for BucketError {}
+
+impl BucketError {
+    /// Concrete next action for the user (B3). The message is an
+    /// opaque io/json detail, so one suggestion covers all instances;
+    /// it is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some("check the bucket state file path exists and is writable, then re-run")
+    }
+}
 
 impl From<std::io::Error> for BucketError {
     fn from(e: std::io::Error) -> Self {
@@ -459,5 +472,24 @@ mod tests {
         assert_eq!(v["granted"], true);
         assert_eq!(v["rpm_limit"], 39);
         b.reset_for_tests();
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    #[test]
+    fn bucket_error_suggestion_present() {
+        let e = BucketError { message: "boom".to_string() };
+        assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+    }
+
+    #[test]
+    fn bucket_error_display_has_fix() {
+        let e = BucketError { message: "boom".to_string() };
+        let shown = e.to_string();
+        assert!(shown.contains("Fix: "), "{shown}");
+        assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
     }
 }

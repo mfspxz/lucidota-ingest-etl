@@ -46,7 +46,7 @@ use thiserror::Error;
 /// not errors (see `SuiteStatus::Failed`).
 #[derive(Debug, Error)]
 pub enum HarnessError {
-    #[error("organelle error in {unit}: {detail}")]
+    #[error("organelle error in {unit}: {detail} Fix: re-run the harness; if the unit keeps failing, check the unit inputs under the run dir")]
     Organelle {
         unit: &'static str,
         /// Debug-formatted at construction: OrganelleError does not
@@ -54,10 +54,22 @@ pub enum HarnessError {
         /// as a #[source].
         detail: String,
     },
-    #[error("malformed unit output ({unit}): {detail}")]
+    #[error("malformed unit output ({unit}): {detail} Fix: re-run the harness; if the unit keeps emitting malformed output, check the unit inputs under the run dir")]
     MalformedOutput { unit: &'static str, detail: String },
-    #[error("json error: {0}")]
+    #[error("json error: {0} Fix: fix the malformed JSON in the harness input file, then re-run the harness")]
     Json(String),
+}
+
+impl HarnessError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            HarnessError::Organelle { .. } => "re-run the harness; if the unit keeps failing, check the unit inputs under the run dir",
+            HarnessError::MalformedOutput { .. } => "re-run the harness; if the unit keeps emitting malformed output, check the unit inputs under the run dir",
+            HarnessError::Json(_) => "fix the malformed JSON in the harness input file, then re-run the harness",
+        })
+    }
 }
 
 fn org_err(unit: &'static str, e: OrganelleError) -> HarnessError {
@@ -768,5 +780,34 @@ mod tests {
         let config = test_config();
         let run = run_harness(&host, &config, &organelle_core_adapter::read_context()).expect("harness runs");
         assert_eq!(run.suites.len(), 17);
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_harness_errors() -> Vec<HarnessError> {
+        vec![
+            HarnessError::Organelle { unit: "u1", detail: "boom".to_string() },
+            HarnessError::MalformedOutput { unit: "u1", detail: "boom".to_string() },
+            HarnessError::Json("json boom".to_string()),
+        ]
+    }
+
+    #[test]
+    fn harness_error_suggestion_present() {
+        for e in all_harness_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn harness_error_display_has_fix() {
+        for e in all_harness_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

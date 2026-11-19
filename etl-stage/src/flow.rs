@@ -63,7 +63,7 @@ use thiserror::Error;
 /// Hard errors: abort the run (rolling the transaction back when open).
 #[derive(Debug, Error)]
 pub enum StageError {
-    #[error("organelle error in {unit}: {detail}")]
+    #[error("organelle error in {unit}: {detail} Fix: re-run the stage; if the unit keeps failing, check the unit inputs under the run dir")]
     Organelle {
         unit: &'static str,
         /// Debug-formatted at construction: OrganelleError does not
@@ -73,20 +73,41 @@ pub enum StageError {
     },
     #[error("db error: {0}")]
     Db(#[from] DbError),
-    #[error("krx-etl check failed: {0}")]
+    #[error("krx-etl check failed: {0} Fix: fix the failing krx-etl check input (chunk ids, model, dims), then re-run the stage")]
     CheckFailed(String),
-    #[error("index consistency check failed (transaction rolled back): {0}")]
+    #[error("index consistency check failed (transaction rolled back): {0} Fix: re-run the stage; the transaction was rolled back, so no partial rows were written")]
     ConsistencyFailed(String),
-    #[error("duplicate chunk_id in stage input: {0}")]
+    #[error("duplicate chunk_id in stage input: {0} Fix: remove the duplicate chunk_id from the stage input, or re-run custody/parse to regenerate chunk ids, then re-run")]
     DuplicateChunkId(String),
-    #[error("resource limit: {items} items exceed max_items {max}")]
+    #[error("resource limit: {items} items exceed max_items {max} Fix: raise max_items in the stage config, or split the input into smaller runs")]
     OverLimit { items: usize, max: usize },
-    #[error("health gate: {0}")]
+    #[error("health gate: {0} Fix: fix the health-gate failure named in the detail, then re-run the stage")]
     Health(String),
-    #[error("mapper error: {0}")]
+    #[error("mapper error: {0} Fix: fix the mapper input (embedding shape, chunk text), then re-run the stage")]
     Mapper(String),
-    #[error("json error: {0}")]
+    #[error("json error: {0} Fix: fix the malformed JSON in the stage input file, then re-run the stage")]
     Json(String),
+}
+
+impl StageError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one. `Db` delegates to the inner [`DbError::suggestion`] — its
+    /// Display already carries the inner `Fix: ...`, so no second Fix
+    /// line is appended here. All other variants append the same text
+    /// to Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            StageError::Organelle { .. } => "re-run the stage; if the unit keeps failing, check the unit inputs under the run dir",
+            StageError::CheckFailed(_) => "fix the failing krx-etl check input (chunk ids, model, dims), then re-run the stage",
+            StageError::ConsistencyFailed(_) => "re-run the stage; the transaction was rolled back, so no partial rows were written",
+            StageError::DuplicateChunkId(_) => "remove the duplicate chunk_id from the stage input, or re-run custody/parse to regenerate chunk ids, then re-run",
+            StageError::OverLimit { .. } => "raise max_items in the stage config, or split the input into smaller runs",
+            StageError::Health(_) => "fix the health-gate failure named in the detail, then re-run the stage",
+            StageError::Mapper(_) => "fix the mapper input (embedding shape, chunk text), then re-run the stage",
+            StageError::Json(_) => "fix the malformed JSON in the stage input file, then re-run the stage",
+            StageError::Db(e) => return e.suggestion(),
+        })
+    }
 }
 
 fn org_err(unit: &'static str, e: OrganelleError) -> StageError {
@@ -1052,5 +1073,40 @@ mod tests {
         assert_eq!(map_before, map_after, "fts_source_rows count unchanged");
         assert_eq!(probe, probe_after, "probe rows (dims + source_hash) unchanged");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_stage_errors() -> Vec<StageError> {
+        vec![
+            StageError::Organelle { unit: "u1", detail: "boom".to_string() },
+            StageError::Db(DbError::Io("io boom".to_string())),
+            StageError::CheckFailed("check boom".to_string()),
+            StageError::ConsistencyFailed("consistency boom".to_string()),
+            StageError::DuplicateChunkId("chunk-1".to_string()),
+            StageError::OverLimit { items: 11, max: 10 },
+            StageError::Health("health boom".to_string()),
+            StageError::Mapper("mapper boom".to_string()),
+            StageError::Json("json boom".to_string()),
+        ]
+    }
+
+    #[test]
+    fn stage_error_suggestion_present() {
+        for e in all_stage_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn stage_error_display_has_fix() {
+        for e in all_stage_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

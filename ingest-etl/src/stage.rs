@@ -65,8 +65,18 @@ pub fn hash_records(records: &[Record]) -> String {
 
 #[derive(Debug, Error)]
 pub enum StageError {
-    #[error("stage '{0}' failed: {1}")]
+    #[error("stage '{0}' failed: {1} Fix: fix the stage failure named in the detail, then re-run the pipeline")]
     Failed(String, String),
+}
+
+impl StageError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            StageError::Failed(_, _) => "fix the stage failure named in the detail, then re-run the pipeline",
+        })
+    }
 }
 
 /// A deterministic pipeline stage.
@@ -79,4 +89,23 @@ pub trait Stage {
         Vec::new()
     }
     fn run(&self, input: &[Record]) -> Result<StageOutput, StageError>;
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    #[test]
+    fn stage_error_suggestion_present() {
+        let e = StageError::Failed("s1".to_string(), "boom".to_string());
+        assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+    }
+
+    #[test]
+    fn stage_error_display_has_fix() {
+        let e = StageError::Failed("s1".to_string(), "boom".to_string());
+        let shown = e.to_string();
+        assert!(shown.contains("Fix: "), "{shown}");
+        assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+    }
 }

@@ -16,16 +16,28 @@ use crate::stage::{hash_records, Record, Stage, StageKind};
 
 #[derive(Debug, Error)]
 pub enum PipelineError {
-    #[error("stage '{stage}' failed: {detail}")]
+    #[error("stage '{stage}' failed: {detail} Fix: fix the failing stage's error (named in the detail), then re-run the pipeline")]
     StageFailed { stage: String, detail: String },
-    #[error("check '{check}' failed on stage '{stage}': {detail}")]
+    #[error("check '{check}' failed on stage '{stage}': {detail} Fix: fix the input records or the check definition for the named stage, then re-run the pipeline")]
     CheckFailed {
         stage: String,
         check: String,
         detail: String,
     },
-    #[error("stage ordering violated: {0}")]
+    #[error("stage ordering violated: {0} Fix: build the pipeline with an Extract stage first and a Load stage last (Pipeline::add in order)")]
     Ordering(String),
+}
+
+impl PipelineError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            PipelineError::StageFailed { .. } => "fix the failing stage's error (named in the detail), then re-run the pipeline",
+            PipelineError::CheckFailed { .. } => "fix the input records or the check definition for the named stage, then re-run the pipeline",
+            PipelineError::Ordering(_) => "build the pipeline with an Extract stage first and a Load stage last (Pipeline::add in order)",
+        })
+    }
 }
 
 /// An ordered Extract -> Transform* -> Load pipeline.
@@ -111,5 +123,38 @@ impl Pipeline {
         }
 
         Ok(RunManifest::seal(&self.run_id, receipts))
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_pipeline_errors() -> Vec<PipelineError> {
+        vec![
+            PipelineError::StageFailed { stage: "s1".to_string(), detail: "boom".to_string() },
+            PipelineError::CheckFailed {
+                stage: "s1".to_string(),
+                check: "c1".to_string(),
+                detail: "boom".to_string(),
+            },
+            PipelineError::Ordering("no stages".to_string()),
+        ]
+    }
+
+    #[test]
+    fn pipeline_error_suggestion_present() {
+        for e in all_pipeline_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn pipeline_error_display_has_fix() {
+        for e in all_pipeline_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }
