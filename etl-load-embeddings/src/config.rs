@@ -230,7 +230,7 @@ pub enum LoadError {
     Dedup(String),
     #[error("audit error: {0} Fix: check the report path is writable, then re-run the loader")]
     Audit(String),
-    #[error("schema contract error: {0}")]
+    #[error("schema contract error: {0} Fix: inspect the rejected row against etl-schema/contracts/embedding-v1.yaml; fix the producer field, or add it as optional and bump the contract version")]
     Contract(String),
     #[error("bounded read: {0}")]
     BoundedRead(#[from] BoundedReadError),
@@ -254,6 +254,7 @@ impl LoadError {
             LoadError::Provenance(_) => "fix the provenance mismatch (per-row model or model file), then re-run the loader",
             LoadError::Dedup(_) => "fix the dedup error (unknown model or DB fault), then re-run the loader",
             LoadError::Audit(_) => "check the report path is writable, then re-run the loader",
+            LoadError::Contract(_) => "inspect the rejected row against etl-schema/contracts/embedding-v1.yaml; fix the producer field, or add it as optional and bump the contract version",
             LoadError::Other(_) => "fix the reported fault, then re-run the loader",
             LoadError::BoundedRead(e) => return e.suggestion(),
         })
@@ -797,6 +798,7 @@ mod suggestion_tests {
             LoadError::Provenance("bad provenance".to_string()),
             LoadError::Dedup("bad dedup".to_string()),
             LoadError::Audit("bad audit".to_string()),
+            LoadError::Contract("unknown field foo".to_string()),
             LoadError::BoundedRead(BoundedReadError::TooLarge {
                 what: "out.jsonl".to_string(),
                 limit: 1,
