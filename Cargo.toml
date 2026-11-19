@@ -26,6 +26,7 @@ members = [
     "chimney",
     "etl-lint",
     "etl-schema",
+    "etl-sources",
     "etl-monitor",
     "etl-digest",
     "etl-arrow",

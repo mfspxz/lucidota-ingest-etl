@@ -1,0 +1,23 @@
+[package]
+name = "etl-sources"
+version = "0.1.0"
+edition = "2021"
+
+# Manifest-only TINSEL sources (CHIMNEY 10/10 lane E7 — the Airbyte
+# steal, R1 §5 steal #8): a source is a declarative YAML manifest and
+# the engine is shared. Per-source code is forbidden: a new source is
+# added by writing YAML only. Auth is referenced BY NAME, never by
+# value; a secret-shaped value anywhere in a manifest fails validation.
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+reqwest = { workspace = true }
+etl-lint = { path = "../etl-lint" }
+etl-scrub = { path = "../etl-scrub" }
+etl-schema = { path = "../etl-schema" }
+etl-bounded-io = { path = "../etl-bounded-io" }
