@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+/// In-repo bomb-defence floor: explicit JSON depth + byte limits
+/// every stage's parse path enforces (CHIMNEY 10/10 Wave C, item C4).
+pub mod limits;
+
 /// Ternary epistemic state (D2): every claim is proven, claimed, or
 /// unknown — never binary, never guessed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

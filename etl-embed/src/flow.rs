@@ -3,9 +3,11 @@
 //!
 //! Flow per chunk:
 //! `provider.embed_batch → mapper (D21 vector_id) → u2 identity → u3
-//! validation → u5 FTS gate → u6 vector-adapter gate → outcome`.
-//! u1/u4/u8 are NOT in this path (see `adapters`); u7 is owned by
-//! etl-stage (it needs post-write index sets).
+//! validation → u5 FTS gate → local shape check → outcome`.
+//! u1 is adapted but NOT in this path (fake vectors — see `adapters`);
+//! u4/u6/u8 were REMOVED from the production surface (C3, 2026-11-19:
+//! simulated retry / simulated sqlite-vec check / simulated eval);
+//! u7 is owned by etl-stage (it needs post-write index sets).
 //!
 //! Accounting identity (run level):
 //! `chunks_in = embedded + quarantined + rejected + failed_retryable`.
@@ -438,9 +440,9 @@ fn embed_with_retries(
     Err(RetryOutcome::Failed(FailedBatch { reason: last_detail, attempts: max_attempts }))
 }
 
-/// The outcome of pushing one embedding through u2 → u3 → u5 → u6.
-/// A u3 validation failure is a quarantine; anything else is a hard
-/// run error.
+/// The outcome of pushing one embedding through u2 → u3 → u5 → the
+/// local shape check. A u3 validation failure is a quarantine;
+/// anything else is a hard run error.
 enum ProcessOutcome {
     Quarantined(QuarantineRecord),
     Hard(EmbedError),
@@ -520,19 +522,37 @@ fn process_embedding(
         serde_json::from_value(v).map_err(|e| {
             hard(EmbedError::Json(format!("u5 output is not an Embedding: {e}")))
         })?;
-    // u6 vector-adapter shape gate (its compat check is simulated).
-    let v = call_unit(
-        &adapters.vector_adapter,
-        ctx,
-        host.as_ref(),
-        serde_json::to_value(&emb).map_err(|e| hard(EmbedError::Json(e.to_string())))?,
-    )
-    .map_err(|e| hard(org_err("u6-vector-adapter", e)))?;
-    let emb: Embedding =
-        serde_json::from_value(v).map_err(|e| {
-            hard(EmbedError::Json(format!("u6 output is not an Embedding: {e}")))
-        })?;
+    // Local shape check — replaces the u6 vector-adapter call (C3,
+    // 2026-11-19). u6's sqlite-vec compatibility check was simulated
+    // (always passed); the flow used it only as a deserialize /
+    // serialize shape gate, so the gate is now this pure check with
+    // the same real effect and no fake unit on the path. A real
+    // sqlite-vec check is a Phase C rebuild.
+    check_embedding_shape(&emb).map_err(|e| hard(EmbedError::Json(e)))?;
     Ok(emb)
+}
+
+/// The shape gate u6 used to provide, as a pure local check: the
+/// embedding must carry a non-empty chunk id and vector id, and its
+/// declared dimensions must equal its vector length. u3 already
+/// validates dimensions/finiteness on the JSON-transportable form;
+/// this is the final typed-struct gate before the outcome is sealed.
+fn check_embedding_shape(emb: &Embedding) -> Result<(), String> {
+    if emb.chunk_id.is_empty() {
+        return Err("embedding shape check failed: empty chunk_id".to_string());
+    }
+    if emb.vector_id.is_empty() {
+        return Err("embedding shape check failed: empty vector_id".to_string());
+    }
+    if emb.dimensions != emb.vector.len() {
+        return Err(format!(
+            "embedding shape check failed: dimensions {} != vector length {} (chunk {})",
+            emb.dimensions,
+            emb.vector.len(),
+            emb.chunk_id
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -973,5 +993,29 @@ mod tests {
         assert_eq!(prov[0].sample_chunk_ids.len(), 3);
         assert!(run.receipt.verify());
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn shape_check_replaces_u6_gate() {
+        // C3: the local shape check (u6's replacement) accepts a
+        // well-formed embedding and rejects empty ids and dimension
+        // mismatches — the whole real effect u6's passthrough had.
+        let good = Embedding {
+            chunk_id: "c1".into(),
+            vector_id: "v1".into(),
+            dimensions: 2,
+            vector: vec![0.1, 0.2],
+        };
+        assert!(check_embedding_shape(&good).is_ok());
+        let mut bad = good.clone();
+        bad.chunk_id.clear();
+        assert!(check_embedding_shape(&bad).unwrap_err().contains("empty chunk_id"));
+        let mut bad = good.clone();
+        bad.vector_id.clear();
+        assert!(check_embedding_shape(&bad).unwrap_err().contains("empty vector_id"));
+        let mut bad = good.clone();
+        bad.dimensions = 3;
+        let err = check_embedding_shape(&bad).unwrap_err();
+        assert!(err.contains("dimensions 3 != vector length 2"), "{err}");
     }
 }

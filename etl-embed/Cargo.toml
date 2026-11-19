@@ -10,8 +10,10 @@ edition = "2021"
 # (currently in outage, HTTP 503/504). The real provider composes the
 # nv-embed Rust binary as a subprocess; it is never rewritten here.
 # See INTEGRATION-NOTE.md §1/§5 and this crate's module docs for the
-# per-unit flow roles (u1/u4/u8 are adapted but NOT called by the flow:
-# test-double vectors / simulated retry / simulated evaluation).
+# per-unit flow roles (u1 is adapted but NOT called by the flow:
+# test-double vectors; u4/u6/u8 were REMOVED from the production
+# surface in C3, 2026-11-19: simulated retry / simulated sqlite-vec
+# check / simulated evaluation).
 
 [dependencies]
 organelle-core = { path = "../../organelle/core" }

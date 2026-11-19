@@ -1,10 +1,11 @@
-//! Adapted phase-9 units: the eight wiring units (WO-100–107) wrapped in
+//! Adapted phase-9 units: the wiring units (WO-100–107) wrapped in
 //! `CoreAdapter` for the organelle-host production path.
 //!
-//! Mutation class is EXPLICIT per unit. All eight units declare ReadOnly
-//! and a grep of every unit's source (2026-11-18) found NO filesystem or
-//! DB writes — no mutation lie in phase 9 (see INTEGRATION-NOTE.md §5).
-//! Every adapter is therefore ReadOnly with no capability gate.
+//! Mutation class is EXPLICIT per unit. All adapted units declare
+//! ReadOnly and a grep of every unit's source (2026-11-18) found NO
+//! filesystem or DB writes — no mutation lie in phase 9 (see
+//! INTEGRATION-NOTE.md §5). Every adapter is therefore ReadOnly with
+//! no capability gate.
 //!
 //! Flow roles (the important part — adaptation is NOT endorsement):
 //!
@@ -18,30 +19,47 @@
 //!   identity attestation).
 //! * u3 EmbeddingValidation (WO-102) — called. Real validation
 //!   (dimensions, finite floats); failures quarantine per D9.
-//! * u4 EmbeddingRetries (WO-103) — adapted, NOT called by the flow.
-//!   Its retry loop is SIMULATED against mock rules keyed on chunk_id
+//! * u4 EmbeddingRetries (WO-103) — REMOVED from the production
+//!   surface (CHIMNEY 10/10 Wave C, item C3, 2026-11-19). Its retry
+//!   loop was SIMULATED against mock rules keyed on chunk_id
 //!   substrings ("422" → permanent failure, "transient" → exhausted
-//!   retries). Calling it would spuriously fail real chunks whose ids
-//!   contain those substrings. Real retry policy lives in the stage
-//!   (`provider::backoff_for` + the flow's retry loop).
+//!   retries); calling it would spuriously fail real chunks whose ids
+//!   contain those substrings. It was adapted and registered but never
+//!   called — one wiring mistake from running a fake in production —
+//!   so the adapter is deleted, not documented. Real retry policy
+//!   lives in the stage (`provider::backoff_for` + the flow's retry
+//!   loop). The unit still exists in the factory-generated
+//!   assembly-phase-9 crate (regenerated code, "do not hand-edit");
+//!   nothing in this repo adapts, registers, or calls it anymore
+//!   (grep-verified 2026-11-19).
 //! * u5 Fts5Indexing (WO-104) — called as a shape gate (non-empty
 //!   chunk_id, dimensions == vector length). Its in-memory `FtsIndex`
 //!   is discarded per call and its derived text (`"chunk:<id>"`) is NOT
 //!   real chunk text — the real FTS5 write is etl-stage's DB work.
-//! * u6 VectorAdapter (WO-105) — called as a passthrough shape gate.
-//!   Its sqlite-vec compatibility check is SIMULATED (always passes);
-//!   the real check is a Phase C rebuild (Child D). The flow treats u6
-//!   as a type check only and claims no compatibility verification.
+//! * u6 VectorAdapter (WO-105) — REMOVED from the production surface
+//!   (C3, 2026-11-19). Its sqlite-vec compatibility check was
+//!   SIMULATED (always passes); the flow called it only as a
+//!   deserialize/serialize shape gate, so the gate is now a local
+//!   pure check in `flow.rs` (`check_embedding_shape`) with the same
+//!   real effect and no fake unit on the path. The real sqlite-vec
+//!   check is a Phase C rebuild (Child D). The unit still exists in
+//!   the factory-generated assembly-phase-9 crate; nothing in this
+//!   repo adapts, registers, or calls it anymore (grep-verified).
 //! * u7 IndexConsistencyChecks (WO-106) — adapted here, called by
 //!   etl-stage with real post-write index sets. The embed flow cannot
 //!   call it meaningfully: FTS/vector sets do not exist until etl-stage
 //!   writes them (a bare call is trivially consistent — noise, not a
 //!   check). etl-stage adapts phase-9 u7 separately for its own flow.
-//! * u8 RetrievalEvaluation (WO-107) — adapted, NOT called by the flow.
-//!   Its evaluation is SIMULATED and its `Batch` carries the literal
-//!   `manifest_hash: "simulated-manifest-hash"`. A fake batch must never
-//!   enter a receipt chain. Real retrieval evaluation is a Phase C
-//!   rebuild (Child D); the stage's real batch/receipt is `receipt.rs`.
+//! * u8 RetrievalEvaluation (WO-107) — REMOVED from the production
+//!   surface (C3, 2026-11-19). Its evaluation was SIMULATED and its
+//!   `Batch` carried the literal `manifest_hash:
+//!   "simulated-manifest-hash"`. A fake batch must never enter a
+//!   receipt chain. It was adapted and registered but never called,
+//!   so the adapter is deleted, not documented. Real retrieval
+//!   evaluation is a Phase C rebuild (Child D); the stage's real
+//!   batch/receipt is `receipt.rs`. The unit still exists in the
+//!   factory-generated assembly-phase-9 crate; nothing in this repo
+//!   adapts, registers, or calls it anymore (grep-verified).
 //!
 //! Codons are 2 lowercase alphanumeric chars, unique within this crate.
 
@@ -50,35 +68,32 @@ use organelle_core_adapter::{CoreAdapter, OP_EXECUTE};
 use organelle_host::{CallContext, HostRef, Organelle as HostOrganelle, OrganelleError};
 use serde_json::Value;
 
-/// The eight adapted phase-9 units, by role (not a Vec — the flow calls
+/// The five adapted phase-9 units, by role (not a Vec — the flow calls
 /// each by name, and a positional mix-up would be silent).
+/// u4/u6/u8 are NOT here: removed from the production surface (C3,
+/// 2026-11-19) — simulated units must not be one wiring mistake from
+/// running in production. See the module docs.
 pub struct AdaptedPhase9 {
     pub provider_abstraction: CoreAdapter,
     pub identity: CoreAdapter,
     pub validation: CoreAdapter,
-    pub retries: CoreAdapter,
     pub fts_indexing: CoreAdapter,
-    pub vector_adapter: CoreAdapter,
     pub consistency: CoreAdapter,
-    pub retrieval_eval: CoreAdapter,
 }
 
 fn adapt(unit: Box<dyn CoreOrganelle>, codon: &str) -> CoreAdapter {
     CoreAdapter::from_unit(unit, codon, CoreMutation::ReadOnly, None)
 }
 
-/// Wrap the eight real phase-9 units, all ReadOnly (verified: no unit
+/// Wrap the five real phase-9 units, all ReadOnly (verified: no unit
 /// writes — see module docs).
 pub fn adapted_phase9() -> AdaptedPhase9 {
     AdaptedPhase9 {
         provider_abstraction: adapt(Box::new(assembly::u1::EmbeddingProviderAbstraction), "ep"),
         identity: adapt(Box::new(assembly::u2::EmbeddingIdentity), "ei"),
         validation: adapt(Box::new(assembly::u3::EmbeddingValidation), "ev"),
-        retries: adapt(Box::new(assembly::u4::EmbeddingRetries), "er"),
         fts_indexing: adapt(Box::new(assembly::u5::Fts5Indexing), "ft"),
-        vector_adapter: adapt(Box::new(assembly::u6::VectorAdapter), "va"),
         consistency: adapt(Box::new(assembly::u7::IndexConsistencyChecks), "ic"),
-        retrieval_eval: adapt(Box::new(assembly::u8::RetrievalEvaluation), "re"),
     }
 }
 
@@ -105,25 +120,13 @@ mod tests {
             &a.provider_abstraction,
             &a.identity,
             &a.validation,
-            &a.retries,
             &a.fts_indexing,
-            &a.vector_adapter,
             &a.consistency,
-            &a.retrieval_eval,
         ]
     }
 
-    fn sample_embedding(chunk_id: &str) -> Embedding {
-        Embedding {
-            chunk_id: chunk_id.to_string(),
-            vector_id: "m/nvidia/passage/float32:abc".to_string(),
-            dimensions: 3,
-            vector: vec![0.1, 0.2, 0.3],
-        }
-    }
-
     #[test]
-    fn all_eight_manifests_validate() {
+    fn all_five_manifests_validate() {
         let a = adapted_phase9();
         for adapter in all_adapters(&a) {
             let v = serde_json::to_value(adapter.manifest()).unwrap();
@@ -132,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn all_eight_adapted_as_readonly_with_no_gate() {
+    fn all_five_adapted_as_readonly_with_no_gate() {
         // Pinned: no phase-9 unit writes (grep-verified 2026-11-18).
         // If a unit ever gains a write, this test names the change and
         // the adapter must be corrected like u4 in etl-custody.
@@ -150,13 +153,16 @@ mod tests {
     }
 
     #[test]
-    fn codons_are_unique() {
+    fn codons_are_unique_and_simulated_units_are_gone() {
+        // C3 pin: exactly the five real units are adapted. u4/u6/u8
+        // ("er"/"va"/"re") must never reappear here — re-adding a
+        // simulated unit fails this test by count AND by codon set.
         let a = adapted_phase9();
         let mut codons: Vec<String> =
             all_adapters(&a).iter().map(|x| x.manifest().codon).collect();
         codons.sort();
         codons.dedup();
-        assert_eq!(codons.len(), 8);
+        assert_eq!(codons, vec!["ei", "ep", "ev", "ft", "ic"]);
     }
 
     /// Pin: u1's execute produces DETERMINISTIC FAKE vectors (provider
@@ -181,49 +187,6 @@ mod tests {
         let emb: Embedding = serde_json::from_value(out[0].data.clone()).unwrap();
         assert!(emb.vector_id.contains("/deterministic/"), "{}", emb.vector_id);
         assert_eq!(emb.dimensions, 1024, "u1 default dims are 1024, NOT production 2048");
-    }
-
-    /// Pin: u4's mock fails chunks whose ids contain "422"/"transient".
-    /// This is why the flow never calls u4: real chunk ids are hashes
-    /// and unknowable substrings must not decide retries.
-    #[test]
-    fn u4_mock_fails_on_chunk_id_substrings() {
-        use organelle_core::{Organelle as CoreOrganelle, TypedValue};
-        let unit = assembly::u4::EmbeddingRetries;
-        for (id, needle) in [("chunk_422", "Permanent"), ("chunk_transient", "Retries exhausted")] {
-            let emb = sample_embedding(id);
-            let tv = TypedValue::new(
-                organelle_core::TypeRef::new(organelle_core::Layer::Global, "Embedding"),
-                serde_json::to_value(&emb).unwrap(),
-            );
-            let err = unit.execute(std::slice::from_ref(&tv)).unwrap_err();
-            assert!(format!("{err}").contains(needle), "{err}");
-        }
-        // And a clean id passes — the mock keys ONLY on substrings.
-        let emb = sample_embedding("clean-chunk");
-        let tv = TypedValue::new(
-            organelle_core::TypeRef::new(organelle_core::Layer::Global, "Embedding"),
-            serde_json::to_value(&emb).unwrap(),
-        );
-        assert!(unit.execute(std::slice::from_ref(&tv)).is_ok());
-    }
-
-    /// Pin: u8's Batch carries a literal simulated manifest hash. This
-    /// is why the flow never calls u8: a fake batch must never enter a
-    /// receipt chain.
-    #[test]
-    fn u8_batch_carries_simulated_manifest_hash() {
-        use organelle_core::{Organelle as CoreOrganelle, TypedValue};
-        let unit = assembly::u8::RetrievalEvaluation;
-        let emb = sample_embedding("c1");
-        let tv = TypedValue::new(
-            organelle_core::TypeRef::new(organelle_core::Layer::Global, "Embedding"),
-            serde_json::to_value(&emb).unwrap(),
-        );
-        let out = unit.execute(std::slice::from_ref(&tv)).unwrap();
-        let batch: organelle_contracts::Batch =
-            serde_json::from_value(out[0].data.clone()).unwrap();
-        assert_eq!(batch.manifest_hash, "simulated-manifest-hash");
     }
 
     /// Pin: u3 quarantines a "NaN"-string component through the ADAPTER

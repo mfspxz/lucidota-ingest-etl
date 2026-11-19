@@ -27,6 +27,7 @@
 //! The wiring units are factory-generated ("Do not hand-edit") and are
 //! NEVER edited. Translation lives here, in the stage.
 
+use organelle_contracts::limits::{check_value_depth, parse_json_bounded};
 use organelle_contracts::Batch;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -160,9 +161,11 @@ pub fn threat_model_input() -> Value {
     Value::String("etl-threat-model".to_string())
 }
 
-/// Mapper — parse WO-130's pretty-JSON threat model.
+/// Mapper — parse WO-130's pretty-JSON threat model. Bounded parse
+/// (C4): rejects input over `MAX_JSON_BYTES` / `MAX_JSON_DEPTH`
+/// before serde_json sees it.
 pub fn parse_threat_model(text: &str) -> Result<ThreatModelData, String> {
-    serde_json::from_str(text).map_err(|e| format!("threat model JSON: {e}"))
+    parse_json_bounded(text).map_err(|e| format!("threat model JSON: {e}"))
 }
 
 // ---------------------------------------------------------------- WO-131
@@ -183,8 +186,10 @@ pub fn path_safety_input(path: &str) -> Value {
 
 /// Mapper — parse WO-131's output. NOTE the shape divergence: unlike
 /// WO-134/136 (which emit JSON *strings*), WO-131 emits the JSON
-/// object itself as the `Text` value.
+/// object itself as the `Text` value. Bounded (C4): the already-parsed
+/// value is depth-checked against `MAX_JSON_DEPTH` before conversion.
 pub fn parse_path_check(value: &Value) -> Result<PathCheck, String> {
+    check_value_depth(value).map_err(|e| format!("path check JSON: {e}"))?;
     serde_json::from_value(value.clone()).map_err(|e| format!("path check JSON: {e}"))
 }
 
@@ -236,8 +241,9 @@ pub fn receipts_to_verification_input(receipts: &[Receipt]) -> Result<Value, Str
 }
 
 /// Mapper — parse WO-134's output (a JSON *string* holding the report).
+/// Bounded parse (C4): see `parse_threat_model`.
 pub fn parse_verification_report(text: &str) -> Result<VerificationReport, String> {
-    serde_json::from_str(text).map_err(|e| format!("verification report JSON: {e}"))
+    parse_json_bounded(text).map_err(|e| format!("verification report JSON: {e}"))
 }
 
 // ---------------------------------------------------------------- WO-136
@@ -275,8 +281,9 @@ pub fn counts_to_reconciliation_input(counts: &ReconciliationCounts) -> Result<V
 }
 
 /// Mapper — parse WO-136's output (a JSON *string* holding the report).
+/// Bounded parse (C4): see `parse_threat_model`.
 pub fn parse_reconciliation_report(text: &str) -> Result<ReconciliationReport, String> {
-    serde_json::from_str(text).map_err(|e| format!("reconciliation report JSON: {e}"))
+    parse_json_bounded(text).map_err(|e| format!("reconciliation report JSON: {e}"))
 }
 
 // ---------------------------------------------------------------- WO-140
@@ -298,6 +305,7 @@ pub fn backup_db_path(run_dir: &PathBuf, batch: &Batch) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use organelle_contracts::limits::{MAX_JSON_BYTES, MAX_JSON_DEPTH};
 
     #[test]
     fn safety_input_is_byte_array() {
@@ -338,6 +346,45 @@ mod tests {
         assert_eq!(m.assets.len(), 1);
         assert_eq!(m.threats.len(), 1);
         assert_eq!(m.mitigations.len(), 1);
+    }
+
+    #[test]
+    fn threat_model_rejects_deeply_nested_bomb() {
+        // 200 levels of nesting: a clean typed rejection naming the
+        // depth limit — no panic, no stack overflow.
+        let bomb = format!("{}{}{}", "[".repeat(200), "1", "]".repeat(200));
+        let err = parse_threat_model(&bomb).unwrap_err();
+        assert!(err.contains("too deeply nested"), "{err}");
+        assert!(err.contains("200"), "{err}");
+        // 65 levels is past OUR limit (64) but under serde_json's
+        // 128 — this pins the in-repo floor, not the library default.
+        let over = format!("{}{}{}", "[".repeat(MAX_JSON_DEPTH + 1), "1", "]".repeat(MAX_JSON_DEPTH + 1));
+        assert!(parse_threat_model(&over).unwrap_err().contains("too deeply nested"));
+    }
+
+    #[test]
+    fn verification_report_rejects_oversize_input() {
+        let big = format!(r#"{{"ok": true, "count": 1, "reason": "{}"}}"#, "x".repeat(MAX_JSON_BYTES));
+        let err = parse_verification_report(&big).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn reconciliation_report_rejects_deeply_nested_bomb() {
+        let bomb = format!("{}{}{}", "{".repeat(200), r#""a":1"#, "}".repeat(200));
+        let err = parse_reconciliation_report(&bomb).unwrap_err();
+        assert!(err.contains("too deeply nested"), "{err}");
+    }
+
+    #[test]
+    fn path_check_rejects_over_deep_value() {
+        // A Value nested 100 deep parses under serde_json's 128 but
+        // violates our 64 — the from_value path enforces the floor too.
+        let deep: Value =
+            serde_json::from_str(&format!("{}{}{}", "[".repeat(100), "1", "]".repeat(100)))
+                .unwrap();
+        let err = parse_path_check(&deep).unwrap_err();
+        assert!(err.contains("too deeply nested"), "{err}");
     }
 
     #[test]
