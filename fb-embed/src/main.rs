@@ -74,6 +74,43 @@ enum EmbedError {
     Json(#[from] serde_json::Error),
 }
 
+impl EmbedError {
+    // Scrubbing constructors (CHIMNEY 10/10 C1): every variant that can
+    // carry provider-supplied text is built ONLY through these, and each
+    // one scrubs its payload with etl-scrub before storing it — so a
+    // secret echoed back in a provider error body can never reach a
+    // log line, a rejects file, or stderr. Scrubbing is default, not
+    // opt-in: there is no unscrubbed construction path for these
+    // variants anywhere in this binary. (Io/Json carry only our own
+    // file/parse errors, never provider bodies.)
+    fn http_after_retries(code: u16, attempts: u32, body: String) -> Self {
+        EmbedError::HttpAfterRetries {
+            code,
+            attempts,
+            body: etl_scrub::scrub(&body).into_owned(),
+        }
+    }
+
+    fn content_rejected(code: u16, body: String) -> Self {
+        EmbedError::ContentRejected(code, etl_scrub::scrub(&body).into_owned())
+    }
+
+    fn transport_after_retries(attempts: u32, detail: String) -> Self {
+        EmbedError::TransportAfterRetries {
+            attempts,
+            detail: etl_scrub::scrub(&detail).into_owned(),
+        }
+    }
+
+    fn auth(msg: String) -> Self {
+        EmbedError::Auth(etl_scrub::scrub(&msg).into_owned())
+    }
+
+    fn bad_response(msg: String) -> Self {
+        EmbedError::BadResponse(etl_scrub::scrub(&msg).into_owned())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct Item {
     chunk_id: String,
@@ -124,14 +161,14 @@ impl Provider {
                 "COHERE_KEY",
             ),
         };
-        let home = env::var("HOME").map_err(|_| EmbedError::Auth("HOME unset".into()))?;
+        let home = env::var("HOME").map_err(|_| EmbedError::auth("HOME unset".into()))?;
         let key_path = format!("{home}/workspace/keys/{key_file}");
         let key = fs::read_to_string(&key_path)
-            .map_err(|e| EmbedError::Auth(format!("cannot read {key_file}: {e}")))?
+            .map_err(|e| EmbedError::auth(format!("cannot read {key_file}: {e}")))?
             .trim()
             .to_string();
         if key.is_empty() {
-            return Err(EmbedError::Auth(format!("{key_file} is empty")));
+            return Err(EmbedError::auth(format!("{key_file} is empty")));
         }
         Ok(Provider {
             kind,
@@ -212,7 +249,7 @@ impl Provider {
                 .unwrap_or_default(),
         };
         if vecs.len() != n {
-            return Err(EmbedError::BadResponse(format!(
+            return Err(EmbedError::bad_response(format!(
                 "batch returned {} embeddings for {} inputs",
                 vecs.len(),
                 n
@@ -220,7 +257,7 @@ impl Provider {
         }
         for (i, v) in vecs.iter().enumerate() {
             if !v.is_array() || v.as_array().map(|a| a.is_empty()).unwrap_or(true) {
-                return Err(EmbedError::BadResponse(format!(
+                return Err(EmbedError::bad_response(format!(
                     "embedding {i} missing or empty"
                 )));
             }
@@ -249,7 +286,7 @@ fn call_with_retries(
                 let status = resp.status();
                 if status.is_success() {
                     let body: Value = resp.json().map_err(|e| {
-                        EmbedError::BadResponse(format!("provider response was not valid JSON: {e}"))
+                        EmbedError::bad_response(format!("provider response was not valid JSON: {e}"))
                     })?;
                     return Ok((body, failed_attempts));
                 }
@@ -263,36 +300,29 @@ fn call_with_retries(
                 eprintln!("[fb_embed:{}] attempt {attempt}: HTTP {code}", provider.model);
                 failed_attempts += 1;
                 if code == 400 {
-                    return Err(EmbedError::ContentRejected(code, body_text));
+                    return Err(EmbedError::content_rejected(code, body_text));
                 }
                 if code == 429 && !provider.retry_429() {
-                    return Err(EmbedError::HttpAfterRetries {
+                    return Err(EmbedError::http_after_retries(
                         code,
-                        attempts: attempt,
-                        body: format!("rate/plan limit (no retry for {}): {body_text}", provider.model),
-                    });
+                        attempt,
+                        format!("rate/plan limit (no retry for {}): {body_text}", provider.model),
+                    ));
                 }
                 if matches!(code, 401 | 429 | 500 | 502 | 503 | 504) && attempt < MAX_ATTEMPTS {
                     thread::sleep(Duration::from_secs((1 << attempt).min(60)));
                     continue;
                 }
-                return Err(EmbedError::HttpAfterRetries {
-                    code,
-                    attempts: attempt,
-                    body: body_text,
-                });
+                return Err(EmbedError::http_after_retries(code, attempt, body_text));
             }
             Err(e) => {
-                eprintln!("[fb_embed:{}] attempt {attempt}: {e}", provider.model);
+                eprintln!("[fb_embed:{}] attempt {attempt}: {}", provider.model, etl_scrub::scrub(&e.to_string()));
                 failed_attempts += 1;
                 if attempt < MAX_ATTEMPTS {
                     thread::sleep(Duration::from_secs((1 << attempt).min(60)));
                     continue;
                 }
-                return Err(EmbedError::TransportAfterRetries {
-                    attempts: attempt,
-                    detail: e.to_string(),
-                });
+                return Err(EmbedError::transport_after_retries(attempt, e.to_string()));
             }
         }
     }
@@ -467,7 +497,7 @@ fn run() -> Result<(), EmbedError> {
     let provider = Provider::new(kind)?;
     let client = Client::builder()
         .build()
-        .map_err(|e| EmbedError::BadResponse(format!("http client build: {e}")))?;
+        .map_err(|e| EmbedError::bad_response(format!("http client build: {e}")))?;
     eprintln!(
         "[fb_embed] provider={} model={} batch_size={} workers={} skip={:?}",
         args[1], provider.model, batch_size, workers, skip_path
@@ -655,5 +685,45 @@ fn main() -> ExitCode {
             eprintln!("[fb_embed] FATAL: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Seeded secrets must not survive any error constructor: the error
+    /// Display is what lands in logs, stderr, and the rejects file.
+    #[test]
+    fn error_constructors_scrub_seeded_secrets() {
+        let sk = "sk-proj-abcDEF1234567890ABCDEF1234567890abcdef1234567890";
+        let bearer = "abcDEF1234567890ABCDEF1234567890";
+        let pw = "hunter2-hunter2";
+        let body = format!(
+            "provider echoed key {sk}, Bearer {bearer}, and https://u:{pw}@h.example/x"
+        );
+        let errors = [
+            EmbedError::http_after_retries(500, 6, body.clone()),
+            EmbedError::content_rejected(400, body.clone()),
+            EmbedError::transport_after_retries(6, body.clone()),
+            EmbedError::auth(body.clone()),
+            EmbedError::bad_response(body),
+        ];
+        for e in errors {
+            let shown = e.to_string();
+            for secret in [sk, bearer, pw] {
+                assert!(
+                    !shown.contains(secret),
+                    "secret {secret:?} survived in error: {shown:?}"
+                );
+            }
+            assert!(shown.contains(etl_scrub::REDACTED), "no redaction: {shown:?}");
+        }
+    }
+
+    #[test]
+    fn error_constructors_keep_status_and_clean_text() {
+        let e = EmbedError::content_rejected(400, "bad chunk text".into());
+        assert_eq!(e.to_string(), "HTTP 400 deterministic rejection: bad chunk text");
     }
 }

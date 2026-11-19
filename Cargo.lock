@@ -404,6 +404,7 @@ dependencies = [
 name = "cf-embed"
 version = "0.1.0"
 dependencies = [
+ "etl-scrub",
  "reqwest",
  "serde",
  "serde_json",
@@ -815,6 +816,7 @@ version = "0.1.0"
 dependencies = [
  "assembly-phase-9",
  "etl-host",
+ "etl-scrub",
  "organelle-contracts",
  "organelle-core",
  "organelle-core-adapter",
@@ -927,6 +929,7 @@ name = "etl-load-embeddings"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "etl-scrub",
  "organelle-core",
  "rusqlite",
  "serde",
@@ -992,6 +995,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "etl-scrub"
+version = "0.1.0"
+
+[[package]]
 name = "etl-stage"
 version = "0.1.0"
 dependencies = [
@@ -1034,6 +1041,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 name = "fb-embed"
 version = "0.1.0"
 dependencies = [
+ "etl-scrub",
  "reqwest",
  "serde",
  "serde_json",
@@ -1558,6 +1566,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "digest 0.10.7",
+ "etl-scrub",
  "ingest-core",
  "ingest-etl",
  "serde",
@@ -1580,6 +1589,7 @@ name = "ingest-etl"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "etl-scrub",
  "ingest-core",
  "serde",
  "serde_json",
@@ -1942,6 +1952,7 @@ dependencies = [
 name = "nv-embed"
 version = "0.1.0"
 dependencies = [
+ "etl-scrub",
  "reqwest",
  "serde",
  "serde_json",

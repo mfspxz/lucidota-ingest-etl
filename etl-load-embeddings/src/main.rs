@@ -102,7 +102,7 @@ fn main() -> ExitCode {
     if is_canonical_db(&db_path) {
         eprintln!(
             "error: refusing to write the canonical DB: {}",
-            db_path.display()
+            etl_scrub::scrub(&db_path.display().to_string())
         );
         return ExitCode::from(2);
     }
@@ -111,14 +111,14 @@ fn main() -> ExitCode {
         (Some(p), None) => match LoadConfig::for_provider(p) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("error: {e}");
+                eprintln!("error: {}", etl_scrub::scrub(&e.to_string()));
                 return ExitCode::from(2);
             }
         },
         (None, Some(m)) => match LoadConfig::for_model(m) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("error: {e}");
+                eprintln!("error: {}", etl_scrub::scrub(&e.to_string()));
                 return ExitCode::from(2);
             }
         },
@@ -146,14 +146,18 @@ fn main() -> ExitCode {
     }
     cfg.resolve_defaults();
     if let Err(e) = cfg.validate() {
-        eprintln!("error: {e}");
+        eprintln!("error: {}", etl_scrub::scrub(&e.to_string()));
         return ExitCode::from(2);
     }
 
     let mut conn = match rusqlite::Connection::open(&cfg.db_path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("error: cannot open db {}: {e}", cfg.db_path.display());
+            eprintln!(
+                "error: cannot open db {}: {}",
+                etl_scrub::scrub(&cfg.db_path.display().to_string()),
+                etl_scrub::scrub(&e.to_string())
+            );
             return ExitCode::from(1);
         }
     };
@@ -165,7 +169,9 @@ fn main() -> ExitCode {
             // seconds to 1 decimal; the report itself carries every count).
             match serde_json::to_string(&report) {
                 Ok(json) => {
-                    println!("{json}");
+                    // The final report quotes provenance reasons and
+                    // file paths: scrubbed before print (C1).
+                    println!("{}", etl_scrub::scrub(&json));
                     eprintln!("seconds: {:.1}", (seconds * 10.0).round() / 10.0);
                     ExitCode::SUCCESS
                 }
@@ -176,11 +182,11 @@ fn main() -> ExitCode {
             }
         }
         Err(LoadError::Config(msg)) => {
-            eprintln!("error: config: {msg}");
+            eprintln!("error: config: {}", etl_scrub::scrub(&msg));
             ExitCode::from(2)
         }
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", etl_scrub::scrub(&e.to_string()));
             ExitCode::from(1)
         }
     }

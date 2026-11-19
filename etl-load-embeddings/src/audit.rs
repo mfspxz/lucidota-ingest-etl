@@ -455,6 +455,10 @@ pub enum ReportError {
 pub fn write_dedup_report(report: &DedupAuditReport, path: &Path) -> Result<String, ReportError> {
     let json = serde_json::to_string_pretty(report)
         .map_err(|e| ReportError::Serde(e.to_string()))?;
+    // Scrubbed before write (CHIMNEY 10/10 C1): the report quotes file
+    // paths and model strings from the inputs. The returned hash covers
+    // the scrubbed bytes actually written, not the pre-scrub text.
+    let json = etl_scrub::scrub(&json).into_owned();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| ReportError::Io(e.to_string()))?;
     }

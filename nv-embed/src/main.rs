@@ -74,6 +74,43 @@ enum EmbedError {
     Json(#[from] serde_json::Error),
 }
 
+impl EmbedError {
+    // Scrubbing constructors (CHIMNEY 10/10 C1): every variant that can
+    // carry provider-supplied text is built ONLY through these, and each
+    // one scrubs its payload with etl-scrub before storing it — so a
+    // secret echoed back in a provider error body can never reach a
+    // log line, a rejects file, or stderr. Scrubbing is default, not
+    // opt-in: there is no unscrubbed construction path for these
+    // variants anywhere in this binary. (Io/Json carry only our own
+    // file/parse errors, never provider bodies.)
+    fn http_after_retries(code: u16, attempts: u32, body: String) -> Self {
+        EmbedError::HttpAfterRetries {
+            code,
+            attempts,
+            body: etl_scrub::scrub(&body).into_owned(),
+        }
+    }
+
+    fn content_rejected(body: String) -> Self {
+        EmbedError::ContentRejected(etl_scrub::scrub(&body).into_owned())
+    }
+
+    fn transport_after_retries(attempts: u32, detail: String) -> Self {
+        EmbedError::TransportAfterRetries {
+            attempts,
+            detail: etl_scrub::scrub(&detail).into_owned(),
+        }
+    }
+
+    fn surrogate(msg: String) -> Self {
+        EmbedError::Surrogate(etl_scrub::scrub(&msg).into_owned())
+    }
+
+    fn bad_response(msg: String) -> Self {
+        EmbedError::BadResponse(etl_scrub::scrub(&msg).into_owned())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct Item {
     chunk_id: String,
@@ -102,32 +139,32 @@ fn fetch_surrogate() -> Result<(String, Value), EmbedError> {
         body
     );
     let mut conn = UnixStream::connect(&socket_path)
-        .map_err(|e| EmbedError::Surrogate(format!("connect {socket_path}: {e}")))?;
+        .map_err(|e| EmbedError::surrogate(format!("connect {socket_path}: {e}")))?;
     conn.set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| EmbedError::Surrogate(format!("socket timeout: {e}")))?;
+        .map_err(|e| EmbedError::surrogate(format!("socket timeout: {e}")))?;
     conn.write_all(request.as_bytes())
-        .map_err(|e| EmbedError::Surrogate(format!("socket write: {e}")))?;
+        .map_err(|e| EmbedError::surrogate(format!("socket write: {e}")))?;
     let mut raw = Vec::new();
     conn.read_to_end(&mut raw)
-        .map_err(|e| EmbedError::Surrogate(format!("socket read: {e}")))?;
+        .map_err(|e| EmbedError::surrogate(format!("socket read: {e}")))?;
     let text = String::from_utf8_lossy(&raw);
     let (_head, body) = text
         .split_once("\r\n\r\n")
-        .ok_or_else(|| EmbedError::Surrogate("authd returned a malformed HTTP response".into()))?;
+        .ok_or_else(|| EmbedError::surrogate("authd returned a malformed HTTP response".into()))?;
     let status_line = text.lines().next().unwrap_or("");
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| EmbedError::Surrogate(format!("malformed status: {status_line}")))?;
+        .ok_or_else(|| EmbedError::surrogate(format!("malformed status: {status_line}")))?;
     if status != 200 {
-        return Err(EmbedError::Surrogate(format!(
+        return Err(EmbedError::surrogate(format!(
             "authd {SURROGATE_PATH} returned HTTP {status}: {}",
             body.trim()
         )));
     }
     let payload: Value = serde_json::from_str(body)
-        .map_err(|_| EmbedError::Surrogate("authd surrogate response was not JSON".into()))?;
+        .map_err(|_| EmbedError::surrogate("authd surrogate response was not JSON".into()))?;
     for entry in payload
         .get("credentials")
         .and_then(|c| c.as_array())
@@ -144,14 +181,14 @@ fn fetch_surrogate() -> Result<(String, Value), EmbedError> {
             .trim()
             .to_string();
         if !surrogate.starts_with("hsurr:") {
-            return Err(EmbedError::Surrogate(format!(
+            return Err(EmbedError::surrogate(format!(
                 "authd returned a non-surrogate value for {CRED}:access_token"
             )));
         }
         let placement = entry.get("placement").cloned().unwrap_or(Value::Null);
         return Ok((surrogate, placement));
     }
-    Err(EmbedError::Surrogate(format!(
+    Err(EmbedError::surrogate(format!(
         "missing access_token surrogate for credential {CRED}"
     )))
 }
@@ -163,7 +200,7 @@ fn authed(
     url: &str,
 ) -> Result<reqwest::blocking::RequestBuilder, EmbedError> {
     if !url.contains(HOST) {
-        return Err(EmbedError::Surrogate(format!(
+        return Err(EmbedError::surrogate(format!(
             "refusing authenticated request to non-allowlisted host in {url}"
         )));
     }
@@ -180,7 +217,7 @@ fn authed(
     {
         req = req.header(header, surrogate);
     } else {
-        return Err(EmbedError::Surrogate(format!(
+        return Err(EmbedError::surrogate(format!(
             "unsupported credential placement: {placement}"
         )));
     }
@@ -210,7 +247,7 @@ fn call_with_retries(
                 let status = resp.status();
                 if status.is_success() {
                     let body: Value = resp.json().map_err(|e| {
-                        EmbedError::BadResponse(format!("provider response was not valid JSON: {e}"))
+                        EmbedError::bad_response(format!("provider response was not valid JSON: {e}"))
                     })?;
                     return Ok((body, failed_attempts));
                 }
@@ -227,29 +264,22 @@ fn call_with_retries(
                     // Content safety: deterministic per input. The caller
                     // bisects; this attempt is NOT counted as a retry
                     // (the Python discards the trail on the 422 path).
-                    return Err(EmbedError::ContentRejected(body_text));
+                    return Err(EmbedError::content_rejected(body_text));
                 }
                 if matches!(code, 401 | 429 | 500 | 502 | 503 | 504) && attempt < MAX_ATTEMPTS {
                     thread::sleep(Duration::from_secs((1 << attempt).min(60)));
                     continue;
                 }
-                return Err(EmbedError::HttpAfterRetries {
-                    code,
-                    attempts: attempt,
-                    body: body_text,
-                });
+                return Err(EmbedError::http_after_retries(code, attempt, body_text));
             }
             Err(e) => {
-                eprintln!("[nv_embed] attempt {attempt}: {e}");
+                eprintln!("[nv_embed] attempt {attempt}: {}", etl_scrub::scrub(&e.to_string()));
                 failed_attempts += 1;
                 if attempt < MAX_ATTEMPTS {
                     thread::sleep(Duration::from_secs((1 << attempt).min(60)));
                     continue;
                 }
-                return Err(EmbedError::TransportAfterRetries {
-                    attempts: attempt,
-                    detail: e.to_string(),
-                });
+                return Err(EmbedError::transport_after_retries(attempt, e.to_string()));
             }
         }
     }
@@ -262,21 +292,18 @@ fn pick_model(client: &Client) -> Result<String, EmbedError> {
     let req = authed(client, "GET", &format!("{BASE}/v1/models"))?
         .timeout(Duration::from_secs(MODELS_TIMEOUT_SECS));
     let resp = req.send().map_err(|e| {
-        EmbedError::TransportAfterRetries {
-            attempts: 1,
-            detail: e.to_string(),
-        }
+        EmbedError::transport_after_retries(1, e.to_string())
     })?;
     if !resp.status().is_success() {
-        return Err(EmbedError::HttpAfterRetries {
-            code: resp.status().as_u16(),
-            attempts: 1,
-            body: resp.text().unwrap_or_default().chars().take(400).collect(),
-        });
+        return Err(EmbedError::http_after_retries(
+            resp.status().as_u16(),
+            1,
+            resp.text().unwrap_or_default().chars().take(400).collect(),
+        ));
     }
     let models: Value = resp
         .json()
-        .map_err(|e| EmbedError::BadResponse(format!("models response not JSON: {e}")))?;
+        .map_err(|e| EmbedError::bad_response(format!("models response not JSON: {e}")))?;
     let mut ids: Vec<String> = models
         .get("data")
         .and_then(|d| d.as_array())
@@ -312,7 +339,7 @@ fn pick_model(client: &Client) -> Result<String, EmbedError> {
             Err(e) => eprintln!("[nv_embed] candidate {cand} not servable: {e}"),
         }
     }
-    Err(EmbedError::BadResponse(
+    Err(EmbedError::bad_response(
         "no servable embedding model found".into(),
     ))
 }
@@ -391,7 +418,7 @@ impl Embedder {
         let mut data: Vec<&Value> = data_owned.iter().collect();
         data.sort_by_key(|d| d.get("index").and_then(|i| i.as_u64()).unwrap_or(0));
         if data.len() != batch.len() {
-            return Err(EmbedError::BadResponse(format!(
+            return Err(EmbedError::bad_response(format!(
                 "batch returned {} embeddings for {} inputs",
                 data.len(),
                 batch.len()
@@ -469,7 +496,7 @@ fn run() -> Result<(), EmbedError> {
 
     let client = Client::builder()
         .build()
-        .map_err(|e| EmbedError::BadResponse(format!("http client build: {e}")))?;
+        .map_err(|e| EmbedError::bad_response(format!("http client build: {e}")))?;
     let model = if model_arg == "auto" {
         pick_model(&client)?
     } else {
@@ -665,5 +692,45 @@ fn main() -> ExitCode {
             eprintln!("[nv_embed] FATAL: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Seeded secrets must not survive any error constructor: the error
+    /// Display is what lands in logs, stderr, and the rejects file.
+    #[test]
+    fn error_constructors_scrub_seeded_secrets() {
+        let sk = "sk-proj-abcDEF1234567890ABCDEF1234567890abcdef1234567890";
+        let bearer = "abcDEF1234567890ABCDEF1234567890";
+        let pw = "hunter2-hunter2";
+        let body = format!(
+            "provider echoed key {sk}, Bearer {bearer}, and https://u:{pw}@h.example/x"
+        );
+        let errors = [
+            EmbedError::http_after_retries(500, 6, body.clone()),
+            EmbedError::content_rejected(body.clone()),
+            EmbedError::transport_after_retries(6, body.clone()),
+            EmbedError::surrogate(body.clone()),
+            EmbedError::bad_response(body),
+        ];
+        for e in errors {
+            let shown = e.to_string();
+            for secret in [sk, bearer, pw] {
+                assert!(
+                    !shown.contains(secret),
+                    "secret {secret:?} survived in error: {shown:?}"
+                );
+            }
+            assert!(shown.contains(etl_scrub::REDACTED), "no redaction: {shown:?}");
+        }
+    }
+
+    #[test]
+    fn error_constructors_keep_status_and_clean_text() {
+        let e = EmbedError::http_after_retries(429, 3, "rate limited, retry later".into());
+        assert_eq!(e.to_string(), "HTTP 429 after 3 attempts: rate limited, retry later");
     }
 }

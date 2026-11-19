@@ -425,6 +425,13 @@ pub fn classify_subprocess_failure(
     code: Option<i32>,
     stderr: &str,
 ) -> ProviderError {
+    // Scrub first (CHIMNEY 10/10 C1): subprocess stderr carries the
+    // provider's error body, which can echo a secret; the scrubbed
+    // text is what gets classified AND what lands in the error detail.
+    // Classification keys on "HTTP 429" / the exit code, which
+    // scrubbing preserves.
+    let stderr = etl_scrub::scrub(stderr);
+    let stderr = stderr.as_ref();
     if code == Some(2) {
         return permanent(format!(
             "fb-embed exit 2 (configuration error): {}",
@@ -1398,6 +1405,18 @@ done < "$IN"
             classify_subprocess_failure(FallbackProviderKind::Gemini, None, ""),
             ProviderError::Retryable { .. }
         ));
+    }
+
+    #[test]
+    fn classify_subprocess_failure_scrubs_seeded_secrets() {
+        let sk = "sk-proj-abcDEF1234567890ABCDEF1234567890abcdef1234567890";
+        let stderr = format!("fb-embed FATAL: HTTP 500 after 6 attempts: upstream echoed {sk}");
+        let err = classify_subprocess_failure(FallbackProviderKind::Mistral, Some(1), &stderr);
+        let shown = err.to_string();
+        assert!(!shown.contains(sk), "secret survived in {shown:?}");
+        assert!(shown.contains(etl_scrub::REDACTED), "no redaction: {shown:?}");
+        // Classification still works on the scrubbed text.
+        assert!(matches!(err, ProviderError::Retryable { .. }));
     }
 
     #[test]

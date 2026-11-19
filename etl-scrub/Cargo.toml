@@ -1,0 +1,7 @@
+[package]
+name = "etl-scrub"
+version = "0.1.0"
+edition = "2021"
+description = "Secret redaction for the Lucidota system / Krampus Express: scrubs API keys, bearer tokens, URL passwords, key=value secrets, PEM private keys, and high-entropy tokens from corpora text, receipts, logs, and provider error bodies. Zero dependencies; deterministic; scrubbing is default, not opt-in."
+
+[dependencies]

@@ -6,6 +6,7 @@ description = "The dream ETL pipeline: deterministic typed stages (Extract/Trans
 
 [dependencies]
 ingest-core = { path = "../ingest-core" }
+etl-scrub = { path = "../etl-scrub" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }

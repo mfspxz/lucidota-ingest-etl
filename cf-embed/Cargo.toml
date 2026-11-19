@@ -9,6 +9,7 @@ name = "cf-embed"
 path = "src/main.rs"
 
 [dependencies]
+etl-scrub = { path = "../etl-scrub" }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

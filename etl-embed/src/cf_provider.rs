@@ -324,6 +324,13 @@ impl CfProxyProvider {
     }
 
     fn classify_stderr(stderr: &str, exit_code: Option<i32>) -> ProviderError {
+        // Scrub first (CHIMNEY 10/10 C1): subprocess stderr carries the
+        // provider's error body, which can echo a secret; the scrubbed
+        // text is what gets classified AND what lands in the error
+        // detail. Classification keys on status-code digits, which
+        // scrubbing preserves.
+        let stderr = etl_scrub::scrub(stderr);
+        let stderr = stderr.as_ref();
         let lower = stderr.to_lowercase();
         if lower.contains("401") || lower.contains("unauthorized") {
             return permanent(
@@ -1074,6 +1081,18 @@ exit 0
                 text: "hello".to_string(),
             })
             .collect()
+    }
+
+    #[test]
+    fn classify_stderr_scrubs_seeded_secrets() {
+        let sk = "sk-proj-abcDEF1234567890ABCDEF1234567890abcdef1234567890";
+        let stderr = format!("HTTP 400: upstream echoed {sk}");
+        let err = CfProxyProvider::classify_stderr(&stderr, Some(1));
+        let shown = err.to_string();
+        assert!(!shown.contains(sk), "secret survived in {shown:?}");
+        assert!(shown.contains(etl_scrub::REDACTED), "no redaction: {shown:?}");
+        // The 400 classification (load-bearing for bisection) still fires.
+        assert!(shown.contains("HTTP 400 rejected"), "classification lost: {shown:?}");
     }
 
     #[test]
