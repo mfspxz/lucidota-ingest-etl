@@ -1774,7 +1774,17 @@ mod tests {
                 m.model
             );
         }
-        let table_models = src.matches("model: \"").count();
+        // Count rows inside provider_table() only: the file also holds
+        // test code that constructs ConfigMismatch values with
+        // `model: "m"`, which a whole-file count mistakes for an 11th
+        // table row (C6+B3 merge). The fn's own closing brace is the
+        // first column-0 `}` after its start.
+        let start = src
+            .find("pub fn provider_table()")
+            .expect("provider_table fn present");
+        let rest = &src[start..];
+        let end = rest.find("\n}\n").expect("provider_table fn end");
+        let table_models = rest[..end].matches("model: \"").count();
         assert_eq!(
             table_models,
             KNOWN_MODELS.len(),
