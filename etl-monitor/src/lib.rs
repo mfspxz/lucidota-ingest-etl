@@ -176,9 +176,13 @@ pub struct Monitor {
     /// but do not feed this count: a chunk rate over a doc
     /// denominator would be meaningless.
     quarantined_records: u64,
-    /// (contract name, version) in force for this run, when the run
-    /// carries one. `None` means uncontracted (C5 not yet landed).
-    contract: Option<(String, String)>,
+    /// (contract name, version) pairs in force for this run, when the
+    /// run carries any. Empty means uncontracted. A run can carry
+    /// several — the ingest path seals chunk@1.0.0 + manifest@1.1.0
+    /// — so this is a list, kept sorted + deduped for a
+    /// deterministic report. The schema pillar is OK when the list
+    /// is non-empty and WARNs (uncontracted) when it is empty.
+    contracts: Vec<(String, String)>,
     /// Stage order the run was expected to execute, when known.
     expected_order: Option<Vec<String>>,
     /// Whether the run's receipt chain verified. `None` means the
@@ -200,7 +204,7 @@ impl Monitor {
             stages: Vec::new(),
             quarantined: BTreeMap::new(),
             quarantined_records: 0,
-            contract: None,
+            contracts: Vec::new(),
             expected_order: None,
             chain_verified: None,
         }
@@ -208,6 +212,14 @@ impl Monitor {
 
     pub fn run_id(&self) -> &str {
         &self.run_id
+    }
+
+    /// Whether any inputs have been recorded (freshness evidence
+    /// present). The pipeline hook records the Extract stage's
+    /// outputs as inputs only when the caller recorded none —
+    /// caller-provided inputs win, the hook fills in.
+    pub fn has_inputs(&self) -> bool {
+        !self.inputs.is_empty()
     }
 
     /// Run start: record one input file and its mtime (`None` when
@@ -262,9 +274,26 @@ impl Monitor {
 
     /// The data contract in force for this run (name + version), when
     /// the run carries one. Never invent one: absent means
-    /// uncontracted and the schema pillar says so.
+    /// uncontracted and the schema pillar says so. Replaces any
+    /// contracts set before — single-contract callers only; runs
+    /// with several contracts use [`Monitor::set_contracts`].
     pub fn set_contract(&mut self, name: &str, version: &str) {
-        self.contract = Some((name.to_string(), version.to_string()));
+        self.contracts = vec![(name.to_string(), version.to_string())];
+    }
+
+    /// The data contracts in force for this run, as (name, version)
+    /// pairs. The pipeline collects these from its stages
+    /// (`Stage::contracts`); the monitor never invents them. Sorted
+    /// + deduped so the report is deterministic. Replaces any
+    /// contracts set before.
+    pub fn set_contracts(&mut self, contracts: &[(&str, &str)]) {
+        let mut v: Vec<(String, String)> = contracts
+            .iter()
+            .map(|(n, ver)| (n.to_string(), ver.to_string()))
+            .collect();
+        v.sort();
+        v.dedup();
+        self.contracts = v;
     }
 
     /// The stage order this run was expected to execute.
@@ -397,8 +426,13 @@ impl Monitor {
             .stages
             .iter()
             .map(|s| {
+                // saturating_sub: an expanding stage (chunk turns 2
+                // docs into 4 filemeta+chunks) drops nothing — a
+                // plain subtraction would underflow and panic in
+                // debug. Found wiring the ingest path (C8ing), whose
+                // chunk stage expands by construction.
                 let drop_pct = if s.comparable && s.records_in > 0 {
-                    (s.records_in - s.records_out) * PERCENT_SCALE / s.records_in
+                    s.records_in.saturating_sub(s.records_out) * PERCENT_SCALE / s.records_in
                 } else {
                     0
                 };
@@ -447,7 +481,9 @@ impl Monitor {
             .map(|s| {
                 (
                     s,
-                    (s.records_in - s.records_out) * PERCENT_SCALE / s.records_in,
+                    // saturating_sub, as above: expansion is a 0%
+                    // drop, never an underflow.
+                    s.records_in.saturating_sub(s.records_out) * PERCENT_SCALE / s.records_in,
                 )
             })
             .max_by_key(|(_, pct)| *pct);
@@ -473,21 +509,37 @@ impl Monitor {
         }
     }
 
-    // -- Schema: contract name+version in force, else uncontracted. -----
+    // -- Schema: contract name+version(s) in force, else uncontracted. --
 
     fn eval_schema(&self) -> PillarReport {
-        match &self.contract {
-            Some((name, version)) => PillarReport {
-                status: Status::Ok,
-                reason: format!("contract {name}@{version} in force"),
-                details: json!({"contract": format!("{name}@{version}")}),
-            },
-            None => PillarReport {
+        if self.contracts.is_empty() {
+            return PillarReport {
                 status: Status::Warn,
                 reason: "no data contract in force — schema drift unguarded (uncontracted)"
                     .to_string(),
-                details: json!({"contract": Value::Null}),
-            },
+                details: json!({"contract": Value::Null, "contracts": []}),
+            };
+        }
+        let refs: Vec<String> = self
+            .contracts
+            .iter()
+            .map(|(name, version)| format!("{name}@{version}"))
+            .collect();
+        // "contract" is the first (sorted) ref, kept for
+        // single-contract consumers; "contracts" is the full list.
+        let details = json!({"contract": refs[0], "contracts": refs});
+        if refs.len() == 1 {
+            PillarReport {
+                status: Status::Ok,
+                reason: format!("contract {} in force", refs[0]),
+                details,
+            }
+        } else {
+            PillarReport {
+                status: Status::Ok,
+                reason: format!("{} contracts in force: {}", refs.len(), refs.join(", ")),
+                details,
+            }
         }
     }
 
@@ -777,6 +829,20 @@ mod tests {
     }
 
     #[test]
+    fn volume_ok_comparable_expansion_drops_nothing() {
+        // chunk turns 2 docs into 4 filemeta+chunks: expansion is a
+        // 0% drop, never an underflow panic. Found wiring the ingest
+        // path (C8ing), whose chunk stage expands by construction —
+        // the plain subtraction used to panic here in debug.
+        let mut m = Monitor::new("expand", STARTED_AT);
+        m.set_input_records(2);
+        m.record_stage("chunk", 2, 4, true);
+        let r = m.report();
+        assert_eq!(r.pillars.volume.status, Status::Ok);
+        assert_eq!(r.pillars.volume.details["stages"][0]["drop_pct"], 0);
+    }
+
+    #[test]
     fn volume_ignores_incomparable_drop() {
         // docs -> chunks is a unit change, not a loss: 100 docs in,
         // 0 chunks out is NOT a volume verdict (the quality pillar
@@ -803,6 +869,46 @@ mod tests {
         let r = m.report();
         assert_eq!(r.pillars.schema.status, Status::Warn);
         assert!(r.pillars.schema.details["contract"].is_null());
+    }
+
+    #[test]
+    fn schema_ok_multiple_contracts() {
+        // The ingest path seals two contracts (chunk@1.0.0 +
+        // manifest@1.1.0): the pillar lists both, sorted, with the
+        // first kept in "contract" for single-contract consumers.
+        // A duplicate ref is deduped, never double-counted.
+        let mut m = Monitor::new("multi", STARTED_AT);
+        m.set_contracts(&[
+            ("manifest", "1.1.0"),
+            ("chunk", "1.0.0"),
+            ("chunk", "1.0.0"),
+        ]);
+        let r = m.report();
+        assert_eq!(r.pillars.schema.status, Status::Ok);
+        assert!(r.pillars.schema.reason.contains("2 contracts in force"));
+        assert!(r.pillars.schema.reason.contains("chunk@1.0.0"));
+        assert!(r.pillars.schema.reason.contains("manifest@1.1.0"));
+        assert_eq!(r.pillars.schema.details["contracts"][0], "chunk@1.0.0");
+        assert_eq!(r.pillars.schema.details["contracts"][1], "manifest@1.1.0");
+        assert_eq!(
+            r.pillars.schema.details["contracts"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(r.pillars.schema.details["contract"], "chunk@1.0.0");
+    }
+
+    #[test]
+    fn set_contract_replaces_contract_list() {
+        // Single-contract callers overwrite whatever was set before.
+        let mut m = Monitor::new("replace", STARTED_AT);
+        m.set_contracts(&[("chunk", "1.0.0"), ("manifest", "1.1.0")]);
+        m.set_contract("evidence-db", "3.2.0");
+        let r = m.report();
+        assert_eq!(r.pillars.schema.details["contract"], "evidence-db@3.2.0");
+        assert_eq!(
+            r.pillars.schema.details["contracts"].as_array().unwrap().len(),
+            1
+        );
     }
 
     // -- Quality ----------------------------------------------------------
@@ -905,7 +1011,7 @@ mod tests {
     fn worst_status_is_max_over_pillars() {
         // Healthy except uncontracted schema (WARN) -> worst WARN.
         let mut m = healthy_monitor();
-        m.contract = None;
+        m.contracts.clear();
         assert_eq!(m.report().worst, Status::Warn);
         // Plus a FAIL pillar -> worst FAIL.
         let mut m2 = healthy_monitor();
