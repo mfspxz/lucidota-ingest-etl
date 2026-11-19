@@ -44,6 +44,8 @@ pub use embed_lane::{
     SqliteDoneSet,
 };
 pub use flow::{
-    run_pipeline, PipelineConfig, PipelineError, PipelineRun,
+    run_pipeline, validate_chunk_for_embed, validate_chunk_for_extract,
+    validate_source_doc_for_parse, validate_stage_item_for_stage, BoundaryViolation,
+    PipelineConfig, PipelineError, PipelineRun,
 };
 pub use receipt::{PipelineReceipt, StageReceipt};

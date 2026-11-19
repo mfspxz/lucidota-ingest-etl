@@ -23,14 +23,30 @@
 //!
 //! Wall-clock timestamps appear only in receipts (run manifest), never in
 //! data files. Data files are byte-deterministic for identical input trees.
+//!
+//! C7 boundary validation (BENCHMARK.md §5 steal #6): NormalizeStage and
+//! ChunkStage validate every output record at their output boundary
+//! (`validate_normalize_output` / `validate_chunking_output`) — required
+//! fields present, JSON types correct, required strings non-empty, sizes
+//! within the C4 limits (`MAX_DOC_BYTES` for normalized text,
+//! `MAX_JSON_BYTES` for chunk text, `MAX_JSON_DEPTH` for payload depth).
+//! This crate has NO quarantine path: an invalid record aborts the run
+//! via the stage's existing error channel (`StageError::Failed`, which
+//! the pipeline turns into `PipelineError::StageFailed` with no manifest
+//! sealed) — the same fail-closed channel ValidateStage uses downstream.
+//! Never a panic, never a silent drop, never passed downstream.
 
 use crate::{Check, Metrics, Record, Stage, StageError, StageKind, StageOutput};
 use etl_bounded_io::{
     read_file_to_string_capped, BoundedReadError, DEFAULT_MAX_PROVIDER_BYTES,
 };
+use organelle_contracts::limits::{
+    check_value_depth, JsonLimitError, MAX_DOC_BYTES, MAX_JSON_BYTES,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -375,6 +391,302 @@ pub fn edge_id(a: &str, b: &str, chunk_id: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// C7: stage-output boundary validation (BENCHMARK.md §5 steal #6).
+//
+// Records here are untyped JSON (`Record.payload: Value`), so every
+// invalid shape is constructible and checked: missing field, wrong
+// JSON type, empty required string, oversize text, over-deep payload,
+// invalid range, inconsistent derived field (`text_norm_chars` must
+// equal the char count of `text_norm`). One `validate_*` fn per
+// boundary, pure and unit-testable; the stages call them on every
+// output record and fail the run via `StageError` on the first
+// violation (this crate's existing error channel — there is no
+// quarantine path here).
+// ---------------------------------------------------------------------------
+
+/// A typed reason a record failed a stage-output boundary gate.
+/// The Display form always names the boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundaryViolation {
+    /// A required field is absent from the payload.
+    MissingField { boundary: &'static str, field: &'static str },
+    /// A field is present but has the wrong JSON type (including null
+    /// where a value is required).
+    WrongType { boundary: &'static str, field: &'static str, expected: &'static str },
+    /// A required string field is empty.
+    EmptyString { boundary: &'static str, field: &'static str },
+    /// A field's bytes exceed a C4 limit.
+    Oversize { boundary: &'static str, field: &'static str, bytes: usize, max: usize },
+    /// A JSON value nests deeper than `MAX_JSON_DEPTH`.
+    TooDeep { boundary: &'static str, field: &'static str, depth: usize, max: usize },
+    /// A numeric range is invalid (start > end).
+    InvalidRange { boundary: &'static str, field: &'static str, detail: String },
+    /// A derived field disagrees with the field it derives from.
+    Mismatch { boundary: &'static str, field: &'static str, detail: String },
+}
+
+impl fmt::Display for BoundaryViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BoundaryViolation::MissingField { boundary, field } => {
+                write!(f, "{boundary}: missing field `{field}`")
+            }
+            BoundaryViolation::WrongType { boundary, field, expected } => {
+                write!(
+                    f,
+                    "{boundary}: field `{field}` has the wrong JSON type (expected {expected})"
+                )
+            }
+            BoundaryViolation::EmptyString { boundary, field } => {
+                write!(f, "{boundary}: field `{field}` is empty")
+            }
+            BoundaryViolation::Oversize { boundary, field, bytes, max } => {
+                write!(
+                    f,
+                    "{boundary}: field `{field}` is {bytes} bytes, exceeds limit of {max}"
+                )
+            }
+            BoundaryViolation::TooDeep { boundary, field, depth, max } => {
+                write!(
+                    f,
+                    "{boundary}: field `{field}` nests {depth} deep, exceeds limit of {max}"
+                )
+            }
+            BoundaryViolation::InvalidRange { boundary, field, detail } => {
+                write!(f, "{boundary}: field `{field}` has an invalid range: {detail}")
+            }
+            BoundaryViolation::Mismatch { boundary, field, detail } => {
+                write!(f, "{boundary}: field `{field}` is inconsistent: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BoundaryViolation {}
+
+/// A required field: absent → `MissingField`, JSON null → `WrongType`
+/// (null is a value of the wrong type, not an absence).
+fn req_field<'a>(
+    payload: &'a Value,
+    field: &'static str,
+    boundary: &'static str,
+) -> Result<&'a Value, BoundaryViolation> {
+    match payload.get(field) {
+        Some(v) if !v.is_null() => Ok(v),
+        Some(_) => Err(BoundaryViolation::WrongType {
+            boundary,
+            field,
+            expected: "non-null value",
+        }),
+        None => Err(BoundaryViolation::MissingField { boundary, field }),
+    }
+}
+
+fn req_string<'a>(
+    payload: &'a Value,
+    field: &'static str,
+    boundary: &'static str,
+) -> Result<&'a str, BoundaryViolation> {
+    let v = req_field(payload, field, boundary)?;
+    v.as_str().ok_or(BoundaryViolation::WrongType {
+        boundary,
+        field,
+        expected: "string",
+    })
+}
+
+fn req_nonempty_string<'a>(
+    payload: &'a Value,
+    field: &'static str,
+    boundary: &'static str,
+) -> Result<&'a str, BoundaryViolation> {
+    let s = req_string(payload, field, boundary)?;
+    if s.is_empty() {
+        return Err(BoundaryViolation::EmptyString { boundary, field });
+    }
+    Ok(s)
+}
+
+fn req_u64(
+    payload: &Value,
+    field: &'static str,
+    boundary: &'static str,
+) -> Result<u64, BoundaryViolation> {
+    let v = req_field(payload, field, boundary)?;
+    v.as_u64().ok_or(BoundaryViolation::WrongType {
+        boundary,
+        field,
+        expected: "unsigned integer",
+    })
+}
+
+/// An optional string field: absent or null → `None`; any other
+/// non-string value → `WrongType`.
+fn opt_string<'a>(
+    payload: &'a Value,
+    field: &'static str,
+    boundary: &'static str,
+) -> Result<Option<&'a str>, BoundaryViolation> {
+    match payload.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().map(Some).ok_or(BoundaryViolation::WrongType {
+            boundary,
+            field,
+            expected: "string or null",
+        }),
+    }
+}
+
+fn check_depth(
+    value: &Value,
+    field: &'static str,
+    boundary: &'static str,
+) -> Result<(), BoundaryViolation> {
+    if let Err(JsonLimitError::TooDeep { depth, max }) = check_value_depth(value) {
+        return Err(BoundaryViolation::TooDeep { boundary, field, depth, max });
+    }
+    Ok(())
+}
+
+/// Shared shape of a normalized file record — the NormalizeStage
+/// output (`kind: "file"`) and the ChunkStage filemeta record
+/// (`kind: "filemeta"`) carry the same fields.
+fn validate_file_record(
+    payload: &Value,
+    boundary: &'static str,
+    kind: &'static str,
+) -> Result<(), BoundaryViolation> {
+    let k = req_string(payload, "kind", boundary)?;
+    if k != kind {
+        return Err(BoundaryViolation::WrongType {
+            boundary,
+            field: "kind",
+            expected: kind,
+        });
+    }
+    req_nonempty_string(payload, "corpus", boundary)?;
+    req_nonempty_string(payload, "rel_path", boundary)?;
+    req_u64(payload, "size_bytes", boundary)?;
+    req_u64(payload, "mtime_unix", boundary)?;
+    req_nonempty_string(payload, "sha256_raw", boundary)?;
+    req_nonempty_string(payload, "content_id", boundary)?;
+    // text_norm may legitimately be empty (an empty file normalizes
+    // to "") — but it must be a string within MAX_DOC_BYTES.
+    let text_norm = req_string(payload, "text_norm", boundary)?;
+    if text_norm.len() > MAX_DOC_BYTES {
+        return Err(BoundaryViolation::Oversize {
+            boundary,
+            field: "text_norm",
+            bytes: text_norm.len(),
+            max: MAX_DOC_BYTES,
+        });
+    }
+    let chars = req_u64(payload, "text_norm_chars", boundary)?;
+    let actual = text_norm.chars().count() as u64;
+    if chars != actual {
+        return Err(BoundaryViolation::Mismatch {
+            boundary,
+            field: "text_norm_chars",
+            detail: format!("recorded {chars} but text_norm has {actual} chars"),
+        });
+    }
+    opt_string(payload, "source_created", boundary)?;
+    opt_string(payload, "source_published", boundary)?;
+    opt_string(payload, "source_share_url", boundary)?;
+    if let Some(extra) = payload.get("frontmatter_extra") {
+        if !extra.is_null() {
+            if !extra.is_object() {
+                return Err(BoundaryViolation::WrongType {
+                    boundary,
+                    field: "frontmatter_extra",
+                    expected: "object",
+                });
+            }
+            check_depth(extra, "frontmatter_extra", boundary)?;
+        }
+    }
+    check_depth(payload, "payload", boundary)?;
+    Ok(())
+}
+
+/// Validate a NormalizeStage output record at the normalize→chunk
+/// boundary. Skipped passthrough records (walk-marked `too_large` /
+/// `non_utf8`, emitted unchanged) are checked for the walk shape they
+/// must carry; normalized records go through the file-record check.
+/// Pure and unit-testable.
+pub fn validate_normalize_output(record: &Record) -> Result<(), BoundaryViolation> {
+    const B: &'static str = "normalize-output";
+    let p = &record.payload;
+    if p.get("skipped").is_some() {
+        let k = req_string(p, "kind", B)?;
+        if k != "file" {
+            return Err(BoundaryViolation::WrongType {
+                boundary: B,
+                field: "kind",
+                expected: "file",
+            });
+        }
+        req_nonempty_string(p, "corpus", B)?;
+        req_nonempty_string(p, "rel_path", B)?;
+        req_u64(p, "size_bytes", B)?;
+        req_u64(p, "mtime_unix", B)?;
+        req_nonempty_string(p, "sha256_raw", B)?;
+        req_nonempty_string(p, "skipped", B)?;
+        check_depth(p, "payload", B)?;
+        return Ok(());
+    }
+    validate_file_record(p, B, "file")
+}
+
+/// Validate a ChunkStage output record at the chunk→embed/graph
+/// boundary: `filemeta` records go through the file-record check,
+/// `chunk` records through the chunk check. Pure and unit-testable.
+pub fn validate_chunking_output(record: &Record) -> Result<(), BoundaryViolation> {
+    const B: &'static str = "chunk-output";
+    let p = &record.payload;
+    let kind = req_string(p, "kind", B)?;
+    match kind {
+        "filemeta" => validate_file_record(p, B, "filemeta"),
+        "chunk" => {
+            req_nonempty_string(p, "corpus", B)?;
+            req_nonempty_string(p, "rel_path", B)?;
+            req_nonempty_string(p, "content_id", B)?;
+            req_nonempty_string(p, "chunk_id", B)?;
+            req_u64(p, "chunk_idx", B)?;
+            let start = req_u64(p, "body_start", B)?;
+            let end = req_u64(p, "body_end", B)?;
+            if start > end {
+                return Err(BoundaryViolation::InvalidRange {
+                    boundary: B,
+                    field: "body_start/body_end",
+                    detail: format!("body_start {start} > body_end {end}"),
+                });
+            }
+            req_u64(p, "overlap_chars", B)?;
+            let text = req_nonempty_string(p, "text", B)?;
+            if text.len() > MAX_JSON_BYTES {
+                return Err(BoundaryViolation::Oversize {
+                    boundary: B,
+                    field: "text",
+                    bytes: text.len(),
+                    max: MAX_JSON_BYTES,
+                });
+            }
+            req_u64(p, "mtime_unix", B)?;
+            opt_string(p, "source_created", B)?;
+            opt_string(p, "source_published", B)?;
+            check_depth(p, "payload", B)?;
+            Ok(())
+        }
+        _ => Err(BoundaryViolation::WrongType {
+            boundary: B,
+            field: "kind",
+            expected: "\"chunk\" or \"filemeta\"",
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Stages
 // ---------------------------------------------------------------------------
 
@@ -557,6 +869,15 @@ impl Stage for NormalizeStage {
             }
             records.push(Record::new(payload));
         }
+        // C7 output gate: every record is validated at the
+        // normalize→chunk boundary before it leaves the stage. This
+        // crate has no quarantine path — the existing fail-closed
+        // channel is StageError, which aborts the run with no manifest
+        // sealed (same as ValidateStage downstream).
+        for r in &records {
+            validate_normalize_output(r)
+                .map_err(|v| StageError::Failed("normalize".into(), v.to_string()))?;
+        }
         let n = records.len();
         Ok(StageOutput {
             records,
@@ -628,6 +949,15 @@ impl Stage for ChunkStage {
                     "source_published": p["source_published"],
                 })));
             }
+        }
+        // C7 output gate: every record is validated at the
+        // chunk→embed/graph boundary before it leaves the stage. This
+        // crate has no quarantine path — the existing fail-closed
+        // channel is StageError, which aborts the run with no manifest
+        // sealed (same as ValidateStage downstream).
+        for r in &records {
+            validate_chunking_output(r)
+                .map_err(|v| StageError::Failed("chunk".into(), v.to_string()))?;
         }
         let n = records.len();
         Ok(StageOutput {
@@ -1453,5 +1783,271 @@ printf '{"model":"stub","dims":3}\n' > "$3"
             normalize_text(text),
             "clean text must pass through scrubbing unchanged"
         );
+    }
+
+    // C7 boundary-gate tests. Records here are untyped JSON, so every
+    // invalid shape is constructible and asserted: missing field,
+    // wrong type, empty string, oversize, over-deep, invalid range,
+    // inconsistent derived field. Direct-validator tests prove the
+    // typed reason; stage-run tests prove the gate wiring (invalid
+    // output aborts the run via StageError naming the boundary).
+
+    fn valid_file_payload() -> Value {
+        json!({
+            "kind": "file", "corpus": "test", "rel_path": "n.md",
+            "size_bytes": 12, "mtime_unix": 0,
+            "sha256_raw": "ab".repeat(32),
+            "content_id": "cd".repeat(32),
+            "text_norm": "# Notes\n",
+            "text_norm_chars": 8,
+            "source_created": null, "source_published": null,
+            "source_share_url": null,
+        })
+    }
+
+    fn valid_chunk_payload() -> Value {
+        json!({
+            "kind": "chunk", "corpus": "test", "rel_path": "n.md",
+            "content_id": "cd".repeat(32), "chunk_id": "ef".repeat(32),
+            "chunk_idx": 0, "body_start": 0, "body_end": 8,
+            "overlap_chars": 0, "text": "# Notes\n",
+            "mtime_unix": 0, "source_created": null, "source_published": null,
+        })
+    }
+
+    #[test]
+    fn c7_valid_normalize_chunk_and_filemeta_records_pass() {
+        let file = Record::new(valid_file_payload());
+        assert!(validate_normalize_output(&file).is_ok());
+        // The record is unchanged by validation (pure gate).
+        assert_eq!(file.payload, valid_file_payload());
+        let chunk = Record::new(valid_chunk_payload());
+        assert!(validate_chunking_output(&chunk).is_ok());
+        let mut meta = valid_file_payload();
+        meta["kind"] = json!("filemeta");
+        assert!(validate_chunking_output(&Record::new(meta)).is_ok());
+    }
+
+    #[test]
+    fn c7_normalize_missing_field_rejected() {
+        let mut p = valid_file_payload();
+        p.as_object_mut().unwrap().remove("corpus");
+        let err = validate_normalize_output(&Record::new(p)).unwrap_err();
+        assert_eq!(
+            err,
+            BoundaryViolation::MissingField { boundary: "normalize-output", field: "corpus" }
+        );
+        assert!(err.to_string().starts_with("normalize-output:"), "{err}");
+        // A null where a value is required is a wrong type, not a miss.
+        let mut p = valid_file_payload();
+        p["rel_path"] = Value::Null;
+        let err = validate_normalize_output(&Record::new(p)).unwrap_err();
+        assert!(matches!(
+            err,
+            BoundaryViolation::WrongType {
+                boundary: "normalize-output",
+                field: "rel_path",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn c7_normalize_wrong_type_rejected() {
+        for (field, bad) in [
+            ("size_bytes", json!("12")),
+            ("mtime_unix", json!("0")),
+            ("text_norm", json!(42)),
+            ("text_norm_chars", json!("8")),
+            ("source_created", json!(20260101)),
+            ("frontmatter_extra", json!([1, 2])),
+        ] {
+            let mut p = valid_file_payload();
+            p[field] = bad;
+            let err = validate_normalize_output(&Record::new(p)).unwrap_err();
+            assert!(
+                matches!(err, BoundaryViolation::WrongType { field: f, .. } if f == field),
+                "field {field}: {err}"
+            );
+            assert!(err.to_string().starts_with("normalize-output:"), "{err}");
+        }
+    }
+
+    #[test]
+    fn c7_normalize_empty_string_rejected() {
+        for field in ["corpus", "rel_path", "sha256_raw", "content_id"] {
+            let mut p = valid_file_payload();
+            p[field] = json!("");
+            let err = validate_normalize_output(&Record::new(p)).unwrap_err();
+            assert_eq!(
+                err,
+                BoundaryViolation::EmptyString { boundary: "normalize-output", field }
+            );
+        }
+        // Empty text_norm is LEGITIMATE (an empty file normalizes to
+        // "") — it must pass.
+        let mut p = valid_file_payload();
+        p["text_norm"] = json!("");
+        p["text_norm_chars"] = json!(0);
+        assert!(validate_normalize_output(&Record::new(p)).is_ok());
+    }
+
+    #[test]
+    fn c7_normalize_oversize_chars_mismatch_and_too_deep_rejected() {
+        // Oversize: normalized text past MAX_DOC_BYTES.
+        let mut p = valid_file_payload();
+        p["text_norm"] = json!("x".repeat(MAX_DOC_BYTES + 1));
+        p["text_norm_chars"] = json!(MAX_DOC_BYTES + 1);
+        let err = validate_normalize_output(&Record::new(p)).unwrap_err();
+        assert_eq!(
+            err,
+            BoundaryViolation::Oversize {
+                boundary: "normalize-output",
+                field: "text_norm",
+                bytes: MAX_DOC_BYTES + 1,
+                max: MAX_DOC_BYTES
+            }
+        );
+        // Inconsistent derived field: chars count disagrees with text.
+        let mut p = valid_file_payload();
+        p["text_norm_chars"] = json!(999);
+        let err = validate_normalize_output(&Record::new(p)).unwrap_err();
+        assert!(matches!(
+            err,
+            BoundaryViolation::Mismatch { boundary: "normalize-output", field: "text_norm_chars", .. }
+        ));
+        assert!(err.to_string().contains("recorded 999 but text_norm has 8"), "{err}");
+        // Too deep: frontmatter_extra nesting past MAX_JSON_DEPTH.
+        let mut deep = json!("leaf");
+        for _ in 0..65 {
+            deep = json!({"n": deep});
+        }
+        let mut p = valid_file_payload();
+        p["frontmatter_extra"] = deep;
+        let err = validate_normalize_output(&Record::new(p)).unwrap_err();
+        assert!(matches!(
+            err,
+            BoundaryViolation::TooDeep { boundary: "normalize-output", field: "frontmatter_extra", depth: 65, max: 64 }
+        ));
+    }
+
+    #[test]
+    fn c7_chunk_missing_wrongtype_empty_range_oversize_rejected() {
+        // Missing field.
+        let mut p = valid_chunk_payload();
+        p.as_object_mut().unwrap().remove("chunk_id");
+        let err = validate_chunking_output(&Record::new(p)).unwrap_err();
+        assert_eq!(
+            err,
+            BoundaryViolation::MissingField { boundary: "chunk-output", field: "chunk_id" }
+        );
+        // Wrong type.
+        let mut p = valid_chunk_payload();
+        p["chunk_idx"] = json!("0");
+        let err = validate_chunking_output(&Record::new(p)).unwrap_err();
+        assert!(matches!(
+            err,
+            BoundaryViolation::WrongType { boundary: "chunk-output", field: "chunk_idx", .. }
+        ));
+        // Empty string.
+        for field in ["content_id", "chunk_id", "text"] {
+            let mut p = valid_chunk_payload();
+            p[field] = json!("");
+            let err = validate_chunking_output(&Record::new(p)).unwrap_err();
+            assert_eq!(
+                err,
+                BoundaryViolation::EmptyString { boundary: "chunk-output", field }
+            );
+        }
+        // Invalid range: body_start past body_end.
+        let mut p = valid_chunk_payload();
+        p["body_start"] = json!(9);
+        let err = validate_chunking_output(&Record::new(p)).unwrap_err();
+        assert!(matches!(
+            err,
+            BoundaryViolation::InvalidRange { boundary: "chunk-output", field: "body_start/body_end", .. }
+        ));
+        assert!(err.to_string().contains("body_start 9 > body_end 8"), "{err}");
+        // Oversize: chunk text past MAX_JSON_BYTES.
+        let mut p = valid_chunk_payload();
+        p["text"] = json!("x".repeat(MAX_JSON_BYTES + 1));
+        let err = validate_chunking_output(&Record::new(p)).unwrap_err();
+        assert!(matches!(
+            err,
+            BoundaryViolation::Oversize { boundary: "chunk-output", field: "text", max: MAX_JSON_BYTES, .. }
+        ));
+        // Wrong kind entirely.
+        let mut p = valid_chunk_payload();
+        p["kind"] = json!("entity");
+        let err = validate_chunking_output(&Record::new(p)).unwrap_err();
+        assert!(matches!(
+            err,
+            BoundaryViolation::WrongType { boundary: "chunk-output", field: "kind", .. }
+        ));
+    }
+
+    #[test]
+    fn c7_skipped_passthrough_records_validated() {
+        let skipped = Record::new(json!({
+            "kind": "file", "corpus": "test", "rel_path": "big.bin",
+            "size_bytes": 3_000_000, "mtime_unix": 0,
+            "sha256_raw": "ab".repeat(32), "skipped": "too_large",
+        }));
+        assert!(validate_normalize_output(&skipped).is_ok());
+        let mut p = skipped.payload.clone();
+        p.as_object_mut().unwrap().remove("rel_path");
+        let err = validate_normalize_output(&Record::new(p)).unwrap_err();
+        assert_eq!(
+            err,
+            BoundaryViolation::MissingField { boundary: "normalize-output", field: "rel_path" }
+        );
+    }
+
+    #[test]
+    fn c7_normalize_stage_run_aborts_on_invalid_output() {
+        // Input missing `corpus`: normalize copies the null into its
+        // output, and the output gate fails the run with the typed
+        // reason naming the boundary — the record never goes downstream.
+        let input = vec![Record::new(json!({
+            "kind": "file", "rel_path": "n.md",
+            "size_bytes": 8, "mtime_unix": 0,
+            "sha256_raw": "ab".repeat(32), "text": "# Notes\n",
+        }))];
+        let err = NormalizeStage.run(&input).unwrap_err();
+        assert!(err.to_string().contains("normalize-output"), "{err}");
+        assert!(err.to_string().contains("corpus"), "{err}");
+    }
+
+    #[test]
+    fn c7_chunk_stage_run_aborts_on_invalid_output() {
+        // Input missing `content_id`: the filemeta + chunk records
+        // carry an empty content_id, and the output gate fails the run.
+        let input = vec![Record::new(json!({
+            "kind": "file", "corpus": "test", "rel_path": "n.md",
+            "size_bytes": 8, "mtime_unix": 0,
+            "sha256_raw": "ab".repeat(32),
+            "text_norm": "# Notes\n", "text_norm_chars": 8,
+        }))];
+        let err = ChunkStage { size: CHUNK_SIZE, overlap: CHUNK_OVERLAP }
+            .run(&input)
+            .unwrap_err();
+        assert!(err.to_string().contains("chunk-output"), "{err}");
+        assert!(err.to_string().contains("content_id"), "{err}");
+    }
+
+    #[test]
+    fn c7_chunk_stage_run_accepts_valid_normalize_output() {
+        // The gate must not reject the records NormalizeStage actually
+        // produces: normalize → chunk end to end over one doc.
+        let input = vec![Record::new(json!({
+            "kind": "file", "corpus": "test", "rel_path": "n.md",
+            "size_bytes": 8, "mtime_unix": 0,
+            "sha256_raw": sha256_hex(b"# Notes\n"), "text": "# Notes\n",
+        }))];
+        let normed = NormalizeStage.run(&input).expect("normalize runs");
+        let chunked = ChunkStage { size: CHUNK_SIZE, overlap: CHUNK_OVERLAP }
+            .run(&normed.records)
+            .expect("chunk runs over valid normalize output");
+        assert_eq!(chunked.records.len(), 2, "filemeta + 1 chunk");
     }
 }

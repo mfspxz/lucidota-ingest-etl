@@ -25,5 +25,8 @@ pub mod flow;
 pub mod mappers;
 pub mod receipt;
 
-pub use flow::{run_parse, ParseConfig, ParseError, ParseOutcome, ParseRun, QuarantineRecord};
+pub use flow::{
+    run_parse, validate_parse_chunk, validate_parsed_doc, BoundaryViolation, ParseConfig,
+    ParseError, ParseOutcome, ParseRun, QuarantineRecord,
+};
 pub use receipt::{ParseReceipt, StageReceipt};

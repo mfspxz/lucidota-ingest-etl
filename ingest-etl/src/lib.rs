@@ -29,6 +29,9 @@ pub mod receipt;
 pub mod stage;
 
 pub use checks::{Check, CheckResult};
+pub use ingest_stages::{
+    validate_chunking_output, validate_normalize_output, BoundaryViolation,
+};
 pub use manifest::RunManifest;
 pub use pipeline::{Pipeline, PipelineError};
 pub use receipt::{StageReceipt, ETL_PIPELINE_VERSION};

@@ -16,6 +16,13 @@
 //! violation, duplicate input chunk ids) aborts the RUN with an Err —
 //! no partial run is ever returned as success.
 //!
+//! C7 input gate (`validate_embed_request`): every chunk's embed
+//! request is validated BEFORE any provider call — non-empty chunk id,
+//! non-blank text, text within `MAX_JSON_BYTES`. An invalid request
+//! quarantines with a typed reason naming the `embed-input` boundary
+//! (existing `QuarantineRecord` mechanism, dimensions 0 — no vector
+//! was ever produced) and never reaches the provider.
+//!
 //! Outage behavior: a `Retryable` provider failure exhausts the
 //! configured retry budget (WO-120 backoff) and then records the whole
 //! batch's chunks as failed-retryable. The run still completes and
@@ -54,9 +61,11 @@ use crate::provider::{
     ProviderRejection,
 };
 use crate::receipt::{EmbedReceipt, ProviderProvenance, StageReceipt};
+use organelle_contracts::limits::MAX_JSON_BYTES;
 use organelle_contracts::{Chunk, Embedding};
 use organelle_host::{CallContext, Host, OrganelleError};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -184,6 +193,70 @@ impl EmbedRun {
     }
 }
 
+// ---------------------------------------------------------------------------
+// C7: embed-input boundary validation (BENCHMARK.md §5 steal #6).
+//
+// The embed stage's input boundary is the `EmbedRequest` built from
+// each input chunk. Every request is validated before any provider
+// call: the chunk id must be non-empty, the text must be non-blank
+// (the provider substitutes `" "` for empty/whitespace-only text —
+// the stage refuses to send degenerate input at all), and the text
+// must fit `MAX_JSON_BYTES`. A violation quarantines the chunk with
+// the typed reason below, via the stage's existing `QuarantineRecord`
+// mechanism — never a panic, never a silent drop, never sent to the
+// provider. Missing-field / wrong-type shapes are impossible at this
+// typed boundary by construction (requests are built from typed
+// `Chunk`s); serde enforces them where JSON is deserialized.
+// ---------------------------------------------------------------------------
+
+/// A typed reason a request failed the `embed-input` boundary gate.
+/// The Display form always names the boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundaryViolation {
+    /// A required string field is empty or blank.
+    EmptyString { field: &'static str },
+    /// A field's bytes exceed a C4 limit.
+    Oversize { field: &'static str, bytes: usize, max: usize },
+}
+
+impl fmt::Display for BoundaryViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BoundaryViolation::EmptyString { field } => {
+                write!(f, "embed-input: field `{field}` is empty or blank")
+            }
+            BoundaryViolation::Oversize { field, bytes, max } => {
+                write!(
+                    f,
+                    "embed-input: field `{field}` is {bytes} bytes, exceeds limit of {max}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for BoundaryViolation {}
+
+/// Validate an `EmbedRequest` at the embed-input boundary: non-empty
+/// chunk id, non-blank text, text within `MAX_JSON_BYTES`. Pure and
+/// unit-testable.
+pub fn validate_embed_request(req: &EmbedRequest) -> Result<(), BoundaryViolation> {
+    if req.chunk_id.is_empty() {
+        return Err(BoundaryViolation::EmptyString { field: "chunk_id" });
+    }
+    if req.text.trim().is_empty() {
+        return Err(BoundaryViolation::EmptyString { field: "text" });
+    }
+    if req.text.len() > MAX_JSON_BYTES {
+        return Err(BoundaryViolation::Oversize {
+            field: "text",
+            bytes: req.text.len(),
+            max: MAX_JSON_BYTES,
+        });
+    }
+    Ok(())
+}
+
 /// Run the full embed flow over `chunks` with the given provider.
 pub fn run_embed(
     host: &Arc<Host>,
@@ -216,7 +289,30 @@ pub fn run_embed(
         HashMap::new();
 
     let batch_size = config.batch_size.max(1);
-    let batches: Vec<&[Chunk]> = chunks.chunks(batch_size).collect();
+    // C7 input gate: validate every chunk's embed request BEFORE any
+    // provider call. Invalid requests quarantine with the typed reason
+    // (vector id computable from the chunk + provider identity even
+    // with no vector; dimensions 0 — nothing was ever embedded) and
+    // never reach the provider. Only valid chunks are batched.
+    let mut valid_chunks: Vec<Chunk> = Vec::with_capacity(chunks.len());
+    for c in chunks {
+        let req = chunk_to_embed_request(c);
+        match validate_embed_request(&req) {
+            Ok(()) => valid_chunks.push(c.clone()),
+            Err(v) => quarantined.push(QuarantineRecord {
+                chunk_id: c.chunk_id.clone(),
+                vector_id: vector_id_for(
+                    provider.model_id(),
+                    provider.provider_id(),
+                    &config.input_type,
+                    c,
+                ),
+                dimensions: 0,
+                reason: v.to_string(),
+            }),
+        }
+    }
+    let batches: Vec<&[Chunk]> = valid_chunks.chunks(batch_size).collect();
     for (batch_idx, batch) in batches.iter().enumerate() {
         // Pacing (WO-FB1-U3): sleep before every batch after the first,
         // only when explicitly enabled.
@@ -1040,6 +1136,153 @@ mod tests {
         bad.dimensions = 3;
         let err = check_embedding_shape(&bad).unwrap_err();
         assert!(err.contains("dimensions 3 != vector length 2"), "{err}");
+    }
+
+    // C7 input-gate tests.
+
+    fn valid_request() -> EmbedRequest {
+        EmbedRequest { chunk_id: "c1".into(), text: "hello world".into() }
+    }
+
+    #[test]
+    fn c7_valid_request_passes_unchanged() {
+        let req = valid_request();
+        assert!(validate_embed_request(&req).is_ok());
+        assert_eq!(req, valid_request(), "validation is pure: input unchanged");
+    }
+
+    #[test]
+    fn c7_empty_chunk_id_rejected() {
+        let req = EmbedRequest { chunk_id: String::new(), ..valid_request() };
+        let err = validate_embed_request(&req).unwrap_err();
+        assert_eq!(err, BoundaryViolation::EmptyString { field: "chunk_id" });
+        assert!(err.to_string().starts_with("embed-input:"), "{err}");
+    }
+
+    #[test]
+    fn c7_empty_and_blank_text_rejected() {
+        for text in ["", "   ", "\n\t "] {
+            let req = EmbedRequest { text: text.into(), ..valid_request() };
+            let err = validate_embed_request(&req).unwrap_err();
+            assert_eq!(err, BoundaryViolation::EmptyString { field: "text" });
+            assert!(err.to_string().starts_with("embed-input:"), "{err}");
+        }
+    }
+
+    #[test]
+    fn c7_oversize_text_rejected() {
+        let req = EmbedRequest {
+            text: "x".repeat(MAX_JSON_BYTES + 1),
+            ..valid_request()
+        };
+        let err = validate_embed_request(&req).unwrap_err();
+        assert_eq!(
+            err,
+            BoundaryViolation::Oversize {
+                field: "text",
+                bytes: MAX_JSON_BYTES + 1,
+                max: MAX_JSON_BYTES
+            }
+        );
+        assert!(err.to_string().contains("embed-input"), "{err}");
+    }
+
+    /// Records every chunk id it receives, then delegates to FakeProvider.
+    struct RecordingProvider {
+        inner: FakeProvider,
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+    impl EmbedProvider for RecordingProvider {
+        fn provider_id(&self) -> &str {
+            "fake-test"
+        }
+        fn model_id(&self) -> &str {
+            "fake-test-model"
+        }
+        fn embed_batch(&self, items: &[EmbedRequest]) -> Result<BatchOutcome, ProviderError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .extend(items.iter().map(|r| r.chunk_id.clone()));
+            self.inner.embed_batch(items)
+        }
+    }
+
+    #[test]
+    fn c7_invalid_requests_quarantine_and_never_reach_provider() {
+        let run_dir = unique_temp_dir("c7gate");
+        let host = test_host(&run_dir);
+        let chunks = vec![
+            Chunk {
+                chunk_id: "good".into(),
+                source_id: "s1".into(),
+                text: "real chunk text".into(),
+                byte_range: (0, 10),
+                chunk_size: 2000,
+            },
+            Chunk {
+                chunk_id: "empty-text".into(),
+                source_id: "s1".into(),
+                text: String::new(),
+                byte_range: (0, 0),
+                chunk_size: 2000,
+            },
+            Chunk {
+                chunk_id: "blank-text".into(),
+                source_id: "s1".into(),
+                text: "   ".into(),
+                byte_range: (0, 3),
+                chunk_size: 2000,
+            },
+            Chunk {
+                chunk_id: "huge-text".into(),
+                source_id: "s1".into(),
+                text: "x".repeat(MAX_JSON_BYTES + 1),
+                byte_range: (0, 10),
+                chunk_size: 2000,
+            },
+            Chunk {
+                chunk_id: String::new(),
+                source_id: "s1".into(),
+                text: "no id at all".into(),
+                byte_range: (0, 10),
+                chunk_size: 2000,
+            },
+        ];
+        let provider = RecordingProvider {
+            inner: FakeProvider::new(4),
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+        let run = run_embed(
+            &host,
+            &test_config("run-c7-gate-1"),
+            &organelle_core_adapter::flow_context(),
+            &provider,
+            &chunks,
+        )
+        .expect("gated run completes");
+        assert_eq!(run.chunks_in, 5);
+        assert_eq!(run.outcomes.len(), 1, "only the valid chunk embeds");
+        assert_eq!(run.outcomes[0].chunk_id, "good");
+        assert_eq!(run.quarantined.len(), 4, "all four invalid chunks quarantine");
+        assert!(run.rejected.is_empty());
+        assert!(run.failed.is_empty());
+        assert!(run.accounting_holds());
+        assert!(run.receipt.verify());
+        for q in &run.quarantined {
+            assert!(q.reason.starts_with("embed-input:"), "{}", q.reason);
+            assert_eq!(q.dimensions, 0, "no vector was ever produced");
+            assert!(!q.vector_id.is_empty(), "quarantine carries the D21 vector id");
+        }
+        let reasons: Vec<&str> =
+            run.quarantined.iter().map(|q| q.reason.as_str()).collect();
+        assert!(reasons.iter().any(|r| r.contains("`text`")), "{reasons:?}");
+        assert!(reasons.iter().any(|r| r.contains("`chunk_id`")), "{reasons:?}");
+        assert!(reasons.iter().any(|r| r.contains("exceeds limit")), "{reasons:?}");
+        // The provider saw ONLY the valid chunk — invalid requests
+        // never crossed the boundary.
+        assert_eq!(*provider.seen.lock().unwrap(), vec!["good".to_string()]);
+        let _ = std::fs::remove_dir_all(&run_dir);
     }
 }
 
