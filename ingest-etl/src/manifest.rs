@@ -7,7 +7,7 @@
 
 use chrono::{DateTime, Utc};
 use etl_monitor::MonitorReport;
-use etl_schema::ContractRef;
+use etl_schema::{ContractRef, RunVersion};
 use serde::{Deserialize, Serialize};
 
 use crate::receipt::{StageReceipt, ETL_PIPELINE_VERSION};
@@ -16,10 +16,19 @@ use crate::receipt::{StageReceipt, ETL_PIPELINE_VERSION};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunManifest {
     /// blake2b-256 over (run_id, pipeline_version, receipt ids, contracts,
-    /// sealed_at).
+    /// run_version, sealed_at).
     pub manifest_id: String,
     pub run_id: String,
     pub pipeline_version: String,
+    /// The code version that produced this receipt (CHIMNEY 10/10 D7):
+    /// git commit (full + short), branch, workspace version — captured
+    /// at build time, covered by the manifest seal. `#[serde(default)]`
+    /// keeps pre-D7 manifests deserializable (their `manifest_id` was
+    /// sealed without this field, so `verify()` on them is false —
+    /// correctly: they predate version binding, same precedent as the
+    /// C5 `contracts` field).
+    #[serde(default)]
+    pub run_version: RunVersion,
     pub receipts: Vec<StageReceipt>,
     /// Schema contracts enforced during the run, as `{name, version}`
     /// refs (CHIMNEY 10/10 C5). Covered by the manifest hash: editing the
@@ -86,6 +95,7 @@ impl RunManifest {
             manifest_id: String::new(),
             run_id: run_id.to_string(),
             pipeline_version: ETL_PIPELINE_VERSION.to_string(),
+            run_version: RunVersion::current(),
             receipts,
             contracts,
             sealed_at: Utc::now(),
@@ -102,6 +112,7 @@ impl RunManifest {
             "pipeline_version": self.pipeline_version,
             "receipt_ids": receipt_ids,
             "contracts": self.contracts,
+            "run_version": self.run_version,
             "sealed_at": self.sealed_at.to_rfc3339(),
         });
         crate::hash::content_hash(v.to_string().as_bytes())
@@ -363,7 +374,7 @@ mod tests {
                 vec![
                     etl_schema::ContractRef {
                         name: "manifest".into(),
-                        version: "1.2.0".into(),
+                        version: "1.3.0".into(),
                     },
                     etl_schema::ContractRef {
                         name: "chunk".into(),
@@ -394,7 +405,7 @@ mod tests {
         );
         assert_eq!(
             monitors.pillars.schema.details["contracts"][1],
-            "manifest@1.2.0"
+            "manifest@1.3.0"
         );
     }
 
@@ -561,8 +572,58 @@ mod tests {
             "receipts": m.receipts,
             "sealed_at": m.sealed_at,
         });
-        let parsed: crate::RunManifest = serde_json::from_value(old).expect("old shape parses");
+        let parsed: crate::RunManifest =
+            serde_json::from_value(old.clone()).expect("old shape parses");
         assert!(parsed.monitors.is_none());
-        assert!(parsed.verify());
+        // D7: the old shape has no run_version, so it deserializes
+        // with `unknown` git fields — and does NOT verify (it predates
+        // version binding; same precedent as the C5 contracts field).
+        // With the sealed run_version restored, the same JSON verifies.
+        assert!(!parsed.verify());
+        assert!(!parsed.run_version.is_known());
+        let mut with_version = old.clone();
+        with_version["run_version"] = serde_json::to_value(&m.run_version).expect("version json");
+        let reparsed: crate::RunManifest =
+            serde_json::from_value(with_version).expect("versioned shape parses");
+        assert!(reparsed.verify());
+    }
+
+    #[test]
+    fn sealed_manifest_binds_the_run_version() {
+        // D7: every sealed manifest records the code version that
+        // produced it, and the seal covers it — tampering with any
+        // version field breaks verify().
+        let m = Pipeline::new("test-run-version")
+            .add(ExtractAll { n: 2 })
+            .add(PassThrough)
+            .add(Collect)
+            .run("genesis")
+            .expect("run seals");
+        assert!(m.verify());
+        assert_eq!(m.run_version, etl_schema::RunVersion::current());
+        assert!(!m.run_version.commit.is_empty());
+        assert!(!m.run_version.branch.is_empty());
+        assert_eq!(m.run_version.workspace_version, "0.1.0");
+        // The version lands in the manifest JSON under "run_version".
+        let json = serde_json::to_value(&m).expect("manifest serializes");
+        assert_eq!(json["run_version"]["commit"], m.run_version.commit);
+        // Tampering with the commit breaks the seal.
+        let mut tampered = m.clone();
+        tampered.run_version.commit = "0".repeat(40);
+        assert!(!tampered.verify());
+        // Tampering with the branch breaks the seal too.
+        let mut tampered = m.clone();
+        tampered.run_version.branch = "forged-branch".to_string();
+        assert!(!tampered.verify());
+        // Tampering with the workspace version breaks the seal too.
+        let mut tampered = m.clone();
+        tampered.run_version.workspace_version = "9.9.9".to_string();
+        assert!(!tampered.verify());
+        // The sealed manifest validates against the shipped manifest
+        // contract v1.3.0 — the contract pins the run_version shape.
+        etl_schema::manifest_contract()
+            .expect("manifest contract parses")
+            .validate(&json)
+            .expect("sealed manifest must satisfy its contract");
     }
 }

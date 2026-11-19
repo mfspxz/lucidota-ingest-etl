@@ -14,13 +14,16 @@ use crate::common::{
     as_object, build_manifest, check_file_name, failed, read_op, sha256_hex, write_op,
     CAP_ETL_WRITE,
 };
+// Least privilege (CHIMNEY 10/10 D7): the backup inspect + restore
+// mechanics live in the store (`inspect_db_at`,
+// `restore_db_from_backup`) — this unit holds no DB handle. The
+// capability check, path approval, sha check, and the
+// verify-before-write ordering stay here: they are the unit's logic.
+use crate::store::{inspect_db_at, restore_db_from_backup};
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 use organelle_manifest::OrganelleManifest;
-use rusqlite::backup::Backup;
-use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 pub const CODON: &str = "rs";
 pub const NAME: &str = "restore-command";
@@ -48,52 +51,6 @@ impl RestoreCommand {
     }
 }
 
-fn open_readonly(path: &Path) -> Result<Connection, OrganelleError> {
-    if !path.exists() {
-        return Err(failed(format!(
-            "rs: backup {} does not exist",
-            path.display()
-        )));
-    }
-    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| failed(format!("rs: open backup {}: {e}", path.display())))
-}
-
-/// Returns (integrity_ok, integrity_messages, tables). A file that is
-/// not a database (or is unreadable as one) reports ok=false with the
-/// real SQLite error as its message — it is a verification verdict,
-/// not an operator error.
-fn inspect(conn: &Connection, what: &str) -> Result<(bool, Vec<String>, Vec<String>), OrganelleError> {
-    let mut stmt = match conn.prepare("PRAGMA integrity_check") {
-        Ok(s) => s,
-        Err(e) => {
-            return Ok((false, vec![format!("integrity_check failed: {e}")], vec![]));
-        }
-    };
-    let rows = match stmt.query_map([], |r| r.get::<_, String>(0)) {
-        Ok(r) => r,
-        Err(e) => {
-            return Ok((false, vec![format!("integrity_check failed: {e}")], vec![]));
-        }
-    };
-    let mut messages = Vec::new();
-    for row in rows {
-        messages.push(row.map_err(|e| failed(format!("{what}: integrity row: {e}")))?);
-    }
-    let ok = messages.len() == 1 && messages[0] == "ok";
-    let mut tables: Vec<String> = Vec::new();
-    let mut stmt = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-        .map_err(|e| failed(format!("{what}: list tables: {e}")))?;
-    let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|e| failed(format!("{what}: tables: {e}")))?;
-    for row in rows {
-        tables.push(row.map_err(|e| failed(format!("{what}: table row: {e}")))?);
-    }
-    Ok((ok, messages, tables))
-}
-
 fn verify_backup(input: &Value) -> Result<Value, OrganelleError> {
     let obj = as_object(input, "rs.verify_backup")?;
     let backup_path = obj
@@ -115,13 +72,13 @@ fn verify_backup(input: &Value) -> Result<Value, OrganelleError> {
             }));
         }
     }
-    let conn = open_readonly(Path::new(backup_path))?;
-    let (ok, messages, tables) = inspect(&conn, "rs.verify_backup")?;
+    let insp = inspect_db_at(Path::new(backup_path))
+        .map_err(|e| failed(format!("rs.verify_backup: {e}")))?;
     Ok(serde_json::json!({
-        "valid": ok,
+        "valid": insp.integrity_ok,
         "sha256": sha256,
-        "integrity": messages,
-        "tables": tables,
+        "integrity": insp.messages,
+        "tables": insp.tables,
     }))
 }
 
@@ -161,39 +118,24 @@ fn restore(
         std::fs::create_dir_all(parent)
             .map_err(|e| failed(format!("rs.restore: create store dir: {e}")))?;
     }
-    let src = open_readonly(Path::new(backup_path))?;
-    let mut dst = Connection::open(&approved)
-        .map_err(|e| failed(format!("rs.restore: open target {}: {e}", approved.display())))?;
-    {
-        let backup = Backup::new(&src, &mut dst)
-            .map_err(|e| failed(format!("rs.restore: backup init: {e}")))?;
-        backup
-            .run_to_completion(100, Duration::from_millis(0), None)
-            .map_err(|e| failed(format!("rs.restore: backup run: {e}")))?;
-    }
-    drop(src);
-    // Verify the restored DB: integrity + per-table row counts.
-    let (ok, messages, tables) = inspect(&dst, "rs.restore: restored")?;
-    if !ok {
+    // Least privilege (D7): the backup-API copy + post-restore
+    // inspect + counts run in the store — this unit never holds a DB
+    // handle. The backup was already verified above (before the
+    // target was touched); the restored DB's integrity verdict is
+    // checked here, in the unit.
+    let report = restore_db_from_backup(Path::new(backup_path), &approved)
+        .map_err(|e| failed(format!("rs.restore: {e}")))?;
+    if !report.integrity_ok {
         return Err(failed(format!(
-            "rs.restore: restored DB failed integrity_check: {messages:?}"
+            "rs.restore: restored DB failed integrity_check: {:?}",
+            report.integrity
         )));
-    }
-    let mut counts = serde_json::Map::new();
-    for table in &tables {
-        if table.starts_with("sqlite_") {
-            continue;
-        }
-        let n: i64 = dst
-            .query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |r| r.get(0))
-            .unwrap_or(-1);
-        counts.insert(table.clone(), serde_json::json!(n));
     }
     Ok(serde_json::json!({
         "restored": approved.to_string_lossy(),
-        "integrity": messages,
-        "tables": tables,
-        "row_counts": counts,
+        "integrity": report.integrity,
+        "tables": report.tables,
+        "row_counts": report.row_counts,
     }))
 }
 
@@ -223,6 +165,7 @@ impl Organelle for RestoreCommand {
 mod tests {
     use super::*;
     use crate::common::test_support::*;
+    use rusqlite::Connection;
     use std::sync::Arc;
 
     fn setup(tag: &str) -> (Arc<organelle_host::Host>, PathBuf) {

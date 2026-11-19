@@ -881,7 +881,7 @@ mod tests {
         // A duplicate ref is deduped, never double-counted.
         let mut m = Monitor::new("multi", STARTED_AT);
         m.set_contracts(&[
-            ("manifest", "1.2.0"),
+            ("manifest", "1.3.0"),
             ("chunk", "1.1.0"),
             ("chunk", "1.1.0"),
         ]);
@@ -889,9 +889,9 @@ mod tests {
         assert_eq!(r.pillars.schema.status, Status::Ok);
         assert!(r.pillars.schema.reason.contains("2 contracts in force"));
         assert!(r.pillars.schema.reason.contains("chunk@1.1.0"));
-        assert!(r.pillars.schema.reason.contains("manifest@1.2.0"));
+        assert!(r.pillars.schema.reason.contains("manifest@1.3.0"));
         assert_eq!(r.pillars.schema.details["contracts"][0], "chunk@1.1.0");
-        assert_eq!(r.pillars.schema.details["contracts"][1], "manifest@1.2.0");
+        assert_eq!(r.pillars.schema.details["contracts"][1], "manifest@1.3.0");
         assert_eq!(
             r.pillars.schema.details["contracts"].as_array().unwrap().len(),
             2
@@ -903,7 +903,7 @@ mod tests {
     fn set_contract_replaces_contract_list() {
         // Single-contract callers overwrite whatever was set before.
         let mut m = Monitor::new("replace", STARTED_AT);
-        m.set_contracts(&[("chunk", "1.1.0"), ("manifest", "1.2.0")]);
+        m.set_contracts(&[("chunk", "1.1.0"), ("manifest", "1.3.0")]);
         m.set_contract("evidence-db", "3.2.0");
         let r = m.report();
         assert_eq!(r.pillars.schema.details["contract"], "evidence-db@3.2.0");

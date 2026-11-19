@@ -8,9 +8,7 @@
 //! ReadOnly.
 
 use crate::common::{build_manifest, failed, read_op};
-use crate::store::{
-    open_state_db_readonly, queue_by_status, state_db_path, table_counts,
-};
+use crate::store::{collect_metrics_at, state_db_path};
 use organelle_contracts::{Batch, Stage};
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 use organelle_manifest::OrganelleManifest;
@@ -51,10 +49,11 @@ fn collect(store_dir: &PathBuf) -> Result<Value, OrganelleError> {
         "wal_bytes": std::fs::metadata(format!("{}-wal", db.display())).map(|m| m.len()).unwrap_or(0),
     });
     if db.exists() {
-        let conn = open_state_db_readonly(&db).map_err(|e| failed(format!("mt.collect: {e}")))?;
-        let counts = table_counts(&conn).map_err(|e| failed(format!("mt.collect: {e}")))?;
+        // Least privilege (D7): one narrow store call reads counts +
+        // queue in a single open — this unit never holds a DB handle.
+        let (counts, queue) =
+            collect_metrics_at(&db).map_err(|e| failed(format!("mt.collect: {e}")))?;
         metrics["tables"] = serde_json::to_value(&counts).unwrap_or(Value::Null);
-        let queue = queue_by_status(&conn).map_err(|e| failed(format!("mt.collect: {e}")))?;
         metrics["queue_by_status"] = serde_json::to_value(&queue).unwrap_or(Value::Null);
         metrics["total_rows"] = serde_json::json!(counts.values().sum::<i64>());
     }

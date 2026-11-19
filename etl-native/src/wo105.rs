@@ -15,7 +15,8 @@ use crate::common::{
     as_object, build_manifest, failed, read_op, write_op, CAP_ETL_WRITE,
 };
 use crate::store::{
-    blob_to_vec, cosine, open_state_db, open_state_db_readonly, state_db_path, vec_to_blob,
+    all_embeddings_at, blob_to_vec, cosine, inspect_vector_store, state_db_path,
+    store_embedding_at, vec_to_blob,
 };
 use organelle_contracts::Embedding;
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
@@ -64,83 +65,37 @@ fn check(store_dir: &PathBuf) -> Result<Value, OrganelleError> {
             "row_count": 0,
         }));
     }
-    let conn = open_state_db_readonly(&path).map_err(|e| failed(format!("va.check: {e}")))?;
-    let sqlite_version: String = conn
-        .query_row("SELECT sqlite_version()", [], |r| r.get(0))
-        .map_err(|e| failed(format!("va.check: sqlite_version: {e}")))?;
-    // Real vec-extension probe: succeeds only if the extension is loaded.
-    let (vec_available, vec_probe_error, vec_version): (bool, Option<String>, Option<String>) =
-        match conn.query_row("SELECT vec_version()", [], |r| r.get::<_, String>(0)) {
-            Ok(v) => (true, None, Some(v)),
-            Err(e) => (false, Some(e.to_string()), None),
-        };
-    // Schema check: embeddings table with the expected columns.
-    let mut schema_ok = false;
-    let mut dims: Vec<i64> = Vec::new();
-    let mut row_count = 0i64;
+    // Least privilege (D7): the probe runs through the store's narrow
+    // inspection — this unit never holds a DB handle. The finiteness /
+    // dimension-consistency verdicts below are the unit's logic over
+    // the returned rows; the SQL lives in store.rs.
+    let inspection =
+        inspect_vector_store(&path).map_err(|e| failed(format!("va.check: {e}")))?;
     let mut all_finite = true;
-    if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(embeddings)") {
-        let mut cols: Vec<String> = Vec::new();
-        let rows = stmt.query_map([], |r| r.get::<_, String>(1));
-        if let Ok(rows) = rows {
-            for row in rows.flatten() {
-                cols.push(row);
-            }
-        }
-        schema_ok = cols == ["chunk_id", "vector_id", "dims", "vector"];
-    }
-    if schema_ok {
-        row_count = conn
-            .query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))
-            .unwrap_or(0);
-        let mut stmt = conn
-            .prepare("SELECT DISTINCT dims FROM embeddings")
-            .map_err(|e| failed(format!("va.check: distinct dims: {e}")))?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, i64>(0))
-            .map_err(|e| failed(format!("va.check: dims rows: {e}")))?;
-        for d in rows.flatten() {
-            dims.push(d);
-        }
-        // Finiteness + declared-dims agreement over every stored row.
-        let mut stmt = conn
-            .prepare("SELECT chunk_id, dims, vector FROM embeddings")
-            .map_err(|e| failed(format!("va.check: read rows: {e}")))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .map_err(|e| failed(format!("va.check: rows: {e}")))?;
-        for row in rows {
-            let (_, declared, blob) = row.map_err(|e| failed(format!("va.check: row: {e}")))?;
-            match blob_to_vec(&blob) {
-                Some(v) => {
-                    if v.len() as i64 != declared || !v.iter().all(|x| x.is_finite()) {
-                        all_finite = false;
-                    }
-                }
-                None => {
+    for row in &inspection.rows {
+        match blob_to_vec(&row.vector_blob) {
+            Some(v) => {
+                if v.len() as i64 != row.dims || !v.iter().all(|x| x.is_finite()) {
                     all_finite = false;
                 }
             }
+            None => {
+                all_finite = false;
+            }
         }
     }
-    let dimension_consistent = dims.len() <= 1;
+    let dimension_consistent = inspection.dims.len() <= 1;
     Ok(serde_json::json!({
         "store_present": true,
-        "sqlite_version": sqlite_version,
-        "vec_available": vec_available,
-        "vec_version": vec_version,
-        "vec_probe_error": vec_probe_error,
-        "schema_ok": schema_ok,
-        "dimensions": dims,
+        "sqlite_version": inspection.sqlite_version,
+        "vec_available": inspection.vec_available,
+        "vec_version": inspection.vec_version,
+        "vec_probe_error": inspection.vec_probe_error,
+        "schema_ok": inspection.schema_ok,
+        "dimensions": inspection.dims,
         "dimension_consistent": dimension_consistent,
         "all_finite": all_finite,
-        "row_count": row_count,
+        "row_count": inspection.row_count,
     }))
 }
 
@@ -176,12 +131,15 @@ fn store(
         ));
     }
     let approved = host.approve_write_path(state_db_path(store_dir).to_str().unwrap_or_default())?;
-    let conn = open_state_db(&approved).map_err(|e| failed(format!("va.store: {e}")))?;
-    conn.execute(
-        "INSERT OR REPLACE INTO embeddings (chunk_id, vector_id, dims, vector) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![emb.chunk_id, emb.vector_id, emb.dimensions as i64, vec_to_blob(&emb.vector)],
+    // Least privilege (D7): one narrow store call — no DB handle.
+    store_embedding_at(
+        &approved,
+        &emb.chunk_id,
+        &emb.vector_id,
+        emb.dimensions as i64,
+        &vec_to_blob(&emb.vector),
     )
-    .map_err(|e| failed(format!("va.store: insert: {e}")))?;
+    .map_err(|e| failed(format!("va.store: {e}")))?;
     Ok(serde_json::json!({
         "stored": emb.chunk_id,
         "vector_id": emb.vector_id,
@@ -207,30 +165,19 @@ fn search(store_dir: &PathBuf, input: &Value) -> Result<Value, OrganelleError> {
         return Err(failed("va.search: query vector has a non-finite component"));
     }
     let k = crate::common::opt_usize(obj, "k").unwrap_or(10).max(1);
-    let conn = open_state_db_readonly(&state_db_path(store_dir))
+    // Least privilege (D7): the rows come from one narrow store call.
+    let rows = all_embeddings_at(&state_db_path(store_dir))
         .map_err(|e| failed(format!("va.search: {e}")))?;
-    let mut stmt = conn
-        .prepare("SELECT chunk_id, dims, vector FROM embeddings")
-        .map_err(|e| failed(format!("va.search: prepare: {e}")))?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-            ))
-        })
-        .map_err(|e| failed(format!("va.search: rows: {e}")))?;
     let mut scored: Vec<(String, f32)> = Vec::new();
     for row in rows {
-        let (chunk_id, _, blob) = row.map_err(|e| failed(format!("va.search: row: {e}")))?;
-        let Some(v) = blob_to_vec(&blob) else {
+        let Some(v) = blob_to_vec(&row.vector_blob) else {
             return Err(failed(format!(
-                "va.search: stored vector for {chunk_id} is corrupt (bad blob length)"
+                "va.search: stored vector for {} is corrupt (bad blob length)",
+                row.chunk_id
             )));
         };
         if let Some(s) = cosine(&query, &v) {
-            scored.push((chunk_id, s));
+            scored.push((row.chunk_id, s));
         }
     }
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));

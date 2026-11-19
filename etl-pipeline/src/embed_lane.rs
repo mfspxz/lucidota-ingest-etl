@@ -24,8 +24,8 @@
 //!   `tests/gate_one_embed.rs::crash_resume_via_skip_file`.
 //! - DB layer: the lane's done-set filter (`DoneSetSource`) skips chunks
 //!   already embedded for the lane's target (model, config) — the
-//!   WO-FB3 scoped-seen query, duplicated here (3 lines of SQL) with the
-//!   loader crate cited as canonical. The filter covers the
+//!   WO-FB3 scoped-seen query, duplicated in `db.rs` (3 lines of SQL)
+//!   with the loader crate cited as canonical. The filter covers the
 //!   HIGHEST-PRIORITY plan step's (model, config): a chunk already
 //!   embedded by a lower-priority provider is still embedded by a
 //!   higher-priority one when the plan reaches it (correct per plan
@@ -189,8 +189,12 @@ impl PlanProviderFactory for FbEmbedProviderFactory {
 /// Answers "is this chunk already embedded for (model, config)?".
 /// The canonical definition lives in the loader crate
 /// (`etl-load-embeddings`, WO-FB3 scoped-seen query
-/// `select chunk_id from embeddings where model=? and config=?`);
-/// `SqliteDoneSet` duplicates that 3-line query here so the pipeline
+/// `select chunk_id from embeddings where model=? and config=?`).
+/// This trait IS the least-privilege boundary (CHIMNEY 10/10 D7):
+/// the lane holds a `Box<dyn DoneSetSource>` and can ask only
+/// `is_embedded` — never a raw DB session. The SQLite
+/// implementation ([`crate::db::SqliteDoneSet`]) duplicates the
+/// 3-line query in the crate's designated DB module so the pipeline
 /// does not depend on the loader crate.
 pub trait DoneSetSource: Send + Sync {
     fn is_embedded(&self, chunk_id: &str, model: &str, config: &str) -> bool;
@@ -237,42 +241,6 @@ impl DoneSetSource for MemoryDoneSet {
             model.to_string(),
             config.to_string(),
         ))
-    }
-}
-
-/// SQLite done-set over a working-DB copy. Read-only query; the DB is
-/// never written by the lane (the stage owns DB writes).
-pub struct SqliteDoneSet {
-    conn: Mutex<rusqlite::Connection>,
-}
-
-impl SqliteDoneSet {
-    pub fn open(db_path: &Path) -> Result<Self, rusqlite::Error> {
-        let conn = rusqlite::Connection::open(db_path)?;
-        Ok(SqliteDoneSet {
-            conn: Mutex::new(conn),
-        })
-    }
-}
-
-impl DoneSetSource for SqliteDoneSet {
-    fn is_embedded(&self, chunk_id: &str, model: &str, config: &str) -> bool {
-        let conn = match self.conn.lock() {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        // Canonical query (WO-FB3, loader crate): the embeddings table
-        // is authoritative; the queue is advisory.
-        let mut stmt = match conn.prepare(
-            "select 1 from embeddings where chunk_id = ?1 and model = ?2 and config = ?3 limit 1",
-        ) {
-            Ok(s) => s,
-            Err(_) => return false,
-        };
-        matches!(
-            stmt.exists(rusqlite::params![chunk_id, model, config]),
-            Ok(true)
-        )
     }
 }
 
@@ -1322,22 +1290,4 @@ mod tests {
         assert_eq!(mistral_calls.lock().unwrap().len(), 0);
     }
 
-    #[test]
-    fn sqlite_done_set_reads_embeddings_table() {
-        let base = unique_temp_dir("sqlitedone");
-        let db = base.join("work.sqlite");
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute_batch(
-            "create table embeddings(chunk_id text, model text, config text);
-             insert into embeddings values('c1','mistral-embed','v1');
-             insert into embeddings values('c2','gemini-embedding-001','v1');",
-        )
-        .unwrap();
-        drop(conn);
-        let done = SqliteDoneSet::open(&db).unwrap();
-        assert!(done.is_embedded("c1", "mistral-embed", "v1"));
-        assert!(!done.is_embedded("c1", "gemini-embedding-001", "v1"));
-        assert!(!done.is_embedded("c2", "mistral-embed", "v1"));
-        assert!(!done.is_embedded("c9", "mistral-embed", "v1"));
-    }
 }

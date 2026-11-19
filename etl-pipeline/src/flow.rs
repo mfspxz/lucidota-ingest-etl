@@ -31,8 +31,7 @@ use etl_guard::{
 use etl_monitor::{Monitor, MonitorReport, StageCount};
 use etl_parse::{run_parse, ParseConfig, ParseError, ParseRun};
 use etl_stage::{
-    db::{stored_source_hashes, StageDb},
-    run_stage, StageConfig, StageError, StageItem, StageRun,
+    db::StageDb, run_stage, StageConfig, StageError, StageItem, StageRun,
 };
 use organelle_contracts::{Batch, Chunk, Stage as ContractStage};
 use organelle_contracts::limits::MAX_JSON_BYTES;
@@ -743,7 +742,9 @@ fn filter_already_staged(
     }
     let db = StageDb::open(&config.db_path, false)?;
     let ids: Vec<String> = chunks.iter().map(|c| c.chunk_id.clone()).collect();
-    let stored = stored_source_hashes(db.conn(), &ids)?;
+    // Least privilege (D7): read through the StageDb method — the
+    // pipeline never sees a raw Connection.
+    let stored = db.stored_source_hashes(&ids)?;
     drop(db);
     let stored_map: HashMap<&str, &str> = stored
         .iter()

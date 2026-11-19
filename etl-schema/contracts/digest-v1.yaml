@@ -15,19 +15,41 @@
 # The monitors shape is written out in full here AND in
 # manifest-v1.yaml (YAML has no cross-file import); the etl-schema
 # drift test fails if the two copies disagree.
+#
+# v1.1.0 (D7): required `run_version` object — the code version that
+# produced the digest (etl-schema/src/version.rs `RunVersion`),
+# covered by the digest seal. Same shape in manifest-v1.yaml (the
+# drift test pins the two copies identical).
 apiVersion: v3.2.0
 kind: DataContract
 id: chimney.digest
 name: digest
-version: 1.0.0
+version: 1.1.0
 status: active
-description: 'The sealed run digest: what landed, what was rejected, monitor verdicts, and next steps.'
+description: 'The sealed run digest: what landed, what was rejected, monitor verdicts, next steps, and the code version that produced it.'
 freeze: true
 schema:
   required:
     - name: run_id
       logicalType: string
       description: The run this digest describes.
+    - name: run_version
+      logicalType: object
+      properties:
+        required:
+          - name: commit
+            logicalType: string
+            description: Full git commit hash (40 hex), or "unknown" (tarball build).
+          - name: commit_short
+            logicalType: string
+            description: 7-char short hash, or "unknown".
+          - name: branch
+            logicalType: string
+            description: Branch name, or "unknown" (detached HEAD / no git).
+          - name: workspace_version
+            logicalType: string
+            description: Workspace version (0.1.0 — every workspace crate shares it).
+      description: The code version that produced the digest (D7), covered by the digest seal.
     - name: manifest_id
       logicalType: string
       description: The sealed run's manifest id (the seal this digest binds to).

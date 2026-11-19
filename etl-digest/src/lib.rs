@@ -39,6 +39,9 @@ use etl_monitor::{MonitorReport, Status};
 /// Re-exported so digest callers (e.g. `ingest`, which has no direct
 /// etl-monitor edge) can build stage counts for a `DigestInput`.
 pub use etl_monitor::StageCount;
+/// Re-exported so digest callers read the sealed version's type from
+/// here rather than adding an etl-schema edge of their own.
+pub use etl_schema::RunVersion;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -101,6 +104,14 @@ pub struct RunDigest {
     pub run_id: String,
     pub manifest_id: String,
     pub manifest_valid: bool,
+    /// The code version that produced this digest (CHIMNEY 10/10 D7):
+    /// git commit (full + short), branch, workspace version — captured
+    /// at build time, covered by the digest seal. `#[serde(default)]`
+    /// keeps pre-D7 digests deserializable (their `digest_id` was
+    /// sealed without this field, so `verify()` on them is false —
+    /// correctly: they predate version binding).
+    #[serde(default)]
+    pub run_version: RunVersion,
     pub stages: Vec<StageCount>,
     pub landed: Vec<LandedCount>,
     pub rejected_total: u64,
@@ -142,6 +153,9 @@ impl RunDigest {
             run_id: input.run_id,
             manifest_id: input.manifest_id,
             manifest_valid: input.manifest_valid,
+            // The digest binds the running code's version (same
+            // binary as the run it describes — no caller input).
+            run_version: RunVersion::current(),
             stages: input.stages,
             landed: input.landed,
             rejected_total: input.rejected_total,
@@ -164,6 +178,7 @@ impl RunDigest {
             "run_id": self.run_id,
             "manifest_id": self.manifest_id,
             "manifest_valid": self.manifest_valid,
+            "run_version": self.run_version,
             "stages": self.stages,
             "landed": self.landed,
             "rejected_total": self.rejected_total,
@@ -218,6 +233,10 @@ impl RunDigest {
             if self.manifest_valid { "yes" } else { "NO" }
         ));
         s.push_str(&format!("digest: {}\n", self.digest_id));
+        // The code version, human-readable (D7). `verify_twins`
+        // ignores this header line (it checks numbers + ids, and the
+        // version is sealed in the JSON twin, not the text).
+        s.push_str(&format!("version: {}\n", self.run_version.short_label()));
         match self.worst {
             Some(w) => s.push_str(&format!(
                 "worst monitor verdict: {}\n",
@@ -735,6 +754,49 @@ mod tests {
         assert!(!verify_twins(&drifted, &d.to_json()), "drifted text must fail");
         let drifted = text.replace("total rejected: 1", "total rejected: 0");
         assert!(!verify_twins(&drifted, &d.to_json()), "drifted total must fail");
+    }
+
+    #[test]
+    fn sealed_digest_binds_the_run_version() {
+        // D7: every sealed digest records the code version that
+        // produced it, and the seal covers it — tampering with any
+        // version field breaks verify() (struct and JSON twin).
+        let d = RunDigest::seal(dirty_input());
+        assert!(d.verify());
+        assert_eq!(d.run_version, RunVersion::current());
+        assert!(!d.run_version.commit.is_empty());
+        assert_eq!(d.run_version.workspace_version, "0.1.0");
+        let json = d.to_json();
+        assert_eq!(json["run_version"]["commit"], d.run_version.commit);
+        let mut tampered = d.clone();
+        tampered.run_version.commit = "0".repeat(40);
+        assert!(!tampered.verify());
+        let mut v = d.to_json();
+        v["run_version"]["branch"] = json!("forged-branch");
+        assert!(!RunDigest::verify_json(&v), "tampered version must fail");
+        let mut tampered = d.clone();
+        tampered.run_version.workspace_version = "9.9.9".to_string();
+        assert!(!tampered.verify());
+        // The text twin carries the version line, and the twins
+        // still agree with it present.
+        let text = d.to_text();
+        assert!(
+            text.contains(&format!("version: {}", d.run_version.short_label())),
+            "{text}"
+        );
+        assert!(verify_twins(&text, &d.to_json()), "twins must agree:\n{text}");
+    }
+
+    #[test]
+    fn pre_version_digest_deserializes_but_does_not_verify() {
+        // D7: a pre-D7 digest (no run_version field) still parses —
+        // with `unknown` git fields — and correctly fails verify().
+        let d = RunDigest::seal(dirty_input());
+        let mut v = d.to_json();
+        v.as_object_mut().unwrap().remove("run_version");
+        let parsed: RunDigest = serde_json::from_value(v).expect("old shape parses");
+        assert!(!parsed.run_version.is_known());
+        assert!(!parsed.verify());
     }
 
     #[test]

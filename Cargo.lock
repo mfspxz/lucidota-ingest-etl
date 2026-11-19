@@ -1286,6 +1286,7 @@ dependencies = [
  "etl-guard",
  "etl-monitor",
  "etl-parse",
+ "etl-schema",
  "etl-stage",
  "organelle-contracts",
  "organelle-core-adapter",

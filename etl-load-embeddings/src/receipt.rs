@@ -34,16 +34,22 @@
 //!   - The receipts INSERT names its columns (real names: id, operation,
 //!     started_at, ended_at, status, evidence_path, evidence_sha256) — U6
 //!     used a positional VALUES against a wrong test schema.
+//!
+//! Least privilege (CHIMNEY 10/10 D7): the receipt writer runs
+//! through the narrow [`ReceiptDb`] trait (`crate::db`) — one
+//! `insert_receipt` operation — never a raw `Connection`. The
+//! INSERT lives in `db.rs`, verbatim what this module ran before D7.
+//! The Python-exact key/evidence computation stays here.
 
 use crate::checks::PostLoadChecks;
 use crate::config::{
     receipt_key_mixed, receipt_key_single, sha256_file, LoadError, LoadStats,
 };
+use crate::db::{ReceiptDb, SqliteLoadDbMut};
 use crate::dedup::DedupReport;
 use crate::drain::DrainReport;
 use crate::provenance::ProvenanceReport;
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
-use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -127,8 +133,9 @@ pub fn file_hashes_for(paths: &[std::path::PathBuf]) -> Result<Vec<(String, Stri
 /// `ended_at`: the run's end time (receipt ended_at — passed once so the row
 /// and the report agree).
 /// `files`: (filename, sha256) per input file.
+/// Runs through the narrow [`ReceiptDb`] trait — no raw DB session.
 pub fn write_receipt(
-    conn: &Connection,
+    db: &mut dyn ReceiptDb,
     pairs: &[(String, String)],
     created_at: &str,
     ended_at: &str,
@@ -167,18 +174,7 @@ pub fn write_receipt(
         .cloned()
         .unwrap_or_default();
 
-    conn.execute(
-        "INSERT OR REPLACE INTO receipts (id, operation, started_at, ended_at, status, evidence_path, evidence_sha256) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        params![
-            receipt_id,
-            "embedding_load",
-            created_at,
-            ended_at,
-            "verified",
-            evidence_path,
-            first_hash
-        ],
-    )?;
+    db.insert_receipt(&receipt_id, created_at, ended_at, &evidence_path, &first_hash)?;
 
     Ok(ReceiptData {
         receipt_id,
@@ -252,9 +248,9 @@ impl Organelle for LoadReceipt {
                 files.push((n.to_string(), h.to_string()));
             }
         }
-        let conn = Connection::open(db_path)
+        let mut db = SqliteLoadDbMut::open(std::path::Path::new(db_path))
             .map_err(|e| OrganelleError::ExecutionFailed(format!("open db: {e}")))?;
-        let data = write_receipt(&conn, &pairs, created_at, ended_at, &files)
+        let data = write_receipt(&mut db, &pairs, created_at, ended_at, &files)
             .map_err(|e| OrganelleError::ExecutionFailed(format!("write_receipt: {e}")))?;
         // `data` is a concrete serializable struct, so to_value cannot
         // fail in practice — but a violated invariant is a typed error
@@ -272,6 +268,7 @@ impl Organelle for LoadReceipt {
 mod tests {
     use super::*;
     use crate::config::receipt_key_single;
+    use rusqlite::Connection;
 
     fn setup_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -285,7 +282,7 @@ mod tests {
 
     #[test]
     fn write_receipt_python_exact_key_and_evidence() {
-        let conn = setup_db();
+        let mut conn = setup_db();
         // Filenames and hashes ordered to DISAGREE: by filename, a-file
         // comes first (hash zzz...); by hash value, 000... comes first.
         // The key's nested list sorts hashes BY VALUE; the evidence sha is
@@ -298,14 +295,16 @@ mod tests {
             "mistral-embed".to_string(),
             "mistral-embed/passage/float32".to_string(),
         )];
+        let mut db = SqliteLoadDbMut::borrowed(&mut conn);
         let res = write_receipt(
-            &conn,
+            &mut db,
             &pairs,
             "2026-11-19T00:00:00+00:00",
             "2026-11-19T00:01:00+00:00",
             &files,
         )
         .unwrap();
+        drop(db);
 
         // Key: hashes sorted by VALUE: ["000aaa", "zzz000"].
         let expected =
@@ -351,11 +350,13 @@ mod tests {
 
     #[test]
     fn receipt_idempotent() {
-        let conn = setup_db();
+        let mut conn = setup_db();
         let files = vec![("f1".to_string(), "h1".to_string())];
         let pairs = vec![("m".to_string(), "c".to_string())];
-        write_receipt(&conn, &pairs, "t1", "t2", &files).unwrap();
-        write_receipt(&conn, &pairs, "t1", "t2", &files).unwrap();
+        let mut db = SqliteLoadDbMut::borrowed(&mut conn);
+        write_receipt(&mut db, &pairs, "t1", "t2", &files).unwrap();
+        write_receipt(&mut db, &pairs, "t1", "t2", &files).unwrap();
+        drop(db);
         let count: i64 = conn
             .query_row("SELECT count(*) FROM receipts", [], |r| r.get(0))
             .unwrap();

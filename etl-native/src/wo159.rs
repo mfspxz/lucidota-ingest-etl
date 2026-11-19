@@ -25,7 +25,10 @@
 use crate::common::{
     as_object, build_manifest, failed, sha256_json, write_op, CAP_ETL_WRITE,
 };
-use crate::store::{open_state_db, open_state_db_readonly, state_db_path};
+use crate::store::{
+    persist_acceptance, record_batch, state_db_path, verify_acceptance_counts, ChunkRow,
+    EntityRow, TripleRow,
+};
 use crate::wo080::normalize_surface;
 use organelle_contracts::{
     try_stable_id, Batch, Chunk, Entity, EntityMention, EvidenceAnchor, Extraction, Stage, State,
@@ -311,68 +314,69 @@ fn run(
     let boundary_count = resolved["boundary_count"].as_u64().unwrap_or(0);
 
     // Stage 6: persist in one transaction (host-approved path).
+    // Least privilege (D7): the unit extracts plain row data from
+    // its computed chunks/entities/triples and hands it to one
+    // narrow store call — it never holds a DB handle. The
+    // aliases serialization, state formatting, and provenance-anchor
+    // extraction below are the unit's domain logic, unchanged.
     let approved =
         host.approve_write_path(state_db_path(store_dir).to_str().unwrap_or_default())?;
-    let mut conn = open_state_db(&approved).map_err(|e| failed(format!("ee.run: {e}")))?;
-    {
-        let tx = conn
-            .transaction()
-            .map_err(|e| failed(format!("ee.run: begin transaction: {e}")))?;
-        for c in &all_chunks {
-            tx.execute(
-                "INSERT OR REPLACE INTO chunks (chunk_id, source_id, text, start_off, end_off) VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![c.chunk_id, c.source_id, c.text, c.byte_range.0 as i64, c.byte_range.1 as i64],
-            )
-            .map_err(|e| failed(format!("ee.run: insert chunk: {e}")))?;
-        }
-        for e in entities.values() {
-            let aliases_json = serde_json::to_string(&e.aliases)
-                .map_err(|e| failed(format!("ee.run: serialize aliases: {e}")))?;
-            tx.execute(
-                "INSERT OR REPLACE INTO entities (entity_id, canonical_name, aliases_json) VALUES (?1, ?2, ?3)",
-                rusqlite::params![e.entity_id, e.canonical_name, aliases_json],
-            )
-            .map_err(|e| failed(format!("ee.run: insert entity: {e}")))?;
-        }
-        for t in &triples {
-            tx.execute(
-                "INSERT INTO triples (subject, verb, object, state, valid_from, valid_to, chunk_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                rusqlite::params![
-                    t.subject, t.verb, t.object,
-                    format!("{:?}", t.state).to_lowercase(),
-                    t.valid_from, t.valid_to,
-                    t.provenance[0].chunk_id,
-                ],
-            )
-            .map_err(|e| failed(format!("ee.run: insert triple: {e}")))?;
-        }
-        tx.commit().map_err(|e| failed(format!("ee.run: commit: {e}")))?;
+    let chunk_rows: Vec<ChunkRow> = all_chunks
+        .iter()
+        .map(|c| ChunkRow {
+            chunk_id: &c.chunk_id,
+            source_id: &c.source_id,
+            text: &c.text,
+            start_off: c.byte_range.0 as i64,
+            end_off: c.byte_range.1 as i64,
+        })
+        .collect();
+    let mut entity_data: Vec<(&Entity, String)> = Vec::with_capacity(entities.len());
+    for e in entities.values() {
+        let aliases_json = serde_json::to_string(&e.aliases)
+            .map_err(|e| failed(format!("ee.run: serialize aliases: {e}")))?;
+        entity_data.push((e, aliases_json));
     }
+    let entity_rows: Vec<EntityRow> = entity_data
+        .iter()
+        .map(|(e, aliases_json)| EntityRow {
+            entity_id: &e.entity_id,
+            canonical_name: &e.canonical_name,
+            aliases_json,
+        })
+        .collect();
+    let triple_states: Vec<String> = triples
+        .iter()
+        .map(|t| format!("{:?}", t.state).to_lowercase())
+        .collect();
+    let triple_rows: Vec<TripleRow> = triples
+        .iter()
+        .zip(triple_states.iter())
+        .map(|(t, state)| TripleRow {
+            subject: &t.subject,
+            verb: &t.verb,
+            object: &t.object,
+            state,
+            valid_from: t.valid_from,
+            valid_to: t.valid_to,
+            chunk_id: &t.provenance[0].chunk_id,
+        })
+        .collect();
+    persist_acceptance(&approved, &chunk_rows, &entity_rows, &triple_rows)
+        .map_err(|e| failed(format!("ee.run: {e}")))?;
 
-    // Stage 7: verify from a FRESH read of the store.
-    drop(conn);
-    let conn = open_state_db_readonly(&state_db_path(store_dir))
+    // Stage 7: verify from a FRESH read of the store (a separate
+    // read-only open inside the store call, as before D7).
+    let counts = verify_acceptance_counts(&state_db_path(store_dir))
         .map_err(|e| failed(format!("ee.run: reopen for verification: {e}")))?;
-    let db_chunks: i64 = conn
-        .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
-        .unwrap_or(-1);
-    let db_entities: i64 = conn
-        .query_row("SELECT COUNT(*) FROM entities", [], |r| r.get(0))
-        .unwrap_or(-1);
-    let db_triples: i64 = conn
-        .query_row("SELECT COUNT(*) FROM triples", [], |r| r.get(0))
-        .unwrap_or(-1);
+    let db_chunks = counts.chunks;
+    let db_entities = counts.entities;
+    let db_triples = counts.triples;
     let counts_ok = db_chunks as usize == all_chunks.len()
         && db_entities as usize == entities.len()
         && db_triples as usize == triples.len();
     // Every triple's chunk exists in the chunks table.
-    let orphan_triples: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM triples WHERE chunk_id NOT IN (SELECT chunk_id FROM chunks)",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(-1);
+    let orphan_triples = counts.orphan_triples;
     let anchors_ok = orphan_triples == 0 && triples.iter().all(|t| !t.provenance.is_empty());
     // Coverage: per document, chunk byte ranges cover [0, len) with no gaps.
     let mut coverage_ok = true;
@@ -427,18 +431,18 @@ fn run(
         manifest_hash: sha256_json(&report),
         receipt_chain_head: "root".to_string(),
     };
-    drop(conn);
-    let conn = open_state_db(&approved).map_err(|e| failed(format!("ee.run: reopen for batch: {e}")))?;
-    conn.execute(
-        "INSERT OR REPLACE INTO batches (batch_id, stage, manifest_hash, receipt_chain_head) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![
-            batch.batch_id,
-            format!("{:?}", batch.stage).to_lowercase(),
-            batch.manifest_hash,
-            batch.receipt_chain_head,
-        ],
+    // (Error text: the insert failure reads "ee.run: insert batch:
+    // ..." exactly as before; the reopen failure loses the "reopen
+    // for batch" qualifier — the open and the insert now share one
+    // narrow call, so one prefix covers both.)
+    record_batch(
+        &approved,
+        &batch.batch_id,
+        &format!("{:?}", batch.stage).to_lowercase(),
+        &batch.manifest_hash,
+        &batch.receipt_chain_head,
     )
-    .map_err(|e| failed(format!("ee.run: insert batch: {e}")))?;
+    .map_err(|e| failed(format!("ee.run: {e}")))?;
     Ok(serde_json::json!({ "batch": batch, "report": report }))
 }
 
@@ -490,6 +494,7 @@ impl EndToEndAcceptanceTest {
 mod tests {
     use super::*;
     use crate::common::test_support::*;
+    use crate::store::open_state_db_readonly;
     use std::sync::Arc;
 
     fn doc(source: &str, text: &str) -> Value {

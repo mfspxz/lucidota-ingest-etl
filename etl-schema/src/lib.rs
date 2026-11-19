@@ -10,7 +10,7 @@
 //!   (`seq`, `prev_hash`, `record_id`, `payload`, `line_hash`) shared
 //!   by every JSONL output.
 //! - `chunk` v1.1.0 — the chunk record as emitted by `ChunkStage`.
-//! - `digest` v1.0.0 — the sealed run digest (`digest.json`).
+//! - `digest` v1.1.0 — the sealed run digest (`digest.json`).
 //! - `edge` v1.0.0 — the graph edge record as emitted by `GraphStage`.
 //! - `entity` v1.0.0 — the graph entity record as emitted by `GraphStage`.
 //! - `file` v1.0.0 — the file record (`files.jsonl`): normalized files
@@ -18,7 +18,7 @@
 //!   pre-scrub text must never land in an output file.
 //! - `filemeta` v1.0.0 — the filemeta record as emitted by `ChunkStage`
 //!   (D2 closes C5's TODO: filemeta has a contract and a quarantine path).
-//! - `manifest` v1.2.0 — the sealed run manifest (`manifest.json`).
+//! - `manifest` v1.3.0 — the sealed run manifest (`manifest.json`).
 //! - `quarantine` v1.0.0 — one quarantined record (`quarantine.jsonl`).
 //! - `run-params` v1.0.0 — the run parameters (`run-params.json`).
 //! - `run-summary` v1.0.0 — the run summary (`run-summary.json`).
@@ -62,6 +62,10 @@
 //!   arrays of objects, `value_types` / `value_shape` on map fields.
 //!   Violation paths are dotted (`receipts[0].receipt_id`,
 //!   `files["a.jsonl"].ranges[1].dims`).
+
+pub mod version;
+
+pub use version::{RunVersion, UNKNOWN_VERSION};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -1636,14 +1640,38 @@ schema:
     fn shipped_manifest_contract_validates_a_real_shaped_record() {
         let c = manifest_contract().expect("manifest contract parses");
         assert_eq!(c.name, "manifest");
-        assert_eq!(c.version, "1.2.0");
+        assert_eq!(c.version, "1.3.0");
+        // D7: the run_version object is required (v1.3.0) — a record
+        // without it fails, and a wrong-typed field inside it fails
+        // with a dotted path.
+        let run_version = json!({
+            "commit": "15a9b6dd360a6644b37bdf9292b3d585e94eff9a",
+            "commit_short": "15a9b6d",
+            "branch": "chimney-10x-d7",
+            "workspace_version": "0.1.0",
+        });
         assert!(c
             .validate(&json!({
                 "manifest_id": "m", "run_id": "r", "pipeline_version": "1",
                 "receipts": [], "sealed_at": "2026-11-19T00:00:00Z",
                 "contracts": [{"name": "chunk", "version": "1.1.0"}],
+                "run_version": run_version,
             }))
             .is_ok());
+        let mut no_version = json!({
+            "manifest_id": "m", "run_id": "r", "pipeline_version": "1",
+            "receipts": [], "sealed_at": "2026-11-19T00:00:00Z",
+            "contracts": [],
+        });
+        assert!(matches!(
+            c.validate(&no_version),
+            Err(ContractViolation::MissingField { .. })
+        ));
+        no_version["run_version"] = json!({"commit": 42});
+        assert!(matches!(
+            c.validate(&no_version),
+            Err(ContractViolation::WrongType { .. })
+        ));
         // A monitored manifest (C8) carries an optional `monitors`
         // object — v1.1.0 allows it; v1.0.0 rejected it as unknown.
         // v1.2.0 validates its nested shape.
@@ -1659,6 +1687,7 @@ schema:
             }],
             "sealed_at": "2026-11-19T00:00:00Z",
             "contracts": [],
+            "run_version": run_version,
             "monitors": {
                 "run_id": "r", "started_at": 1763000000, "finished_at": 1763000001,
                 "worst": "ok",
@@ -1870,7 +1899,7 @@ schema:
             "chunk_size_chars": 2000, "chunk_overlap_chars": 200,
             "chunk_boundary": "paragraph (blank-line split), greedy; overlong paragraphs hard-split",
             "max_file_bytes": 10000000, "exclude_dirs": [".git", "target"],
-            "contracts": {"chunk": "1.1.0", "manifest": "1.2.0"},
+            "contracts": {"chunk": "1.1.0", "manifest": "1.3.0"},
             "quarantined_records": 0, "quarantine_file": "quarantine.jsonl",
             "normalize": "unicode NFC; CRLF/CR->LF",
             "content_id": "sha256_hex(normalized_text)",
@@ -1942,9 +1971,15 @@ schema:
     #[test]
     fn shipped_digest_contract_validates_a_real_shaped_record() {
         let c = digest_contract().expect("digest contract parses");
-        assert_eq!(c.version, "1.0.0");
+        assert_eq!(c.version, "1.1.0");
         let digest = json!({
             "run_id": "run-1", "manifest_id": "ab", "manifest_valid": true,
+            "run_version": {
+                "commit": "15a9b6dd360a6644b37bdf9292b3d585e94eff9a",
+                "commit_short": "15a9b6d",
+                "branch": "chimney-10x-d7",
+                "workspace_version": "0.1.0",
+            },
             "stages": [{"stage": "walk", "records_in": 0, "records_out": 2, "comparable": true}],
             "landed": [{"label": "chunks", "count": 2}],
             "rejected_total": 0, "rejections": [],
@@ -2170,5 +2205,40 @@ schema:
         // Everything else — the nested shape — must be identical.
         assert_eq!(m.properties, d.properties, "monitors properties drifted");
         assert_eq!(m.types, d.types);
+    }
+
+    #[test]
+    fn run_version_shape_is_the_same_in_manifest_and_digest() {
+        // Drift test (D7): the RunVersion shape is written twice
+        // (once in each contract's YAML) because YAML has no
+        // cross-file import. D3/D5 consume one shape — if one copy
+        // drifts, this fails instead of the two receipts quietly
+        // disagreeing about what a run version is.
+        let manifest = manifest_contract().expect("manifest contract parses");
+        let digest = digest_contract().expect("digest contract parses");
+        let find = |c: &Contract| {
+            c.schema
+                .required
+                .iter()
+                .find(|f| f.name == "run_version")
+                .expect("run_version field present")
+                .clone()
+        };
+        let m = find(&manifest);
+        let d = find(&digest);
+        assert_eq!(m.properties, d.properties, "run_version properties drifted");
+        assert_eq!(m.types, d.types);
+        // And the shape matches the Rust struct it pins: the four
+        // RunVersion fields, all required strings.
+        let props = m.properties.expect("run_version has properties");
+        let names: Vec<&str> = props
+            .required
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["commit", "commit_short", "branch", "workspace_version"]
+        );
     }
 }

@@ -13,7 +13,7 @@
 use crate::common::{
     as_object, build_manifest, failed, read_op, sha256_json, write_op, CAP_ETL_WRITE,
 };
-use crate::store::{open_state_db, open_state_db_readonly, state_db_path};
+use crate::store::{read_kv_state, replay_receipts, state_db_path, ReplayReceipt};
 use organelle_contracts::{Batch, Stage};
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 use organelle_manifest::OrganelleManifest;
@@ -47,14 +47,10 @@ impl BatchReplay {
     }
 }
 
-struct Receipt {
-    seq: i64,
-    input_hash: String,
-    output_hash: String,
-    payload: Value,
-}
-
-fn parse_receipts(input: &Value) -> Result<Vec<Receipt>, OrganelleError> {
+// The verified-receipt shape is the store's `ReplayReceipt` (same
+// fields this unit parsed into its local `Receipt` before D7) —
+// parse/verify stay here, the apply runs in store.rs.
+fn parse_receipts(input: &Value) -> Result<Vec<ReplayReceipt>, OrganelleError> {
     let obj = as_object(input, "br.replay")?;
     let raw = obj.get("receipts").and_then(|v| v.as_array()).ok_or_else(|| {
         failed("br.replay: missing or non-array field \"receipts\"")
@@ -82,7 +78,7 @@ fn parse_receipts(input: &Value) -> Result<Vec<Receipt>, OrganelleError> {
         let payload = o.get("payload").cloned().ok_or_else(|| {
             failed(format!("{what}: missing field \"payload\""))
         })?;
-        out.push(Receipt {
+        out.push(ReplayReceipt {
             seq,
             input_hash,
             output_hash,
@@ -101,7 +97,7 @@ fn parse_receipts(input: &Value) -> Result<Vec<Receipt>, OrganelleError> {
     Ok(out)
 }
 
-fn verify_receipts(receipts: &[Receipt]) -> Result<(), OrganelleError> {
+fn verify_receipts(receipts: &[ReplayReceipt]) -> Result<(), OrganelleError> {
     for (i, r) in receipts.iter().enumerate() {
         let recomputed = sha256_json(&r.payload);
         if recomputed != r.output_hash {
@@ -114,52 +110,6 @@ fn verify_receipts(receipts: &[Receipt]) -> Result<(), OrganelleError> {
             return Err(failed(format!(
                 "br.replay: chain broken at seq {} (input_hash {} != previous output_hash {})",
                 r.seq, r.input_hash, receipts[i - 1].output_hash
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn apply_payload(
-    conn: &rusqlite::Connection,
-    payload: &Value,
-    seq: i64,
-) -> Result<(), OrganelleError> {
-    let what = format!("br.replay: payload of receipt seq {seq}");
-    let o = payload
-        .as_object()
-        .ok_or_else(|| failed(format!("{what}: not an object")))?;
-    let op = o
-        .get("op")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| failed(format!("{what}: missing or non-string field \"op\"")))?;
-    let key = o
-        .get("key")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| failed(format!("{what}: missing or non-string field \"key\"")))?;
-    match op {
-        "put" => {
-            let value = o.get("value").ok_or_else(|| {
-                failed(format!("{what}: put is missing field \"value\""))
-            })?;
-            let value_str = match value {
-                Value::String(s) => s.clone(),
-                other => serde_json::to_string(other)
-                    .map_err(|e| failed(format!("{what}: value does not serialize: {e}")))?,
-            };
-            conn.execute(
-                "INSERT OR REPLACE INTO kv (key, value) VALUES (?1, ?2)",
-                rusqlite::params![key, value_str],
-            )
-            .map_err(|e| failed(format!("{what}: kv put: {e}")))?;
-        }
-        "delete" => {
-            conn.execute("DELETE FROM kv WHERE key = ?1", rusqlite::params![key])
-                .map_err(|e| failed(format!("{what}: kv delete: {e}")))?;
-        }
-        other => {
-            return Err(failed(format!(
-                "{what}: unknown operation {other:?} (want \"put\" or \"delete\")"
             )));
         }
     }
@@ -212,25 +162,11 @@ fn replay(
         }
     }
     let approved = host.approve_write_path(state_db_path(store_dir).to_str().unwrap_or_default())?;
-    let mut conn = open_state_db(&approved).map_err(|e| failed(format!("br.replay: {e}")))?;
-    let tx = conn
-        .transaction()
-        .map_err(|e| failed(format!("br.replay: begin transaction: {e}")))?;
-    for r in &receipts {
-        apply_payload(&tx, &r.payload, r.seq)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO receipts (seq, input_hash, output_hash, payload) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![
-                r.seq,
-                r.input_hash,
-                r.output_hash,
-                serde_json::to_string(&r.payload).unwrap_or_default(),
-            ],
-        )
-        .map_err(|e| failed(format!("br.replay: record receipt {}: {e}", r.seq)))?;
-    }
-    tx.commit()
-        .map_err(|e| failed(format!("br.replay: commit: {e}")))?;
+    // Least privilege (D7): the apply runs in the store — one
+    // transaction over the verified receipts — this unit never holds
+    // a DB handle. Verification still precedes any open (a tampered
+    // chain fails before the DB is created).
+    replay_receipts(&approved, &receipts).map_err(|e| failed(format!("br.replay: {e}")))?;
     // Read back the rebuilt state from the store.
     let snapshot = read_state(store_dir)?;
     let head = receipts.last().map(|r| r.output_hash.clone()).unwrap_or_default();
@@ -251,22 +187,8 @@ fn replay(
 }
 
 fn read_state(store_dir: &PathBuf) -> Result<BTreeMap<String, String>, OrganelleError> {
-    let conn = open_state_db_readonly(&state_db_path(store_dir))
-        .map_err(|e| failed(format!("br.state: {e}")))?;
-    let mut stmt = conn
-        .prepare("SELECT key, value FROM kv ORDER BY key")
-        .map_err(|e| failed(format!("br.state: prepare: {e}")))?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
-        .map_err(|e| failed(format!("br.state: rows: {e}")))?;
-    let mut out = BTreeMap::new();
-    for row in rows {
-        let (k, v) = row.map_err(|e| failed(format!("br.state: row: {e}")))?;
-        out.insert(k, v);
-    }
-    Ok(out)
+    // Least privilege (D7): one narrow store call — no DB handle.
+    read_kv_state(&state_db_path(store_dir)).map_err(|e| failed(format!("br.state: {e}")))
 }
 
 impl Organelle for BatchReplay {

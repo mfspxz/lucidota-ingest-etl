@@ -31,7 +31,7 @@ pub mod health;
 pub mod mappers;
 pub mod receipt;
 
-pub use db::{DbEmbeddingRow, DbError, StageDb, WriteCounts};
+pub use db::{DbEmbeddingRow, DbError, StageDb, StageTx, WriteCounts};
 pub use flow::{
     plan_deletion, plan_invalidation, run_stage, StageConfig, StageError, StageItem,
     StageOutcome, StageRun,

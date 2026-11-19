@@ -11,7 +11,7 @@
 use crate::common::{
     as_object, build_manifest, failed, read_op, write_op, CAP_ETL_WRITE,
 };
-use crate::store::{open_state_db_readonly, state_db_path};
+use crate::store::{checkpoint_wal, state_db_path, wal_status};
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 use organelle_manifest::OrganelleManifest;
 use serde_json::Value;
@@ -66,25 +66,16 @@ fn status(store_dir: &PathBuf) -> Result<Value, OrganelleError> {
             "wal_bytes": 0,
         }));
     }
-    let conn = open_state_db_readonly(&db).map_err(|e| failed(format!("wm.status: {e}")))?;
-    let journal_mode: String = conn
-        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-        .map_err(|e| failed(format!("wm.status: journal_mode: {e}")))?;
-    let page_count: i64 = conn
-        .query_row("PRAGMA page_count", [], |r| r.get(0))
-        .map_err(|e| failed(format!("wm.status: page_count: {e}")))?;
-    let page_size: i64 = conn
-        .query_row("PRAGMA page_size", [], |r| r.get(0))
-        .map_err(|e| failed(format!("wm.status: page_size: {e}")))?;
-    let freelist_count: i64 = conn
-        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
-        .map_err(|e| failed(format!("wm.status: freelist_count: {e}")))?;
+    // Least privilege (D7): one narrow store call reads the four
+    // PRAGMAs — this unit never holds a DB handle. File sizes stay
+    // the unit's filesystem reads.
+    let st = wal_status(&db).map_err(|e| failed(format!("wm.status: {e}")))?;
     Ok(serde_json::json!({
         "store_present": true,
-        "journal_mode": journal_mode,
-        "page_count": page_count,
-        "page_size": page_size,
-        "freelist_count": freelist_count,
+        "journal_mode": st.journal_mode,
+        "page_count": st.page_count,
+        "page_size": st.page_size,
+        "freelist_count": st.freelist_count,
         "db_bytes": file_bytes(&db),
         "wal_bytes": file_bytes(&wal_path(&db)),
     }))
@@ -123,25 +114,12 @@ fn checkpoint(
         }
     }
     let approved = host.approve_write_path(db.to_str().unwrap_or_default())?;
-    let conn = rusqlite::Connection::open(&approved)
-        .map_err(|e| failed(format!("wm.checkpoint: open: {e}")))?;
-    // Two passes: PASSIVE checkpoints frames and reports the real
-    // counts (log frames present / frames checkpointed); TRUNCATE
-    // then resets the WAL file to zero bytes. A single TRUNCATE
-    // would report post-operation state (0/0) — true but useless —
-    // so the counters below come from the PASSIVE pass.
-    // wal_checkpoint returns (busy, log_frames, checkpointed).
-    let (busy, log_frames, checkpointed): (i64, i64, i64) = conn
-        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .map_err(|e| failed(format!("wm.checkpoint: wal_checkpoint PASSIVE: {e}")))?;
-    let _: (i64, i64, i64) = conn
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .map_err(|e| failed(format!("wm.checkpoint: wal_checkpoint TRUNCATE: {e}")))?;
-    drop(conn);
+    // Least privilege (D7): the two-pass checkpoint (PASSIVE for the
+    // real counters, TRUNCATE to reset the file) runs in the store —
+    // this unit never holds a DB handle. Counters come from the
+    // PASSIVE pass; a single TRUNCATE would report 0/0.
+    let (busy, log_frames, checkpointed) =
+        checkpoint_wal(&approved).map_err(|e| failed(format!("wm.checkpoint: {e}")))?;
     let wal_after = file_bytes(&wal_path(&db));
     Ok(serde_json::json!({
         "action": "checkpointed",

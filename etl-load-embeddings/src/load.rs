@@ -63,6 +63,7 @@ use crate::config::{
     now_iso, provider_table_map, sha256_file, LoadConfig, LoadError,
     LoadStats, ProviderEntry,
 };
+use crate::db::{SqliteLoadDb, SqliteLoadDbMut};
 use crate::dedup::{
     decide_row, plan_rank, select_winners, ChunkWinners, DedupDecision, DedupReport, ExistingRow,
 };
@@ -77,8 +78,10 @@ use crate::provenance::{
 };
 use crate::receipt::{file_hashes_for, write_receipt, DupeExample, ReceiptData};
 use etl_bounded_io::{capped_lines, DEFAULT_MAX_PROVIDER_BYTES};
+use etl_schema::RunVersion;
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -101,6 +104,23 @@ pub struct InputTextProof {
 /// Full load report (FB3-U2 shape + FB7/FB8 extensions).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadReport {
+    /// sha256 over the canonical JSON of the whole report (every field
+    /// except this one) — the receipt pattern (CHIMNEY 10/10 D7).
+    /// `verify()` recomputes it; any edit after sealing breaks the
+    /// check. The receipts-table `receipt_id` is a Python-exact
+    /// catalogue key over model/config + file hashes, NOT a seal over
+    /// this report — `report_id` is the seal this report was missing.
+    /// `#[serde(default)]` keeps pre-D7 reports deserializable (their
+    /// `report_id` is empty, so `verify()` on them is false —
+    /// correctly: they predate sealing).
+    #[serde(default)]
+    pub report_id: String,
+    /// The code version that produced this report (CHIMNEY 10/10 D7):
+    /// git commit (full + short), branch, workspace version — captured
+    /// at build time, covered by the report seal. `#[serde(default)]`
+    /// for pre-D7 reports (unknown git fields, unverifiable seal).
+    #[serde(default)]
+    pub run_version: RunVersion,
     pub chunks_in_db: u64,
     /// Scoped seen-set count: pre-existing rows for the incoming chunk_ids.
     pub embeddings_before: u64,
@@ -132,6 +152,51 @@ pub struct LoadReport {
     /// serialized reports deserializable.
     #[serde(default)]
     pub contracts: Vec<etl_schema::ContractRef>,
+}
+
+impl LoadReport {
+    /// The canonical payload: every field except `report_id`, as one
+    /// JSON value (serde_json sorts map keys, so the bytes are
+    /// deterministic — the same report always hashes the same).
+    /// Enumerated explicitly, like every other receipt's seal: a
+    /// field added to the struct and not listed here is NOT covered,
+    /// and the omission is visible in this list.
+    fn canonical_hash(&self) -> String {
+        let v = serde_json::json!({
+            "run_version": self.run_version,
+            "chunks_in_db": self.chunks_in_db,
+            "embeddings_before": self.embeddings_before,
+            "embeddings_before_global": self.embeddings_before_global,
+            "embeddings_before_distinct_chunks": self.embeddings_before_distinct_chunks,
+            "embeddings_before_divergence_note": self.embeddings_before_divergence_note,
+            "input_text_proof": self.input_text_proof,
+            "stats": self.stats,
+            "l2_norms": self.l2_norms,
+            "orphan_examples": self.orphan_examples,
+            "dupe_examples": self.dupe_examples,
+            "check_order": self.check_order,
+            "dedup": self.dedup,
+            "provenance": self.provenance,
+            "rejected_files": self.rejected_files,
+            "post_load_checks": self.post_load_checks,
+            "drain": self.drain,
+            "receipt": self.receipt,
+            "manifest_sha256": self.manifest_sha256,
+            "audit_dedup": self.audit_dedup,
+            "audit_mixed": self.audit_mixed,
+            "loaded_pairs": self.loaded_pairs,
+            "per_model_counts": self.per_model_counts,
+            "contracts": self.contracts,
+        });
+        let mut h = Sha256::new();
+        h.update(v.to_string().as_bytes());
+        crate::config::sha256_hex(&h.finalize())
+    }
+
+    /// Recompute the seal: true only if nothing changed since sealing.
+    pub fn verify(&self) -> bool {
+        self.canonical_hash() == self.report_id
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1230,7 +1295,11 @@ pub fn load_embeddings(
                 .map(|e| (m.clone(), c.clone(), e.dims))
         })
         .collect();
-    let post_load_checks = perform_checks(conn, &check_pairs, &l2_norms)?;
+    // Least privilege (D7): the main flow keeps its Connection — it IS the
+    // DB writer — but the helpers run through narrow adapters borrowed
+    // from it; they never see the raw session.
+    let post_load_checks =
+        perform_checks(&SqliteLoadDb::borrowed(conn), &check_pairs, &l2_norms)?;
     println!(
         "{}",
         serde_json::json!({ "checks": post_load_checks })
@@ -1281,12 +1350,12 @@ pub fn load_embeddings(
             )
         })
         .collect();
-    let drain = drain_queue_multi(conn, &drains)?;
+    let drain = drain_queue_multi(&mut SqliteLoadDbMut::borrowed(conn), &drains)?;
 
     // ---- audit ----
     check_order.push("audit".to_string());
     let loaded_ids: Vec<String> = loaded_chunk_ids.iter().cloned().collect();
-    let audit_dedup_result = audit_dedup(conn, &loaded_ids)?;
+    let audit_dedup_result = audit_dedup(&SqliteLoadDb::borrowed(conn), &loaded_ids)?;
     if !audit_dedup_result.passes {
         return Err(LoadError::Audit(format!(
             "dedup audit failed: duplicate (chunk_id, model) rows for {:?}",
@@ -1315,7 +1384,7 @@ pub fn load_embeddings(
         *e = e.saturating_sub(*v);
     }
     reconciled.retain(|_, v| *v > 0);
-    assert_per_model_matches(conn, &loaded_ids, &reconciled)?;
+    assert_per_model_matches(&SqliteLoadDb::borrowed(conn), &loaded_ids, &reconciled)?;
 
     // FB7 mixed audit (manifest loads only).
     let mut audit_mixed: Vec<MixedLoadAuditData> = Vec::new();
@@ -1331,7 +1400,8 @@ pub fn load_embeddings(
             .map(|ctx| ctx.path.clone())
             .collect();
         if !shard_files.is_empty() {
-            let mut data = audit_mixed_load(conn, &shard_files, m)?;
+            let mut data =
+                audit_mixed_load(&SqliteLoadDb::borrowed(conn), &shard_files, m)?;
             // Fill rejections + recompute matches (actual + rejected ==
             // expected per model).
             for d in data.iter_mut() {
@@ -1374,9 +1444,17 @@ pub fn load_embeddings(
         drain_pairs.clone()
     };
     let ended_at = now_iso();
-    let receipt = write_receipt(conn, &receipt_pairs, &cfg.created_at, &ended_at, &files)?;
+    let receipt = write_receipt(
+        &mut SqliteLoadDbMut::borrowed(conn),
+        &receipt_pairs,
+        &cfg.created_at,
+        &ended_at,
+        &files,
+    )?;
 
-    Ok(LoadReport {
+    let mut report = LoadReport {
+        report_id: String::new(),
+        run_version: RunVersion::current(),
         chunks_in_db,
         embeddings_before,
         embeddings_before_global,
@@ -1405,7 +1483,9 @@ pub fn load_embeddings(
             rejected_row_contract.reference(),
             file_rejection_contract.reference(),
         ],
-    })
+    };
+    report.report_id = report.canonical_hash();
+    Ok(report)
 }
 
 /// Reject one row: write it to the file's rejected-rows file (lazy writer),
@@ -1668,6 +1748,55 @@ mod tests {
         let report = load_embeddings(&cfg, &mut conn).unwrap();
         assert_eq!(report.stats.orphan, 1);
         assert_eq!(report.orphan_examples, vec!["unknown"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sealed_report_binds_the_run_version() {
+        // D7: every load seals its report (report_id over the whole
+        // report, run_version covered by it) — tampering with the
+        // version OR any counted field breaks verify().
+        let dir = tmpdir("seal");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "hello");
+        let path = dir.join("in.jsonl");
+        write_jsonl(&path, &[row_json("c1", None, 1024, 1.0)]);
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path];
+        let report = load_embeddings(&cfg, &mut conn).unwrap();
+        assert_eq!(report.stats.inserted, 1);
+        assert!(report.verify(), "fresh seal verifies");
+        assert_eq!(report.report_id.len(), 64);
+        assert!(report.report_id.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(report.run_version, etl_schema::RunVersion::current());
+        assert!(!report.run_version.commit.is_empty());
+        assert_eq!(report.run_version.workspace_version, "0.1.0");
+        // The seal survives a JSON round-trip (the cli prints the
+        // report as JSON — the printed artifact is verifiable).
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["run_version"]["commit"], report.run_version.commit);
+        let reparsed: LoadReport = serde_json::from_value(json).unwrap();
+        assert!(reparsed.verify());
+        // Tampering with the version breaks the seal.
+        let mut tampered = report.clone();
+        tampered.run_version.commit = "0".repeat(40);
+        assert!(!tampered.verify());
+        let mut tampered = report.clone();
+        tampered.run_version.branch = "forged-branch".to_string();
+        assert!(!tampered.verify());
+        // Tampering with a counted field breaks the seal too.
+        let mut tampered = report.clone();
+        tampered.stats.inserted = 999;
+        assert!(!tampered.verify());
+        // A pre-D7 report (no report_id / run_version) still parses
+        // and correctly fails verify().
+        let mut old = serde_json::to_value(&report).unwrap();
+        old.as_object_mut().unwrap().remove("report_id");
+        old.as_object_mut().unwrap().remove("run_version");
+        let parsed: LoadReport = serde_json::from_value(old).unwrap();
+        assert!(!parsed.run_version.is_known());
+        assert!(!parsed.verify());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
