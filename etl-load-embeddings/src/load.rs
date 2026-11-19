@@ -77,6 +77,7 @@ use crate::provenance::{
     OutModelProvenance, ProvenanceReport, RejectedModelRow,
 };
 use crate::receipt::{file_hashes_for, write_receipt, DupeExample, ReceiptData};
+use crate::state::{plan_incremental, seal_file_watermarks};
 use etl_bounded_io::{capped_lines, DEFAULT_MAX_PROVIDER_BYTES};
 use etl_schema::RunVersion;
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
@@ -589,6 +590,30 @@ pub fn load_embeddings(
             ))
         })?;
 
+    // ---- incremental planning (CHIMNEY 10/10 D4) ----
+    // Cursors live with the data: per-file watermarks in
+    // `chimney_state` (the destination DB, never a sidecar file). A
+    // file whose content hash matches its stored watermark is
+    // unchanged — it is excluded from every later step (manifest,
+    // preflight, load, receipt), so a no-change rerun processes
+    // zero files. A first run (no watermark) processes everything;
+    // the seal at the end writes the watermarks, and only on
+    // success — every error return before the seal leaves the
+    // stored watermark untouched (Meltano's state-on-clean-exit).
+    // Planning is read-only apart from the CREATE TABLE IF NOT
+    // EXISTS; it never writes a watermark.
+    let plan = {
+        let mut state_db = SqliteLoadDbMut::borrowed(conn);
+        plan_incremental(&mut state_db, &cfg.input_files)?
+    };
+    let active_files: Vec<PathBuf> = plan.active.iter().map(|f| f.path.clone()).collect();
+    if !plan.skipped.is_empty() {
+        println!(
+            "{}",
+            serde_json::json!({ "incremental": { "skipped_unchanged": plan.skipped, "active": active_files.len() } })
+        );
+    }
+
     // ---- manifest resolution (part of preflight) ----
     // --manifest given: load + validate. Absent: derive at load time for
     // embed6-shaped inputs (runtime artifact — never a committed fixture).
@@ -599,7 +624,7 @@ pub fn load_embeddings(
         None => {
             let mut frozen: Vec<(PathBuf, u64)> = Vec::new();
             let mut fallback: Vec<PathBuf> = Vec::new();
-            for f in &cfg.input_files {
+            for f in &active_files {
                 let base = f
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
@@ -637,7 +662,7 @@ pub fn load_embeddings(
     let mut file_ctxs: Vec<FileCtx> = Vec::new();
     let mut provenance_reports: Vec<ProvenanceReport> = Vec::new();
     let mut model_file_verdicts: Vec<(String, ModelFileVerdict)> = Vec::new();
-    for path in &cfg.input_files {
+    for path in &active_files {
         let basename = path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -1330,8 +1355,7 @@ pub fn load_embeddings(
         }
         pairs.into_iter().collect()
     };
-    let input_names: Vec<String> = cfg
-        .input_files
+    let input_names: Vec<String> = active_files
         .iter()
         .map(|p| {
             p.file_name()
@@ -1436,7 +1460,9 @@ pub fn load_embeddings(
 
     // ---- receipt ----
     check_order.push("receipt".to_string());
-    let files = file_hashes_for(&cfg.input_files)?;
+    // Receipt covers the files THIS run processed (D4: skipped files
+    // are not in this run's receipt — their seal is the earlier run's).
+    let files = file_hashes_for(&active_files)?;
     // Receipt pairs: loaded pairs; if nothing loaded, the attempted pairs.
     let receipt_pairs: Vec<(String, String)> = if !loaded_pairs.is_empty() {
         loaded_pairs.clone()
@@ -1451,6 +1477,25 @@ pub fn load_embeddings(
         &ended_at,
         &files,
     )?;
+
+    // ---- watermark seal (CHIMNEY 10/10 D4) ----
+    // ONLY on success: this is the last fallible step before the
+    // report seals, so every error return above leaves no watermark
+    // behind. Each file's derived fields (chunk count +
+    // content-set hash) are recomputed from the target itself —
+    // the same function the rebuild uses — then all rows commit
+    // in one transaction. A fully-skipped run seals nothing: the
+    // stored watermarks are already the truth.
+    if !plan.active.is_empty() {
+        let mut state_db = SqliteLoadDbMut::borrowed(conn);
+        seal_file_watermarks(
+            &mut state_db,
+            &plan.active,
+            &receipt.receipt_id,
+            manifest_sha256.as_deref(),
+            max_bytes,
+        )?;
+    }
 
     let mut report = LoadReport {
         report_id: String::new(),
@@ -1623,6 +1668,8 @@ impl Organelle for ParametrizedLoad {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::StateDb;
+    use crate::state::{content_set_hash, rebuild_file_watermark, verify_file_watermark};
     use rusqlite::Connection;
 
     /// The REAL schema (catalogue.py + embedding_queue) — every table the
@@ -1646,6 +1693,44 @@ mod tests {
             rusqlite::params![id, format!("sh-{}", id), text],
         )
         .unwrap();
+    }
+
+    /// A chunk WITH a content sha256 + source id (D4: the rebuild's
+    /// target-derived fields read these columns).
+    fn insert_chunk_sha(conn: &Connection, id: &str, source_id: &str, sha: &str) {
+        conn.execute(
+            "INSERT INTO chunks (id, source_id, source_hash, text, sha256) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![id, source_id, format!("sh-{}", id), format!("text-{}", id), sha],
+        )
+        .unwrap();
+    }
+
+    /// Watermark rows in `chimney_state`: (source_id, content_hash,
+    /// chunk_count, content_set_hash, run_id, manifest_id).
+    fn watermark_rows(
+        conn: &Connection,
+    ) -> Vec<(String, String, i64, String, String, Option<String>)> {
+        let mut stmt = conn
+            .prepare("SELECT source_id, content_hash, chunk_count, content_set_hash, run_id, manifest_id FROM chimney_state ORDER BY source_id")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    fn embeddings_count(conn: &Connection) -> i64 {
+        conn.query_row("select count(*) from embeddings", [], |r| r.get(0))
+            .unwrap()
     }
 
     fn tmpdir(tag: &str) -> PathBuf {
@@ -2725,5 +2810,214 @@ mod tests {
         contract
             .validate_with_params(&row, &params)
             .expect("matching dims pass");
+    }
+
+    // ---- D4: state in the destination + target-as-bookmark ----
+
+    #[test]
+    fn d4_first_run_writes_watermark() {
+        let dir = tmpdir("d4-first");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk_sha(&conn, "c1", "doc-a", "sha-c1");
+        insert_chunk_sha(&conn, "c2", "doc-a", "sha-c2");
+        let path = dir.join("in.jsonl");
+        write_jsonl(
+            &path,
+            &[row_json("c1", None, 1024, 1.0), row_json("c2", None, 1024, 2.0)],
+        );
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path.clone()];
+        let report = load_embeddings(&cfg, &mut conn).unwrap();
+        assert_eq!(report.stats.inserted, 2);
+        let rows = watermark_rows(&conn);
+        assert_eq!(rows.len(), 1);
+        let (source_id, content_hash, chunk_count, set_hash, run_id, manifest_id) = &rows[0];
+        assert_eq!(source_id, "file:in.jsonl");
+        assert_eq!(content_hash, &sha256_file(&path).unwrap());
+        assert_eq!(*chunk_count, 2);
+        assert_eq!(
+            set_hash,
+            &content_set_hash(&["sha-c1".to_string(), "sha-c2".to_string()])
+        );
+        // Sealed with the run's receipt id; no boundary manifest here.
+        assert_eq!(run_id, &report.receipt.as_ref().unwrap().receipt_id);
+        assert_eq!(manifest_id, &None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn d4_second_run_processes_zero_files() {
+        let dir = tmpdir("d4-second");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk_sha(&conn, "c1", "doc-a", "sha-c1");
+        insert_chunk_sha(&conn, "c2", "doc-a", "sha-c2");
+        let path = dir.join("in.jsonl");
+        write_jsonl(
+            &path,
+            &[row_json("c1", None, 1024, 1.0), row_json("c2", None, 1024, 2.0)],
+        );
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path];
+        let first = load_embeddings(&cfg, &mut conn).unwrap();
+        assert_eq!(first.stats.inserted, 2);
+        assert_eq!(embeddings_count(&conn), 2);
+        // No changes: the second run processes ZERO files.
+        let second = load_embeddings(&cfg, &mut conn).unwrap();
+        assert_eq!(second.stats.lines, 0);
+        assert_eq!(second.stats.inserted, 0);
+        assert!(second.provenance.is_empty());
+        assert_eq!(embeddings_count(&conn), 2);
+        // The watermark is untouched (same row, same run_id).
+        assert_eq!(watermark_rows(&conn).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn d4_modified_file_reprocessed() {
+        let dir = tmpdir("d4-modified");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk_sha(&conn, "c1", "doc-a", "sha-c1");
+        let path = dir.join("in.jsonl");
+        write_jsonl(&path, &[row_json("c1", None, 1024, 1.0)]);
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path.clone()];
+        let first = load_embeddings(&cfg, &mut conn).unwrap();
+        assert_eq!(first.stats.inserted, 1);
+        // Append a row for a new chunk: the file changed, so the
+        // next run reprocesses it (c1 already present, c2 inserted).
+        insert_chunk_sha(&conn, "c2", "doc-a", "sha-c2");
+        write_jsonl(
+            &path,
+            &[row_json("c1", None, 1024, 1.0), row_json("c2", None, 1024, 2.0)],
+        );
+        let second = load_embeddings(&cfg, &mut conn).unwrap();
+        assert_eq!(second.stats.lines, 2);
+        assert_eq!(second.stats.inserted, 1);
+        assert_eq!(embeddings_count(&conn), 2);
+        // The watermark resealed to the new content + chunk set.
+        let rows = watermark_rows(&conn);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, sha256_file(&path).unwrap());
+        assert_eq!(rows[0].2, 2);
+        assert_eq!(
+            rows[0].3,
+            content_set_hash(&["sha-c1".to_string(), "sha-c2".to_string()])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn d4_failed_run_writes_no_watermark() {
+        // Mixed mode + rows with no per-row model: provenance fails
+        // the run (whole-file rejection) after planning ran.
+        let dir = tmpdir("d4-failed");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "hello");
+        let path = dir.join("in.jsonl");
+        write_jsonl(&path, &[row_json("c1", None, 1024, 1.0)]);
+        let mut cfg = LoadConfig::mixed();
+        cfg.db_path = db.clone();
+        cfg.created_at = "2026-11-19T00:00:00+00:00".to_string();
+        cfg.input_files = vec![path];
+        cfg.resolve_defaults();
+        let err = load_embeddings(&cfg, &mut conn).unwrap_err();
+        assert!(err.to_string().contains("no per-row model"), "{err}");
+        assert_eq!(embeddings_count(&conn), 0);
+        // The table exists (planning ensures it) but holds NO row:
+        // state is saved only on a clean exit.
+        assert!(watermark_rows(&conn).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn d4_rebuild_matches_stored_after_load() {
+        let dir = tmpdir("d4-rebuild");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk_sha(&conn, "c1", "doc-a", "sha-c1");
+        insert_chunk_sha(&conn, "c2", "doc-a", "sha-c2");
+        let path = dir.join("in.jsonl");
+        write_jsonl(
+            &path,
+            &[row_json("c1", None, 1024, 1.0), row_json("c2", None, 1024, 2.0)],
+        );
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path.clone()];
+        load_embeddings(&cfg, &mut conn).unwrap();
+        drop(conn);
+        // Fresh adapter (a new connection): rebuild from the target
+        // matches the stored watermark's derived fields.
+        let db2 = SqliteLoadDbMut::open(&db).unwrap();
+        let stored = db2
+            .read_watermark("file:in.jsonl")
+            .unwrap()
+            .expect("watermark sealed");
+        let rebuilt = rebuild_file_watermark(
+            &db2,
+            &path,
+            etl_bounded_io::DEFAULT_MAX_PROVIDER_BYTES,
+        )
+        .unwrap();
+        assert_eq!(rebuilt, stored.derived());
+        assert!(verify_file_watermark(
+            &db2,
+            &stored,
+            &path,
+            etl_bounded_io::DEFAULT_MAX_PROVIDER_BYTES,
+        )
+        .unwrap());
+        // Delete the stored row: rebuild still recomputes the same
+        // fields from the target alone.
+        drop(db2);
+        let conn3 = Connection::open(&db).unwrap();
+        conn3
+            .execute(
+                "DELETE FROM chimney_state WHERE source_id='file:in.jsonl'",
+                [],
+            )
+            .unwrap();
+        drop(conn3);
+        let db4 = SqliteLoadDbMut::open(&db).unwrap();
+        assert!(db4.read_watermark("file:in.jsonl").unwrap().is_none());
+        let rebuilt2 = rebuild_file_watermark(
+            &db4,
+            &path,
+            etl_bounded_io::DEFAULT_MAX_PROVIDER_BYTES,
+        )
+        .unwrap();
+        assert_eq!(rebuilt2, stored.derived());
+        drop(db4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn d4_watermark_survives_loader_restart() {
+        // The watermark lives in the DB, not in memory: close the
+        // loader's connection, reopen it, and the rerun still
+        // processes zero files.
+        let dir = tmpdir("d4-restart");
+        let db = dir.join("db.sqlite");
+        let path = dir.join("in.jsonl");
+        {
+            let mut conn = setup_db(&db);
+            insert_chunk_sha(&conn, "c1", "doc-a", "sha-c1");
+            write_jsonl(&path, &[row_json("c1", None, 1024, 1.0)]);
+            let mut cfg = base_cfg(&db, MISTRAL);
+            cfg.input_files = vec![path.clone()];
+            let first = load_embeddings(&cfg, &mut conn).unwrap();
+            assert_eq!(first.stats.inserted, 1);
+        }
+        let mut conn2 = Connection::open(&db).unwrap();
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path];
+        let second = load_embeddings(&cfg, &mut conn2).unwrap();
+        assert_eq!(second.stats.lines, 0);
+        assert_eq!(second.stats.inserted, 0);
+        assert_eq!(embeddings_count(&conn2), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

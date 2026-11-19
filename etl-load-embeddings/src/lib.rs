@@ -31,6 +31,12 @@
 //!   one iterator over the JSONL leg and the Arrow IPC leg
 //!   (`.arrow` / `.arrows` inputs); the load loop, dedup pre-pass,
 //!   `first_row_model`, and the mixed audit all read through it.
+//! - [`state`]: per-source watermarks living IN the destination DB
+//!   (CHIMNEY 10/10 D4) — the `chimney_state` table, incremental
+//!   planning (unchanged files skipped by content hash), the
+//!   success-only seal, and the target-as-bookmark rebuild/verify.
+//!   The ingest pipeline adopts the same table with `doc:`-namespaced
+//!   source ids; only the loader is wired end-to-end in this lane.
 //!
 //! The DB schema is FIXED (no schema change, no ALTER). `vector_id` is
 //! DROPPED at the DB boundary (no such column — coordinator decision,
@@ -51,18 +57,22 @@ pub mod load;
 pub mod manifest;
 pub mod provenance;
 pub mod receipt;
+pub mod state;
 
 pub use arrow_rows::*;
 pub use audit::*;
 pub use checks::*;
 pub use config::*;
-pub use db::{AuditDb, ChecksDb, DrainDb, ReceiptDb, SqliteLoadDb, SqliteLoadDbMut};
+pub use db::{
+    AuditDb, ChecksDb, DrainDb, ReceiptDb, StateDb, SqliteLoadDb, SqliteLoadDbMut,
+};
 pub use dedup::*;
 pub use drain::*;
 pub use load::*;
 pub use manifest::*;
 pub use provenance::*;
 pub use receipt::*;
+pub use state::*;
 
 /// The canonical (original run26) DB. The loader NEVER writes here — the
 /// working copy is `~/workspace/drive-archive-embed/work/state-2026-11-18.sqlite`.

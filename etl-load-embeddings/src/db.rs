@@ -13,6 +13,10 @@
 //! * [`DrainDb`] (read + write): queue counts, blocked-task count, and
 //!   ONE transactional method draining every pair + verifying tasks.
 //! * [`ReceiptDb`] (write): a single receipt-row insert.
+//! * [`StateDb`] (read + write, CHIMNEY 10/10 D4): the `chimney_state`
+//!   watermark table — schema ensure, one watermark read, ONE
+//!   transactional batch write, and the two rebuild lookups over
+//!   `chunks` (by chunk id, by source id).
 //!
 //! The SQLite implementation lives here and ONLY here (plus the main
 //! flow): [`SqliteLoadDb`] (borrowed or owned read handle) and
@@ -27,7 +31,8 @@
 //! the boundary moved the SQL, it did not change it.
 
 use crate::config::LoadError;
-use rusqlite::{params, Connection};
+use crate::state::Watermark;
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -143,6 +148,54 @@ pub trait ReceiptDb {
 }
 
 // ---------------------------------------------------------------------------
+// StateDb — read + write (state.rs, CHIMNEY 10/10 D4)
+// ---------------------------------------------------------------------------
+
+/// DDL for the D4 watermark table. It lives in the destination DB
+/// next to the queue/receipt tables it extends — no sidecar state
+/// file is authoritative; the DB is. No FK to `receipts`: the
+/// watermark must survive in DBs where the receipts table is absent
+/// (e.g. stage DBs); `run_id` references the sealing receipt
+/// logically, not by constraint. `manifest_id` is NULL when the
+/// sealing run had no boundary manifest.
+pub const CHIMNEY_STATE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS chimney_state (
+    source_id TEXT PRIMARY KEY,
+    content_hash TEXT NOT NULL,
+    last_mtime INTEGER NOT NULL,
+    chunk_count INTEGER NOT NULL,
+    content_set_hash TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    manifest_id TEXT,
+    updated_at TEXT NOT NULL
+);";
+
+/// The watermark state's whole DB surface. The write is ONE
+/// transactional batch method — a run's seal commits together or
+/// not at all (Meltano's state-on-clean-exit, at the row level).
+/// The rebuild lookups read `chunks` only: the watermark is
+/// derivable from the target's own contents.
+pub trait StateDb {
+    /// `CREATE TABLE IF NOT EXISTS chimney_state` (idempotent).
+    fn ensure_state_schema(&mut self) -> Result<(), LoadError>;
+    /// The stored watermark for `source_id`, if any.
+    fn read_watermark(&self, source_id: &str) -> Result<Option<Watermark>, LoadError>;
+    /// `INSERT OR REPLACE` every watermark in one transaction.
+    fn write_watermarks(&mut self, watermarks: &[Watermark]) -> Result<(), LoadError>;
+    /// `(chunk_id, sha256)` for the ids present in `chunks`
+    /// (chunked IN queries, 500 ids per query, like the audit
+    /// helpers). A NULL `sha256` reads as `""`.
+    fn chunk_sha256s_for_ids(
+        &self,
+        chunk_ids: &[String],
+    ) -> Result<Vec<(String, String)>, LoadError>;
+    /// `(chunk_id, sha256)` for every chunk with this `source_id`.
+    fn chunk_sha256s_for_source(
+        &self,
+        source_id: &str,
+    ) -> Result<Vec<(String, String)>, LoadError>;
+}
+
+// ---------------------------------------------------------------------------
 // SQLite adapters
 // ---------------------------------------------------------------------------
 
@@ -185,7 +238,7 @@ impl<'c> SqliteLoadDb<'c> {
 
 /// A write handle: borrowed (the main flow's live connection) or
 /// owned (an organelle opening its own DB). The worker sees only
-/// [`DrainDb`] + [`ReceiptDb`].
+/// [`DrainDb`] + [`ReceiptDb`] + [`StateDb`].
 pub struct SqliteLoadDbMut<'c> {
     conn: LoadDbMutRef<'c>,
 }
@@ -284,6 +337,40 @@ fn query_pairs_for_chunks(
             chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
         let rows = stmt.query_map(params.as_slice(), |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
+/// Run a parameterized IN query in chunks, collecting (String,
+/// String) rows. Same chunking contract as
+/// [`query_rows_for_chunks`]; the query must return two TEXT
+/// columns (a NULL second column reads as `""`).
+fn query_string_pairs_for_chunks(
+    conn: &Connection,
+    chunk_ids: &[String],
+    sql_template: &str,
+) -> Result<Vec<(String, String)>, LoadError> {
+    let mut out = Vec::new();
+    for chunk in chunk_ids.chunks(IN_CHUNK) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let placeholders = std::iter::repeat("?")
+            .take(chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = sql_template.replace("{}", &placeholders);
+        let mut stmt = conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(params.as_slice(), |r| {
+            let a: String = r.get(0)?;
+            let b: Option<String> = r.get(1)?;
+            Ok((a, b.unwrap_or_default()))
         })?;
         for row in rows {
             out.push(row?);
@@ -510,6 +597,85 @@ impl ReceiptDb for SqliteLoadDbMut<'_> {
     }
 }
 
+impl StateDb for SqliteLoadDbMut<'_> {
+    fn ensure_state_schema(&mut self) -> Result<(), LoadError> {
+        Ok(self.conn_mut().execute_batch(CHIMNEY_STATE_SCHEMA)?)
+    }
+
+    fn read_watermark(&self, source_id: &str) -> Result<Option<Watermark>, LoadError> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT source_id, content_hash, last_mtime, chunk_count, content_set_hash, run_id, manifest_id, updated_at FROM chimney_state WHERE source_id=?1",
+                params![source_id],
+                |r| {
+                    Ok(Watermark {
+                        source_id: r.get(0)?,
+                        content_hash: r.get(1)?,
+                        last_mtime: r.get(2)?,
+                        chunk_count: r.get(3)?,
+                        content_set_hash: r.get(4)?,
+                        run_id: r.get(5)?,
+                        manifest_id: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    fn write_watermarks(&mut self, watermarks: &[Watermark]) -> Result<(), LoadError> {
+        let tx = self.conn_mut().transaction()?;
+        for wm in watermarks {
+            tx.execute(
+                "INSERT OR REPLACE INTO chimney_state (source_id, content_hash, last_mtime, chunk_count, content_set_hash, run_id, manifest_id, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    wm.source_id,
+                    wm.content_hash,
+                    wm.last_mtime,
+                    wm.chunk_count,
+                    wm.content_set_hash,
+                    wm.run_id,
+                    wm.manifest_id,
+                    wm.updated_at
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn chunk_sha256s_for_ids(
+        &self,
+        chunk_ids: &[String],
+    ) -> Result<Vec<(String, String)>, LoadError> {
+        query_string_pairs_for_chunks(
+            self.conn(),
+            chunk_ids,
+            "SELECT id, sha256 FROM chunks WHERE id IN ({})",
+        )
+    }
+
+    fn chunk_sha256s_for_source(
+        &self,
+        source_id: &str,
+    ) -> Result<Vec<(String, String)>, LoadError> {
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT id, sha256 FROM chunks WHERE source_id=?1")?;
+        let rows = stmt.query_map(params![source_id], |r| {
+            let id: String = r.get(0)?;
+            let sha: Option<String> = r.get(1)?;
+            Ok((id, sha.unwrap_or_default()))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,5 +747,46 @@ mod tests {
         let (drained, verified) = w.drain_pairs_and_verify(&[]).unwrap();
         assert_eq!((drained, verified), (0, 0));
         assert_eq!(w.blocked_embed_tasks_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn state_ops_round_trip_through_the_adapter() {
+        // D4: the watermark table + rebuild lookups, all through the
+        // narrow StateDb surface. (This fixture's chunks table has no
+        // sha256/source_id columns, so the rebuild lookups error —
+        // they run against the real schema, they do not fake a row.)
+        let mut conn = setup_db();
+        let mut w = SqliteLoadDbMut::borrowed(&mut conn);
+        w.ensure_state_schema().unwrap();
+        // Idempotent: a second ensure is a no-op, not an error.
+        w.ensure_state_schema().unwrap();
+        assert!(w.read_watermark("file:x.jsonl").unwrap().is_none());
+        let wm = Watermark {
+            source_id: "file:x.jsonl".to_string(),
+            content_hash: "h1".to_string(),
+            last_mtime: 42,
+            chunk_count: 2,
+            content_set_hash: "s1".to_string(),
+            run_id: "run-1".to_string(),
+            manifest_id: Some("m1".to_string()),
+            updated_at: "2026-11-19T00:00:00+00:00".to_string(),
+        };
+        w.write_watermarks(std::slice::from_ref(&wm)).unwrap();
+        assert_eq!(w.read_watermark("file:x.jsonl").unwrap().unwrap(), wm);
+        // INSERT OR REPLACE: a reseal overwrites the row.
+        let mut wm2 = wm.clone();
+        wm2.content_hash = "h2".to_string();
+        wm2.manifest_id = None;
+        w.write_watermarks(std::slice::from_ref(&wm2)).unwrap();
+        let back = w.read_watermark("file:x.jsonl").unwrap().unwrap();
+        assert_eq!(back.content_hash, "h2");
+        assert_eq!(back.manifest_id, None);
+        // Empty batch: a no-op commit, not an error.
+        w.write_watermarks(&[]).unwrap();
+        // The rebuild lookups need the real chunks columns.
+        assert!(w
+            .chunk_sha256s_for_ids(&["c1".to_string()])
+            .is_err());
+        assert!(w.chunk_sha256s_for_source("doc-a").is_err());
     }
 }
