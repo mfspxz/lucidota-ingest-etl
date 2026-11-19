@@ -28,7 +28,7 @@ use crate::common::{
 use crate::store::{open_state_db, open_state_db_readonly, state_db_path};
 use crate::wo080::normalize_surface;
 use organelle_contracts::{
-    stable_id, Batch, Chunk, Entity, EntityMention, EvidenceAnchor, Extraction, Stage, State,
+    try_stable_id, Batch, Chunk, Entity, EntityMention, EvidenceAnchor, Extraction, Stage, State,
     Triple,
 };
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
@@ -70,14 +70,15 @@ fn chunk_windows(text: &str) -> Vec<(usize, usize, usize, usize)> {
     out
 }
 
-fn chunk_document(source_id: &str, text: &str) -> Vec<Chunk> {
+fn chunk_document(source_id: &str, text: &str) -> Result<Vec<Chunk>, OrganelleError> {
     let mut out = Vec::new();
     for (i, (cs, ce, bs, be)) in chunk_windows(text).into_iter().enumerate() {
         let chunk_text: String = text.chars().skip(cs).take(ce - cs).collect();
-        let chunk_id = stable_id(&serde_json::json!({
+        let chunk_id = try_stable_id(&serde_json::json!({
             "source_id": source_id, "ordinal": i,
             "text": chunk_text, "byte_range": [bs, be],
-        }));
+        }))
+        .map_err(|e| failed(format!("ee.run: stable_id: {e}")))?;
         out.push(Chunk {
             chunk_id,
             source_id: source_id.to_string(),
@@ -86,7 +87,7 @@ fn chunk_document(source_id: &str, text: &str) -> Vec<Chunk> {
             chunk_size: CHUNK_SIZE,
         });
     }
-    out
+    Ok(out)
 }
 
 /// Words (alphanumeric runs) with byte spans.
@@ -206,7 +207,7 @@ fn run(
     let mut all_chunks: Vec<Chunk> = Vec::new();
     let mut chunk_mentions: Vec<(Chunk, Vec<EntityMention>)> = Vec::new();
     for (source_id, text) in &doc_texts {
-        for chunk in chunk_document(source_id, text) {
+        for chunk in chunk_document(source_id, text)? {
             let mentions = extract_mentions(&chunk);
             chunk_mentions.push((chunk.clone(), mentions));
             all_chunks.push(chunk);
@@ -220,7 +221,11 @@ fn run(
     let mut triple_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
     for (chunk, mentions) in &chunk_mentions {
         let extraction = Extraction {
-            extraction_id: format!("ext:{}", stable_id(&chunk.chunk_id)),
+            extraction_id: format!(
+                "ext:{}",
+                try_stable_id(&chunk.chunk_id)
+                    .map_err(|e| failed(format!("ee.run: stable_id: {e}")))?
+            ),
             chunk_id: chunk.chunk_id.clone(),
             entities: mentions.clone(),
             triples: vec![],
@@ -321,9 +326,11 @@ fn run(
             .map_err(|e| failed(format!("ee.run: insert chunk: {e}")))?;
         }
         for e in entities.values() {
+            let aliases_json = serde_json::to_string(&e.aliases)
+                .map_err(|e| failed(format!("ee.run: serialize aliases: {e}")))?;
             tx.execute(
                 "INSERT OR REPLACE INTO entities (entity_id, canonical_name, aliases_json) VALUES (?1, ?2, ?3)",
-                rusqlite::params![e.entity_id, e.canonical_name, serde_json::to_string(&e.aliases).unwrap()],
+                rusqlite::params![e.entity_id, e.canonical_name, aliases_json],
             )
             .map_err(|e| failed(format!("ee.run: insert entity: {e}")))?;
         }

@@ -610,7 +610,7 @@ pub fn run_pipeline(
     // the quality pillar — the quarantine numerator equals
     // docs_quarantined exactly, by construction.
     let ((docs_indexed, docs_skipped, docs_quarantined, docs_failed), quarantine_reasons) =
-        partition_docs(&custody, &parse, &embed, &stage, &chunks);
+        partition_docs(&custody, &parse, &embed, &stage, &chunks)?;
     let partition_sum = docs_indexed + docs_skipped + docs_quarantined + docs_failed;
     if partition_sum != custody.discovered {
         return Err(PipelineError::AccountingMismatch(format!(
@@ -901,7 +901,7 @@ fn partition_docs(
     embed: &EmbedRun,
     stage: &StageRun,
     chunks: &[Chunk],
-) -> ((u64, u64, u64, u64), Vec<String>) {
+) -> Result<((u64, u64, u64, u64), Vec<String>), PipelineError> {
     let chunk_doc: HashMap<&str, &str> = chunks
         .iter()
         .map(|c| (c.chunk_id.as_str(), c.source_id.as_str()))
@@ -979,12 +979,17 @@ fn partition_docs(
     for q in &custody.quarantined {
         quarantine_reasons.push(q.reason.clone());
     }
-    debug_assert_eq!(
-        quarantine_reasons.len() as u64,
-        quarantined,
-        "one quarantine reason per quarantined doc"
-    );
-    ((indexed, skipped, quarantined, failed), quarantine_reasons)
+    // One quarantine reason per quarantined doc. This IS triggerable
+    // (C9): `quarantined` counts the deduped HashSet, but reasons push
+    // one per custody entry, so duplicate-URI quarantines mismatch —
+    // a typed AccountingMismatch, never a debug_assert panic.
+    if quarantine_reasons.len() as u64 != quarantined {
+        return Err(PipelineError::AccountingMismatch(format!(
+            "quarantine reasons {} != quarantined docs {quarantined}",
+            quarantine_reasons.len()
+        )));
+    }
+    Ok(((indexed, skipped, quarantined, failed), quarantine_reasons))
 }
 
 /// A JSON summary of one pipeline run (queryable, numbers only).
@@ -1698,6 +1703,95 @@ mod tests {
         assert_eq!(summary["monitors"]["pillars"]["volume"]["status"], "fail");
         drop(_guard);
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    // C9 partition fixtures: partition_docs only reads the outcome /
+    // quarantine vectors, so the runs are empty except for the
+    // quarantine records under test. Receipts are sealed empty.
+    fn partition_custody(
+        quarantined: Vec<etl_custody::flow::QuarantineRecord>,
+    ) -> CustodyRun {
+        CustodyRun {
+            outcomes: vec![],
+            quarantined,
+            receipt: etl_custody::CustodyReceipt::seal("t", vec![], 0),
+            discovered: 0,
+        }
+    }
+
+    fn partition_parse() -> ParseRun {
+        ParseRun {
+            outcomes: vec![],
+            quarantined_docs: vec![],
+            quarantined_chunks: vec![],
+            receipt: etl_parse::ParseReceipt::seal("t", vec![], 0),
+            docs_in: 0,
+            chunks_total: 0,
+        }
+    }
+
+    fn partition_embed() -> EmbedRun {
+        EmbedRun {
+            outcomes: vec![],
+            quarantined: vec![],
+            rejected: vec![],
+            failed: vec![],
+            receipt: etl_embed::EmbedReceipt::seal("t", vec![], 0),
+            chunks_in: 0,
+        }
+    }
+
+    fn partition_stage() -> StageRun {
+        StageRun {
+            outcomes: vec![],
+            unchanged_skipped: vec![],
+            write_counts: etl_stage::WriteCounts {
+                embeddings_upserted: 0,
+                fts_deleted: 0,
+                fts_inserted: 0,
+                fts_mappings_deleted: 0,
+                fts_mappings_inserted: 0,
+            },
+            health: Value::Null,
+            receipt: etl_stage::StageRunReceipt::seal("t", vec![], 0),
+            items_in: 0,
+            dry_run: false,
+            checkpoint: (0, 0, 0),
+        }
+    }
+
+    #[test]
+    fn partition_balanced_quarantine_counts_ok() {
+        let custody = partition_custody(vec![etl_custody::flow::QuarantineRecord {
+            uri: "u1".to_string(),
+            reason: "too big".to_string(),
+        }]);
+        let ((indexed, skipped, quarantined, failed), reasons) =
+            partition_docs(&custody, &partition_parse(), &partition_embed(), &partition_stage(), &[])
+                .expect("balanced partition");
+        assert_eq!((indexed, skipped, quarantined, failed), (0, 0, 1, 0));
+        assert_eq!(reasons, vec!["too big".to_string()]);
+    }
+
+    #[test]
+    fn partition_duplicate_uri_quarantine_is_a_typed_error_not_a_panic() {
+        // C9: the same URI quarantined twice counts once in the
+        // deduped set but pushes two reasons — the old debug_assert_eq!
+        // fired; now it is an AccountingMismatch.
+        let custody = partition_custody(vec![
+            etl_custody::flow::QuarantineRecord {
+                uri: "u1".to_string(),
+                reason: "too big".to_string(),
+            },
+            etl_custody::flow::QuarantineRecord {
+                uri: "u1".to_string(),
+                reason: "bad format".to_string(),
+            },
+        ]);
+        let e = partition_docs(&custody, &partition_parse(), &partition_embed(), &partition_stage(), &[])
+            .unwrap_err();
+        assert!(matches!(e, PipelineError::AccountingMismatch(_)), "{e:?}");
+        assert!(e.to_string().contains("quarantine reasons 2 != quarantined docs 1"), "{e}");
     }
 }
 

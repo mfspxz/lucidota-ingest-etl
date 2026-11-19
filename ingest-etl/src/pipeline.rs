@@ -97,7 +97,9 @@ impl Pipeline {
                 "first stage must be Extract".to_string(),
             ));
         }
-        if *kinds.last().unwrap() != StageKind::Load {
+        // The empty case returned above, so `last()` is Some here — but
+        // a missing last stage is an Ordering error (C9), never a panic.
+        if !matches!(kinds.last(), Some(StageKind::Load)) {
             return Err(PipelineError::Ordering(
                 "last stage must be Load".to_string(),
             ));
@@ -289,5 +291,67 @@ mod suggestion_tests {
             assert!(shown.contains("Fix: "), "{shown}");
             assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stage::{Metrics, StageError, StageOutput};
+
+    struct StubStage {
+        id: &'static str,
+        kind: StageKind,
+    }
+
+    impl Stage for StubStage {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn kind(&self) -> StageKind {
+            self.kind
+        }
+        fn run(&self, input: &[Record]) -> Result<StageOutput, StageError> {
+            Ok(StageOutput {
+                records: input.to_vec(),
+                metrics: Metrics {
+                    records_read: input.len(),
+                    records_written: input.len(),
+                    bytes_read: 0,
+                    duration_ms: 0,
+                },
+            })
+        }
+    }
+
+    #[test]
+    fn empty_pipeline_is_an_ordering_error_not_a_panic() {
+        let p = Pipeline::new("t");
+        let e = p.run("genesis").unwrap_err();
+        assert!(matches!(e, PipelineError::Ordering(_)), "{e:?}");
+        assert!(e.to_string().contains("no stages"), "{e}");
+    }
+
+    #[test]
+    fn extract_only_pipeline_is_an_ordering_error_not_a_panic() {
+        // C9: the last-stage check used `kinds.last().unwrap()`; a
+        // pipeline whose last stage is not Load is a typed error now.
+        let p = Pipeline::new("t").add(StubStage {
+            id: "walk",
+            kind: StageKind::Extract,
+        });
+        let e = p.run("genesis").unwrap_err();
+        assert!(matches!(e, PipelineError::Ordering(_)), "{e:?}");
+        assert!(e.to_string().contains("last stage must be Load"), "{e}");
+    }
+
+    #[test]
+    fn non_extract_first_is_an_ordering_error() {
+        let p = Pipeline::new("t").add(StubStage {
+            id: "load",
+            kind: StageKind::Load,
+        });
+        let e = p.run("genesis").unwrap_err();
+        assert!(e.to_string().contains("first stage must be Extract"), "{e}");
     }
 }

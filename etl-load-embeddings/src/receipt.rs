@@ -256,9 +256,14 @@ impl Organelle for LoadReceipt {
             .map_err(|e| OrganelleError::ExecutionFailed(format!("open db: {e}")))?;
         let data = write_receipt(&conn, &pairs, created_at, ended_at, &files)
             .map_err(|e| OrganelleError::ExecutionFailed(format!("write_receipt: {e}")))?;
+        // `data` is a concrete serializable struct, so to_value cannot
+        // fail in practice — but a violated invariant is a typed error
+        // (C9), never a panic.
+        let data_json = serde_json::to_value(&data)
+            .map_err(|e| OrganelleError::ExecutionFailed(format!("serialize receipt: {e}")))?;
         Ok(vec![TypedValue::new(
             TypeRef::new(Layer::Global, "LoadReceipt"),
-            serde_json::to_value(&data).unwrap(),
+            data_json,
         )])
     }
 }

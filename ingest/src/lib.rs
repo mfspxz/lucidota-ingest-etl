@@ -28,9 +28,35 @@ use ingest_etl::ingest_stages::{
 use ingest_etl::{Pipeline, RunManifest};
 use serde_json::json;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
+use thiserror::Error;
+
+/// Errors from the post-pipeline finish step (C9): a sealed manifest
+/// that fails verification, or a write/parse failure while emitting
+/// the run outputs. Formerly `assert!` / `.expect("write …")` panics.
+#[derive(Debug, Error)]
+pub enum IngestError {
+    #[error("sealed manifest failed verification Fix: re-run the ingest; if the manifest keeps failing verification, the run dir may be corrupt — check the stage receipts under the run dir")]
+    ManifestVerify,
+    #[error("io error: {0} Fix: check the output directory exists and is writable, then re-run the ingest")]
+    Io(String),
+    #[error("json error: {0} Fix: check run-params.json under the output directory is valid JSON, then re-run the ingest")]
+    Json(String),
+}
+
+impl IngestError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            IngestError::ManifestVerify => "re-run the ingest; if the manifest keeps failing verification, the run dir may be corrupt — check the stage receipts under the run dir",
+            IngestError::Io(_) => "check the output directory exists and is writable, then re-run the ingest",
+            IngestError::Json(_) => "check run-params.json under the output directory is valid JSON, then re-run the ingest",
+        })
+    }
+}
 
 /// Deterministic ingest ETL: walk, normalize, chunk, embed, graph-extract,
 /// validate, load. Same input -> same bytes, always.
@@ -209,23 +235,67 @@ pub fn run(args: Args) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    assert!(manifest.verify(), "sealed manifest must verify");
+    // Post-pipeline outputs (manifest.json, run-params patch,
+    // run-summary.json, signed digest, stdout): every failure here is
+    // a typed IngestError (C9), never a panic, and exits 1.
+    match finish(
+        &run_id,
+        &corpus,
+        &root,
+        &out,
+        &manifest,
+        &extra_exclude,
+        no_embed,
+        &model,
+        t0,
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {}", etl_scrub::scrub(&e.to_string()));
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Post-pipeline outputs: verify the sealed manifest, write
+/// manifest.json, patch run-params.json with the corpus exclusions,
+/// write run-summary.json, seal and write the run digest, and print
+/// the summary + digest to stdout. Every failure is a typed
+/// [`IngestError`] (C9) — the old code `assert!`ed the manifest and
+/// `.expect("write …")`ed every write.
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    run_id: &str,
+    corpus: &str,
+    root: &Path,
+    out: &Path,
+    manifest: &RunManifest,
+    extra_exclude: &[String],
+    no_embed: bool,
+    model: &str,
+    t0: Instant,
+) -> Result<(), IngestError> {
+    if !manifest.verify() {
+        return Err(IngestError::ManifestVerify);
+    }
 
     // manifest.json + run-summary.json — both scrubbed at write time
     // (CHIMNEY 10/10 C1): run ids, corpus names, and paths are
     // operator-supplied strings and can carry a secret.
+    let manifest_json = serde_json::to_string_pretty(manifest)
+        .map_err(|e| IngestError::Json(format!("serialize manifest.json: {e}")))?;
     fs::write(
         out.join("manifest.json"),
-        etl_scrub::scrub(&serde_json::to_string_pretty(&manifest).unwrap()).into_owned(),
+        etl_scrub::scrub(&manifest_json).into_owned(),
     )
-    .expect("write manifest.json");
+    .map_err(|e| IngestError::Io(format!("write manifest.json: {e}")))?;
 
     let count = |kind: &str| -> usize {
         manifest
             .receipts
             .iter()
             .find(|r| r.stage_id == "load")
-            .map(|_| count_kind(&out, kind))
+            .map(|_| count_kind(out, kind))
             .unwrap_or(0)
     };
 
@@ -233,18 +303,19 @@ pub fn run(args: Args) -> ExitCode {
     // patch it here where the CLI arg is in scope).
     {
         let rp = out.join("run-params.json");
-        let mut v: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&rp).unwrap()).unwrap();
+        let rp_text = fs::read_to_string(&rp)
+            .map_err(|e| IngestError::Io(format!("read run-params.json: {e}")))?;
+        let mut v: serde_json::Value = serde_json::from_str(&rp_text)
+            .map_err(|e| IngestError::Json(format!("parse run-params.json: {e}")))?;
         v["extra_exclude_dirs"] = json!(extra_exclude);
         v["extra_exclude_reason"] = json!(
             "corpus-specific vendored/third-party dirs excluded from walk; \
              diogenes 01_REPOS = llama.cpp + claudecode + needle clones (not Zackary's work)"
         );
-        fs::write(
-            &rp,
-            etl_scrub::scrub(&serde_json::to_string_pretty(&v).unwrap()).into_owned(),
-        )
-        .unwrap();
+        let v_json = serde_json::to_string_pretty(&v)
+            .map_err(|e| IngestError::Json(format!("serialize run-params.json: {e}")))?;
+        fs::write(&rp, etl_scrub::scrub(&v_json).into_owned())
+            .map_err(|e| IngestError::Io(format!("write run-params.json: {e}")))?;
     }
 
     let summary = json!({
@@ -253,7 +324,7 @@ pub fn run(args: Args) -> ExitCode {
         "root": root.to_string_lossy(),
         "out": out.to_string_lossy(),
         "extra_exclude_dirs": extra_exclude,
-        "manifest_id": manifest.manifest_id,
+        "manifest_id": &manifest.manifest_id,
         "manifest_valid": manifest.verify(),
         "embed_enabled": !no_embed,
         "embed_model_requested": model,
@@ -268,25 +339,25 @@ pub fn run(args: Args) -> ExitCode {
             "receipt_id": r.receipt_id,
         })).collect::<Vec<_>>(),
     });
+    let summary_json = serde_json::to_string_pretty(&summary)
+        .map_err(|e| IngestError::Json(format!("serialize run-summary.json: {e}")))?;
     fs::write(
         out.join("run-summary.json"),
-        etl_scrub::scrub(&serde_json::to_string_pretty(&summary).unwrap()).into_owned(),
+        etl_scrub::scrub(&summary_json).into_owned(),
     )
-    .expect("write run-summary.json");
+    .map_err(|e| IngestError::Io(format!("write run-summary.json: {e}")))?;
 
     // Signed run digest (B5): digest.txt + digest.json next to
     // run-summary.json. Inputs are scrubbed BEFORE sealing (C1) — the
     // seal covers the values as given, so the sealed files are written
     // verbatim, never scrubbed after the fact.
-    let digest = build_run_digest(&run_id, &manifest, &out, &count);
-    etl_digest::write_digest(&out, &digest).expect("write digest.txt/digest.json");
+    let digest = build_run_digest(run_id, manifest, out, &count);
+    etl_digest::write_digest(out, &digest)
+        .map_err(|e| IngestError::Io(format!("write digest.txt/digest.json: {e}")))?;
 
-    println!(
-        "{}",
-        etl_scrub::scrub(&serde_json::to_string_pretty(&summary).unwrap())
-    );
+    println!("{}", etl_scrub::scrub(&summary_json));
     print!("{}", digest.to_text());
-    ExitCode::SUCCESS
+    Ok(())
 }
 
 /// Build the signed run digest (B5) from the sealed manifest and the
@@ -404,4 +475,156 @@ fn count_kind(out: &std::path::Path, kind: &str) -> usize {
     fs::read_to_string(out.join(name))
         .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ingest_c9_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sealed_manifest() -> RunManifest {
+        // An empty-receipts sealed manifest verifies true.
+        RunManifest::seal("run", vec![])
+    }
+
+    #[test]
+    fn finish_writes_all_outputs_on_success() {
+        let dir = unique_temp_dir("ok");
+        std::fs::write(dir.join("run-params.json"), "{}").unwrap();
+        let manifest = sealed_manifest();
+        let out = finish(
+            "run",
+            "corpus",
+            Path::new("/root"),
+            &dir,
+            &manifest,
+            &["vendor".to_string()],
+            true,
+            "auto",
+            Instant::now(),
+        );
+        assert!(out.is_ok(), "{out:?}");
+        assert!(dir.join("manifest.json").is_file());
+        assert!(dir.join("run-summary.json").is_file());
+        assert!(dir.join("digest.json").is_file());
+        assert!(dir.join("digest.txt").is_file());
+        let rp: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("run-params.json")).unwrap())
+                .unwrap();
+        assert_eq!(rp["extra_exclude_dirs"], json!(["vendor"]));
+        let summary: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("run-summary.json")).unwrap())
+                .unwrap();
+        assert_eq!(summary["manifest_valid"], true);
+        assert_eq!(summary["run_id"], "run");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_rejects_a_corrupt_manifest_as_a_typed_error_not_a_panic() {
+        // C9: the old code assert!(manifest.verify()).
+        let dir = unique_temp_dir("badmanifest");
+        std::fs::write(dir.join("run-params.json"), "{}").unwrap();
+        let mut manifest = sealed_manifest();
+        manifest.manifest_id = "deadbeef".to_string();
+        assert!(!manifest.verify());
+        let e = finish(
+            "run",
+            "corpus",
+            Path::new("/root"),
+            &dir,
+            &manifest,
+            &[],
+            true,
+            "auto",
+            Instant::now(),
+        )
+        .unwrap_err();
+        assert!(matches!(e, IngestError::ManifestVerify), "{e:?}");
+        assert!(e.to_string().contains("Fix: "), "{e}");
+        assert!(!dir.join("manifest.json").exists(), "no outputs on failure");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_io_failure_is_a_typed_error_not_a_panic() {
+        // C9: the old code .expect("write manifest.json").
+        let dir = unique_temp_dir("iofail");
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let manifest = sealed_manifest();
+        let e = finish(
+            "run",
+            "corpus",
+            Path::new("/root"),
+            &blocker,
+            &manifest,
+            &[],
+            true,
+            "auto",
+            Instant::now(),
+        )
+        .unwrap_err();
+        assert!(matches!(e, IngestError::Io(_)), "{e:?}");
+        assert!(e.to_string().contains("write manifest.json"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_bad_run_params_json_is_a_typed_error_not_a_panic() {
+        // C9: the old code unwrapped both the read and the parse.
+        let dir = unique_temp_dir("badjson");
+        std::fs::write(dir.join("run-params.json"), "{not json").unwrap();
+        let manifest = sealed_manifest();
+        let e = finish(
+            "run",
+            "corpus",
+            Path::new("/root"),
+            &dir,
+            &manifest,
+            &[],
+            true,
+            "auto",
+            Instant::now(),
+        )
+        .unwrap_err();
+        assert!(matches!(e, IngestError::Json(_)), "{e:?}");
+        assert!(e.to_string().contains("parse run-params.json"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_ingest_errors() -> Vec<IngestError> {
+        vec![
+            IngestError::ManifestVerify,
+            IngestError::Io("io boom".to_string()),
+            IngestError::Json("json boom".to_string()),
+        ]
+    }
+
+    #[test]
+    fn ingest_error_suggestion_present() {
+        for e in all_ingest_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn ingest_error_display_has_fix() {
+        for e in all_ingest_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
+    }
 }

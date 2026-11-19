@@ -81,9 +81,14 @@ fn parse_timestamp(v: &Value) -> Result<ParsedTs, String> {
             offset_minutes: (dt.offset().local_minus_utc() / 60) as i64,
         });
     }
-    // Date-only: midnight UTC.
+    // Date-only: midnight UTC. (0, 0, 0) is always a valid time, so the
+    // None arm is unreachable in practice — but a violated invariant is
+    // a typed error (C9), never a panic.
     if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        let dt: DateTime<Utc> = Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).unwrap());
+        let midnight = d
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| "midnight is not a valid time".to_string())?;
+        let dt: DateTime<Utc> = Utc.from_utc_datetime(&midnight);
         return Ok(ParsedTs {
             unix: dt.timestamp(),
             date_only: true,

@@ -53,7 +53,7 @@ fn heuristic_alternates(canonical: &str) -> Vec<String> {
     out
 }
 
-fn normalize(extraction: &Extraction) -> Vec<Entity> {
+fn normalize(extraction: &Extraction) -> Result<Vec<Entity>, OrganelleError> {
     // Group mentions by case-insensitive canonical key. The first mention
     // seen for a key establishes the canonical name (its original text).
     let mut order: Vec<String> = Vec::new();
@@ -66,18 +66,18 @@ fn normalize(extraction: &Extraction) -> Vec<Entity> {
             continue;
         }
         let key = text.to_lowercase();
-        if !groups.contains_key(&key) {
+        // Entry API (C9): the group is created on first sight (and
+        // the key recorded in `order` at the same time), so there is
+        // no get_mut to unwrap — the old code checked contains_key,
+        // inserted, then unwrapped the lookup.
+        let g = groups.entry(key.clone()).or_insert_with(|| {
             order.push(key.clone());
-            groups.insert(
-                key.clone(),
-                MentionGroup {
-                    canonical_name: text.to_string(),
-                    aliases: Vec::new(),
-                    merged_from: Vec::new(),
-                },
-            );
-        }
-        let g = groups.get_mut(&key).expect("group exists");
+            MentionGroup {
+                canonical_name: text.to_string(),
+                aliases: Vec::new(),
+                merged_from: Vec::new(),
+            }
+        });
         // D10: case-insensitive equality with canonical name is NOT an alias.
         if !text.eq_ignore_ascii_case(&g.canonical_name) {
             if !g.aliases.iter().any(|a| a.eq_ignore_ascii_case(text)) {
@@ -93,7 +93,14 @@ fn normalize(extraction: &Extraction) -> Vec<Entity> {
 
     let mut entities: Vec<Entity> = Vec::new();
     for key in order {
-        let g = groups.remove(&key).expect("group exists");
+        // Every key in `order` was inserted into `groups` (and each
+        // key is removed exactly once), so the group always exists —
+        // but a missing group is a typed error (C9), never a panic.
+        let Some(g) = groups.remove(&key) else {
+            return Err(OrganelleError::ExecutionFailed(format!(
+                "entity normalization: mention group missing for key {key}"
+            )));
+        };
         // WO-080 heuristic alternates (simulated core). Only add forms that
         // are genuinely different surface forms (D10).
         let mut aliases = g.aliases;
@@ -113,7 +120,7 @@ fn normalize(extraction: &Extraction) -> Vec<Entity> {
             merged_from: g.merged_from,
         });
     }
-    entities
+    Ok(entities)
 }
 
 impl Organelle for EntityNormalization {
@@ -149,7 +156,7 @@ impl Organelle for EntityNormalization {
         let extraction: Extraction = serde_json::from_value(input.data.clone())
             .map_err(|e| OrganelleError::ExecutionFailed(format!("bad Extraction: {e}")))?;
 
-        let entities = normalize(&extraction);
+        let entities = normalize(&extraction)?;
 
         let mut outputs: Vec<TypedValue> = Vec::with_capacity(entities.len());
         for e in entities {

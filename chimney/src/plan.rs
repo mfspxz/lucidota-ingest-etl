@@ -407,7 +407,17 @@ pub fn run_plan(args: PlanArgs) -> ExitCode {
             }
         }
     } else if requested_model == "auto" {
-        lookup_provider("nvidia").expect("provider table must contain the nvidia default")
+        // The nvidia default is compiled into the provider table, so
+        // this lookup cannot fail in practice — but a missing default
+        // is a usage error (C9), never a panic.
+        match lookup_provider("nvidia") {
+            Some(e) => e,
+            None => {
+                return usage(
+                    "provider table is missing the nvidia default Fix: rebuild with the provider table intact (nvidia/nemotron-3.5-embed-1b is the compiled-in default)",
+                );
+            }
+        }
     } else {
         match lookup_provider_by_model(&requested_model) {
             Some(e) => e,
@@ -432,9 +442,18 @@ pub fn run_plan(args: PlanArgs) -> ExitCode {
                 ));
             }
         },
-        None => endpoint_host(&entry.provider)
-            .expect("provider table rows all have a known endpoint host")
-            .to_string(),
+        // Every provider-table row has a known endpoint host, so this
+        // lookup cannot fail in practice — but a hostless row is a
+        // usage error (C9), never a panic.
+        None => match endpoint_host(&entry.provider) {
+            Some(h) => h.to_string(),
+            None => {
+                return usage(&format!(
+                    "provider table row for {} has no known endpoint host Fix: pass --endpoint-override with a URL such as http://127.0.0.1:1/embeddings",
+                    entry.provider
+                ));
+            }
+        },
     };
 
     // Contracts that would gate the run, from the shipped YAMLs —

@@ -35,6 +35,8 @@ pub enum DedupError {
     Load { path: String, detail: String },
     #[error("dedup store append failed ({path}): {detail} Fix: check the run dir is writable and the seen-set file (<run_dir>/epic_seen.jsonl) is not locked, then re-run")]
     Append { path: String, detail: String },
+    #[error("dedup key id failed: {detail} Fix: check the triple fields are serializable (no non-finite floats or unserializable values), then re-run the epic")]
+    KeyId { detail: String },
 }
 
 impl DedupError {
@@ -44,6 +46,7 @@ impl DedupError {
         Some(match self {
             DedupError::Load { .. } => "delete the corrupt seen-set file (<run_dir>/epic_seen.jsonl) to start fresh, or fix the malformed lines to 64-hex ids",
             DedupError::Append { .. } => "check the run dir is writable and the seen-set file (<run_dir>/epic_seen.jsonl) is not locked, then re-run",
+            DedupError::KeyId { .. } => "check the triple fields are serializable (no non-finite floats or unserializable values), then re-run the epic",
         })
     }
 }
@@ -100,7 +103,7 @@ impl TripleDedupStore {
     /// duplicate. New ids are appended to the persistence file
     /// immediately (crash-safe appends).
     pub fn check_new(&mut self, triple: &Triple) -> Result<bool, DedupError> {
-        let id = DedupKey::from_triple(triple).key_id();
+        let id = DedupKey::from_triple(triple).key_id()?;
         if self.seen.contains(&id) {
             return Ok(false);
         }
@@ -228,6 +231,7 @@ mod suggestion_tests {
         vec![
             DedupError::Load { path: "/run/epic_seen.jsonl".to_string(), detail: "boom".to_string() },
             DedupError::Append { path: "/run/epic_seen.jsonl".to_string(), detail: "boom".to_string() },
+            DedupError::KeyId { detail: "boom".to_string() },
         ]
     }
 

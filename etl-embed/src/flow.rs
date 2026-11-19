@@ -306,7 +306,8 @@ pub fn run_embed(
                     provider.provider_id(),
                     &config.input_type,
                     c,
-                ),
+                )
+                .map_err(|e| EmbedError::Json(e.to_string()))?,
                 dimensions: 0,
                 reason: v.to_string(),
             }),
@@ -383,7 +384,8 @@ pub fn run_embed(
                                     provider.provider_id(),
                                     &config.input_type,
                                     chunk,
-                                ),
+                                )
+                                .map_err(|e| EmbedError::Json(e.to_string()))?,
                                 dimensions: resp.dimensions,
                                 reason,
                             });

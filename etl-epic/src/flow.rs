@@ -353,7 +353,7 @@ pub fn run_epic(
         let out = call_unit(&adapters.cross_export_dedup, ctx, host.as_ref(), triple_value(t)?)
             .map_err(|e| org_err("wo173-dedup", e))?;
         let validated = triple_out("wo173-dedup", &out)?;
-        let key_id = DedupKey::from_triple(&validated).key_id();
+        let key_id = DedupKey::from_triple(&validated).key_id()?;
         if let Some(existing) = merged_map.get(&key_id) {
             let merged = merge_triples(existing, &validated);
             merged_map.insert(key_id, merged);
@@ -366,9 +366,17 @@ pub fn run_epic(
             already_seen += 1;
         }
     }
-    let mut triples_out: Vec<Triple> = merged_map.into_values().collect();
-    // Deterministic order: sort by dedup key id.
-    triples_out.sort_by_key(|t| DedupKey::from_triple(t).key_id());
+    let triples_out: Vec<Triple> = merged_map.into_values().collect();
+    // Deterministic order: sort by dedup key id. Keys are precomputed
+    // (C9): key_id() is fallible, so it cannot run inside sort_by_key;
+    // sort_by is stable, like sort_by_key, so the order is unchanged.
+    let mut keyed: Vec<(String, Triple)> = Vec::with_capacity(triples_out.len());
+    for t in triples_out {
+        let key = DedupKey::from_triple(&t).key_id()?;
+        keyed.push((key, t));
+    }
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut triples_out: Vec<Triple> = keyed.into_iter().map(|(_, t)| t).collect();
     acc.push(
         "cross-export-dedup",
         "WO-173",

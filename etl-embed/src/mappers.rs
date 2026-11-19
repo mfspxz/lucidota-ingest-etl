@@ -36,7 +36,7 @@
 //!    whole `Chunk`).
 
 use crate::provider::{EmbedRequest, EmbedResponse};
-use organelle_contracts::{stable_id, Chunk, Embedding};
+use organelle_contracts::{try_stable_id, Chunk, Embedding, StableIdError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -56,13 +56,16 @@ pub fn chunk_to_embed_request(chunk: &Chunk) -> EmbedRequest {
 
 /// D21 vector id, u1's format verbatim with the provider slot
 /// parameterized: `{model}/{provider}/{input_type}/float32:{stable_id(chunk)}`.
+/// Fallible (C9): the chunk hash goes through `try_stable_id`, so a
+/// serialization failure is a typed [`StableIdError`], never a panic.
 pub fn vector_id_for(
     model: &str,
     provider_id: &str,
     input_type: &str,
     chunk: &Chunk,
-) -> String {
-    format!("{model}/{provider_id}/{input_type}/float32:{}", stable_id(chunk))
+) -> Result<String, StableIdError> {
+    let id = try_stable_id(chunk)?;
+    Ok(format!("{model}/{provider_id}/{input_type}/float32:{id}"))
 }
 
 /// Mapper 2 — provider response + the chunk it was requested for → a
@@ -95,7 +98,8 @@ pub fn response_to_embedding(
     }
     Ok(Embedding {
         chunk_id: chunk.chunk_id.clone(),
-        vector_id: vector_id_for(&response.model, provider_id, input_type, chunk),
+        vector_id: vector_id_for(&response.model, provider_id, input_type, chunk)
+            .map_err(|e| e.to_string())?,
         dimensions: response.dimensions,
         vector: response.vector.clone(),
     })
@@ -153,7 +157,8 @@ mod tests {
     #[test]
     fn vector_id_format_matches_u1() {
         let c = sample_chunk();
-        let id = vector_id_for("nemotron-3.5-embed-1b", "deterministic", "passage", &c);
+        let id =
+            vector_id_for("nemotron-3.5-embed-1b", "deterministic", "passage", &c).unwrap();
         // u1's build_embedding produces exactly this string for the
         // same chunk + default config (pinned against the real unit
         // in adapters.rs::u1_vector_id_format_is_pinned).

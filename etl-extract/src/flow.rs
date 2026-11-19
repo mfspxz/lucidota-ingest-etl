@@ -52,7 +52,7 @@ use crate::mappers::{
 };
 use crate::receipt::{ExtractReceipt, StageReceipt};
 use organelle_contracts::{
-    stable_id, Batch, Chunk, Entity, Extraction, Stage, Triple,
+    try_stable_id, Batch, Chunk, Entity, Extraction, Stage, Triple,
 };
 use organelle_host::{CallContext, Host, OrganelleError};
 use serde_json::Value;
@@ -238,8 +238,12 @@ pub fn run_extract(
     let entity_hash = hash_ids(
         &resolution.entities.iter().map(|e| e.entity_id.clone()).collect::<Vec<_>>(),
     )?;
-    let triple_hash =
-        hash_ids(&triples.iter().map(|t| stable_id(t)).collect::<Vec<_>>())?;
+    let triple_ids: Vec<String> = triples
+        .iter()
+        .map(try_stable_id)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ExtractError::Json(e.to_string()))?;
+    let triple_hash = hash_ids(&triple_ids)?;
     let receipts = vec![
         StageReceipt::new("extraction", "genesis", &chunk_hash, 0, chunks.len() as u64),
         StageReceipt::new(
@@ -579,7 +583,7 @@ fn process_one_triple(
     ctx: &CallContext,
     gt: GraphTriple,
 ) -> Result<TripleOne, ExtractError> {
-    let triple_id = stable_id(&gt.triple);
+    let triple_id = try_stable_id(&gt.triple).map_err(|e| ExtractError::Json(e.to_string()))?;
     let derived = gt.derived;
     // u2 supersession: passthrough (the close-interval write lives at
     // the storage layer, not in this ReadOnly unit).

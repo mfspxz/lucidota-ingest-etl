@@ -1672,7 +1672,9 @@ impl Stage for LoadStage {
             "frontmatter": "--- fenced flat key: value; created/published/share_url preserved as source timestamps",
             "secret_scrub": "etl-scrub at normalize (before content_id): API keys, bearer/basic tokens, JWTs, URL passwords, key=value secrets, PEM private keys, high-entropy tokens redacted to [REDACTED]; sha256 hex digests, UUIDs, and URLs without passwords preserved; sha256_raw still hashes pre-scrub raw bytes",
         });
-        fs::write(self.out_dir.join("run-params.json"), serde_json::to_string_pretty(&params).unwrap())
+        let params_json = serde_json::to_string_pretty(&params)
+            .map_err(|e| StageError::Failed("load".into(), format!("serialize run-params: {e}")))?;
+        fs::write(self.out_dir.join("run-params.json"), params_json)
             .map_err(|e| StageError::Failed("load".into(), format!("write run-params: {e}")))?;
 
         let n = input.len();

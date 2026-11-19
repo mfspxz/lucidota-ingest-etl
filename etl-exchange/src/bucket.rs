@@ -361,9 +361,15 @@ impl Organelle for NvidiaTokenBucket {
             }
         };
 
+        // `result` is a concrete json! Value, so serialization cannot
+        // fail in practice — but a violated invariant is a typed
+        // error (C9), never a panic.
+        let result_json = serde_json::to_string(&result).map_err(|e| {
+            OrganelleError::ExecutionFailed(format!("serialize bucket result: {e}"))
+        })?;
         Ok(vec![TypedValue::new(
             TypeRef::new(Layer::Global, "NvidiaTokenBucket"),
-            serde_json::json!(serde_json::to_string(&result).unwrap()),
+            serde_json::json!(result_json),
         )])
     }
 }

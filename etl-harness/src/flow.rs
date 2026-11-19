@@ -229,6 +229,24 @@ fn batch_out(unit: &'static str, v: &Value) -> Result<Batch, HarnessError> {
     parse_batch(unit, v).map_err(|e| HarnessError::MalformedOutput { unit, detail: e })
 }
 
+/// WO-161's output must be the fabricated status batch (the unit is a
+/// known fabrication until the Phase C rebuild lands). A non-fabricated
+/// batch is a typed error (C9: this was a `debug_assert!`, which
+/// panicked in debug builds and silently mis-recorded in release).
+fn require_fabricated_status(batch: &Batch) -> Result<(), HarnessError> {
+    if is_fabricated_status(batch) {
+        Ok(())
+    } else {
+        Err(HarnessError::MalformedOutput {
+            unit: "wo161-pipeline-status",
+            detail: format!(
+                "expected the fabricated status batch, got batch_id {}",
+                batch.batch_id
+            ),
+        })
+    }
+}
+
 /// Run the full harness flow: corpus → suites → release chain, then
 /// seal the run receipt.
 pub fn run_harness(
@@ -488,7 +506,7 @@ fn step_release_chain(
     let out = call_unit(&p15.pipeline_status, ctx, host.as_ref(), batch_value(corpus)?)
         .map_err(|e| org_err("wo161-pipeline-status", e))?;
     let status_batch = batch_out("wo161-pipeline-status", &out)?;
-    debug_assert!(is_fabricated_status(&status_batch), "WO-161 output must be fabricated");
+    require_fabricated_status(&status_batch)?;
     acc.push(
         "pipeline-status",
         "WO-161",
@@ -780,6 +798,26 @@ mod tests {
         let config = test_config();
         let run = run_harness(&host, &config, &organelle_core_adapter::read_context()).expect("harness runs");
         assert_eq!(run.suites.len(), 17);
+    }
+
+    #[test]
+    fn fabricated_status_check_is_a_typed_error_not_a_panic() {
+        // C9: the WO-161 check was a debug_assert!. The fabricated
+        // batch passes; anything else is a MalformedOutput error.
+        let fabricated = Batch {
+            batch_id: crate::mappers::FABRICATED_STATUS_BATCH_ID.to_string(),
+            stage: Stage::Validated,
+            manifest_hash: "mh".into(),
+            receipt_chain_head: "rh".into(),
+        };
+        assert!(require_fabricated_status(&fabricated).is_ok());
+        let real = Batch { batch_id: "real-batch".into(), ..fabricated };
+        let e = require_fabricated_status(&real).unwrap_err();
+        assert!(
+            matches!(e, HarnessError::MalformedOutput { unit: "wo161-pipeline-status", .. }),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("expected the fabricated status batch"), "{e}");
     }
 }
 
