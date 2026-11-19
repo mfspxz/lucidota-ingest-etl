@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 ingest-etl = { path = "../ingest-etl" }
 etl-digest = { path = "../etl-digest" }
+etl-lineage = { path = "../etl-lineage" }
 etl-monitor = { path = "../etl-monitor" }
 etl-schema = { path = "../etl-schema" }
 etl-scrub = { path = "../etl-scrub" }

@@ -399,11 +399,115 @@ fn ensure_registered(
 
 /// Run the full pipeline: custody → parse → extract → embed → stage
 /// → guard, then seal the pipeline receipt.
+///
+/// OpenLineage events (D3): START before the first stage, COMPLETE
+/// after the receipt seals, FAIL on any error — all appended to
+/// `openlineage.jsonl` in the run dir, next to the digest. The
+/// lineage write never fails the run (START/COMPLETE warn and
+/// continue; FAIL is best-effort and never masks the pipeline
+/// error). Event times are the run's logical time
+/// (`config.discovered_at`) — the driver never reads the wall clock,
+/// and neither does the lineage it emits.
 pub fn run_pipeline(
     host: &Arc<Host>,
     config: &PipelineConfig,
     ctx: &CallContext,
     provider: &dyn EmbedProvider,
+) -> Result<PipelineRun, PipelineError> {
+    // Five-pillar monitor (C8): run start. Created here (not in the
+    // inner run) so a failed run still reports its partial verdicts
+    // on the FAIL event — the monitor outlives the error.
+    let mut monitor = Monitor::new(&config.run_id, config.discovered_at);
+    monitor.set_expected_order(&["custody", "parse", "extract", "embed", "stage", "guard"]);
+
+    let lineage = etl_lineage::LineageEmitter::new(&config.run_dir);
+    let lineage_ctx = etl_lineage::RunContext::new(
+        "etl-pipeline",
+        &config.run_id,
+        None,
+        etl_schema::RunVersion::current(),
+    );
+    let inputs = vec![etl_lineage::Dataset::file(&config.source_root)];
+    let outputs = vec![etl_lineage::Dataset::sqlite(&config.db_path)];
+    if let Err(e) = lineage.emit(&etl_lineage::RunEvent::new(
+        etl_lineage::EventType::Start,
+        &lineage_ctx,
+        etl_lineage::EventSpec {
+            event_time_unix: config.discovered_at,
+            nominal_start_unix: config.discovered_at,
+            inputs: inputs.clone(),
+            outputs: outputs.clone(),
+            ..Default::default()
+        },
+    )) {
+        eprintln!("warning: could not write lineage START event: {e}");
+    }
+
+    match run_pipeline_inner(host, config, ctx, provider, &mut monitor) {
+        Ok(run) => {
+            // COMPLETE: the sealed receipt's manifest id + run
+            // version, the monitor report verbatim. No contracts: the
+            // pipeline receipt carries none (the monitor's schema
+            // pillar says uncontracted), so the facet is omitted
+            // rather than invented.
+            let complete_ctx = etl_lineage::RunContext::new(
+                "etl-pipeline",
+                &config.run_id,
+                None,
+                run.receipt.run_version.clone(),
+            );
+            if let Err(e) = lineage.emit(&etl_lineage::RunEvent::new(
+                etl_lineage::EventType::Complete,
+                &complete_ctx,
+                etl_lineage::EventSpec {
+                    event_time_unix: config.discovered_at,
+                    nominal_start_unix: config.discovered_at,
+                    nominal_end_unix: Some(config.discovered_at),
+                    inputs,
+                    outputs,
+                    manifest_id: Some(&run.receipt.manifest_id),
+                    monitors: Some(&run.monitors),
+                    ..Default::default()
+                },
+            )) {
+                eprintln!("warning: could not write lineage COMPLETE event: {e}");
+            }
+            Ok(run)
+        }
+        Err(e) => {
+            // FAIL, best-effort: the partial monitor report is real
+            // data (the stages that completed), so it rides along.
+            let partial = monitor.report();
+            lineage.emit_best_effort(&etl_lineage::RunEvent::new(
+                etl_lineage::EventType::Fail,
+                &lineage_ctx,
+                etl_lineage::EventSpec {
+                    event_time_unix: config.discovered_at,
+                    nominal_start_unix: config.discovered_at,
+                    nominal_end_unix: Some(config.discovered_at),
+                    inputs,
+                    outputs,
+                    monitors: Some(&partial),
+                    error_message: Some(&e.to_string()),
+                    ..Default::default()
+                },
+            ));
+            Err(e)
+        }
+    }
+}
+
+/// The stage driver: custody → parse → extract → embed → stage →
+/// guard, then seal the pipeline receipt. The monitor is
+/// caller-owned ([`run_pipeline`] keeps it so a failed run still
+/// reports its partial verdicts); the driver feeds it and finishes
+/// it on success.
+fn run_pipeline_inner(
+    host: &Arc<Host>,
+    config: &PipelineConfig,
+    ctx: &CallContext,
+    provider: &dyn EmbedProvider,
+    monitor: &mut Monitor,
 ) -> Result<PipelineRun, PipelineError> {
     // Organelles the stages need through the host: `fc` (custody text
     // landing) and `sc` (guard checkpoints). Register-if-absent.
@@ -415,12 +519,6 @@ pub fn run_pipeline(
     ensure_registered(host, "sc", |h| {
         etl_guard::register_checkpoints(h, &config.run_dir)
     })?;
-
-    // Five-pillar monitor (C8): run start. The driver never reads the
-    // wall clock — the run timestamp is caller-supplied
-    // (config.discovered_at), so freshness ages are deterministic.
-    let mut monitor = Monitor::new(&config.run_id, config.discovered_at);
-    monitor.set_expected_order(&["custody", "parse", "extract", "embed", "stage", "guard"]);
 
     // Stage 1: custody.
     let custody = run_custody(
@@ -1318,6 +1416,101 @@ mod tests {
             "expected InjectedCrash(parse), got {err}"
         );
         drop(_guard);
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    // D3 lineage tests: a fixture run emits START + COMPLETE with a
+    // matching runId; a failing run emits START + FAIL. The events
+    // land in openlineage.jsonl next to the digest, and validate
+    // against the OpenLineage shape.
+
+    #[test]
+    fn lineage_start_complete_on_success() {
+        let run_dir = unique_temp_dir("lineage-ok");
+        let src = fixture_clean_corpus(&run_dir);
+        let config = test_config(&run_dir, &src, "pipe-lin-1");
+        let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
+        let provider = FakeProvider::new(8);
+        let _guard = CwdGuard::enter(&run_dir);
+        let run = run_pipeline(&host, &config, &organelle_core_adapter::flow_context(), &provider)
+            .expect("pipeline runs");
+        drop(_guard);
+        let events = etl_lineage::read_events(&run_dir.join("openlineage.jsonl"))
+            .expect("lineage file written");
+        assert_eq!(events.len(), 2, "one START + one COMPLETE");
+        assert_eq!(events[0]["eventType"], "START");
+        assert_eq!(events[1]["eventType"], "COMPLETE");
+        assert_eq!(events[0]["run"]["runId"], events[1]["run"]["runId"]);
+        assert_eq!(
+            events[0]["run"]["runId"],
+            etl_lineage::run_uuid("pipe-lin-1")
+        );
+        assert_eq!(events[1]["job"]["name"], "etl-pipeline");
+        // COMPLETE references the sealed receipt + its run version,
+        // and reuses the monitor report verbatim.
+        assert_eq!(
+            events[1]["runFacets"]["lucidota_run"]["manifest_id"],
+            run.receipt.manifest_id
+        );
+        assert_eq!(
+            events[1]["runFacets"]["lucidota_run_version"]["run_version"]["commit"],
+            run.receipt.run_version.commit
+        );
+        assert_eq!(
+            events[1]["runFacets"]["lucidota_monitors"]["worst"],
+            match run.monitors.worst {
+                etl_monitor::Status::Ok => "ok",
+                etl_monitor::Status::Warn => "warn",
+                etl_monitor::Status::Fail => "fail",
+            }
+        );
+        // No contracts facet: the pipeline run carries none.
+        assert!(events[1]["runFacets"]["lucidota_contracts"].is_null());
+        // Datasets: the corpus in, the working DB out.
+        assert_eq!(events[1]["inputs"][0]["namespace"], "file");
+        assert_eq!(events[1]["outputs"][0]["namespace"], "sqlite");
+        for e in &events {
+            assert!(etl_lineage::validate_event_json(e).is_ok(), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn lineage_start_fail_on_injected_crash() {
+        let run_dir = unique_temp_dir("lineage-fail");
+        let src = fixture_corpus(&run_dir);
+        let mut config = test_config(&run_dir, &src, "pipe-lin-2");
+        config.fail_after_stage = Some("parse".to_string());
+        let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
+        let provider = FakeProvider::new(8);
+        let _guard = CwdGuard::enter(&run_dir);
+        let err = run_pipeline(&host, &config, &organelle_core_adapter::flow_context(), &provider)
+            .unwrap_err();
+        assert!(matches!(err, PipelineError::InjectedCrash(_)), "{err}");
+        drop(_guard);
+        let events = etl_lineage::read_events(&run_dir.join("openlineage.jsonl"))
+            .expect("lineage file written");
+        assert_eq!(events.len(), 2, "one START + one FAIL");
+        assert_eq!(events[0]["eventType"], "START");
+        assert_eq!(events[1]["eventType"], "FAIL");
+        assert_eq!(events[0]["run"]["runId"], events[1]["run"]["runId"]);
+        // The FAIL names the crash, and carries the partial monitor
+        // report (custody recorded; parse crashed before its stage
+        // was recorded — crash_check runs before record_stage).
+        let msg = events[1]["runFacets"]["errorMessage"]["message"]
+            .as_str()
+            .expect("FAIL carries an error message");
+        assert!(msg.contains("parse"), "{msg}");
+        let stages = events[1]["runFacets"]["lucidota_monitors"]["pillars"]["lineage"]
+            ["details"]["stages_executed"]
+            .as_array()
+            .expect("partial monitor report rides on FAIL");
+        assert_eq!(stages, &vec!["custody"]);
+        // A failed run seals nothing: no manifest id.
+        assert!(events[1]["runFacets"]["lucidota_run"]["manifest_id"].is_null());
+        for e in &events {
+            assert!(etl_lineage::validate_event_json(e).is_ok(), "{e}");
+        }
         let _ = std::fs::remove_dir_all(&run_dir);
     }
 
