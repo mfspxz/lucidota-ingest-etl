@@ -1,0 +1,659 @@
+//! Fallback batch-embed client: Gemini / Mistral / Cohere.
+//!
+//! Built 2026-11-18 under Zack's never-fail order: the NVIDIA
+//! nemotron-3.5-embed-1b endpoint died (outage #2, 2h+) and no task
+//! is allowed to stall on one provider. Three alternates probed alive
+//! the same hour: gemini-embedding-001 (3072d), mistral-embed
+//! (1024d), cohere embed-english-v3.0 (1024d). NVIDIA's older embed
+//! models are all EOL (410).
+//!
+//! Same `.tmp` resume / output / model.json / rejects formats as
+//! `nv-embed`, plus a `--skip` file: chunk_ids already embedded by
+//! another provider (e.g. the NVIDIA `.tmp`) are never resubmitted.
+//! Output lines carry the fallback model identity, so the loader
+//! records mixed-model vectors honestly (G0.2 boundary).
+//!
+//! CLI: `fb-embed <provider> <in.jsonl> <out.jsonl> <model.json>
+//! [--skip <done.jsonl>] [--batch N]`
+//! provider: gemini | mistral | cohere. Batch defaults to 8.
+//! Workers: `FB_EMBED_WORKERS` (default 1).
+//!
+//! Auth: the provider key is read once at startup from
+//! `~/workspace/keys/{GEMINI_KEY,MISTRAL_KEY,COHERE_KEY}` (mode 600,
+//! same user). The key never appears in logs, URLs, or output files.
+//!
+//! Retry policy is provider-aware: Gemini 429 retries with backoff
+//! (standard rate limit); Mistral and Cohere 429 are FATAL (plan /
+//! trial cap — never retry into them, per their skills). HTTP 400 is
+//! deterministic per input on all three providers: the batch is
+//! bisected recursively, offending singles are recorded to
+//! `<out>.rejected.jsonl` and never resubmitted.
+//!
+//! Fail-closed: any batch that exhausts retries exits nonzero with NO
+//! output file (the `.tmp` checkpoint keeps completed batches for the
+//! next resume).
+
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use thiserror::Error;
+
+const PACE_SECONDS: u64 = 1;
+const MAX_ATTEMPTS: u32 = 6;
+const HTTP_TIMEOUT_SECS: u64 = 300;
+
+#[derive(Debug, Error)]
+enum EmbedError {
+    #[error("HTTP {code} after {attempts} attempts: {body}")]
+    HttpAfterRetries {
+        code: u16,
+        attempts: u32,
+        body: String,
+    },
+    #[error("failed after {attempts} attempts: {detail}")]
+    TransportAfterRetries { attempts: u32, detail: String },
+    #[error("HTTP {0} deterministic rejection: {1}")]
+    ContentRejected(u16, String),
+    #[error("auth: {0}")]
+    Auth(String),
+    #[error("bad response: {0}")]
+    BadResponse(String),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Item {
+    chunk_id: String,
+    text: String,
+}
+
+#[derive(Debug, Serialize)]
+struct Reject {
+    chunk_id: String,
+    reason: String,
+    model: String,
+}
+
+// ---------------------------------------------------------------------------
+// Providers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderKind {
+    Gemini,
+    Mistral,
+    Cohere,
+}
+
+struct Provider {
+    kind: ProviderKind,
+    model: &'static str,
+    url: &'static str,
+    key: String,
+}
+
+impl Provider {
+    fn new(kind: ProviderKind) -> Result<Provider, EmbedError> {
+        let (model, url, key_file) = match kind {
+            ProviderKind::Gemini => (
+                "gemini-embedding-001",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents",
+                "GEMINI_KEY",
+            ),
+            ProviderKind::Mistral => (
+                "mistral-embed",
+                "https://api.mistral.ai/v1/embeddings",
+                "MISTRAL_KEY",
+            ),
+            ProviderKind::Cohere => (
+                "embed-english-v3.0",
+                "https://api.cohere.com/v2/embed",
+                "COHERE_KEY",
+            ),
+        };
+        let home = env::var("HOME").map_err(|_| EmbedError::Auth("HOME unset".into()))?;
+        let key_path = format!("{home}/workspace/keys/{key_file}");
+        let key = fs::read_to_string(&key_path)
+            .map_err(|e| EmbedError::Auth(format!("cannot read {key_file}: {e}")))?
+            .trim()
+            .to_string();
+        if key.is_empty() {
+            return Err(EmbedError::Auth(format!("{key_file} is empty")));
+        }
+        Ok(Provider {
+            kind,
+            model,
+            url,
+            key,
+        })
+    }
+
+    /// 429 retries with backoff only where the provider treats it as a
+    /// transient rate limit. Mistral/Cohere 429 = plan cap: fatal.
+    fn retry_429(&self) -> bool {
+        self.kind == ProviderKind::Gemini
+    }
+
+    /// Build the request (URL is fixed per provider; the key goes in a
+    /// header, never in the URL).
+    fn request(&self, client: &Client, texts: &[String]) -> reqwest::blocking::RequestBuilder {
+        let mut req = client
+            .post(self.url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS));
+        let payload: Value = match self.kind {
+            ProviderKind::Gemini => {
+                req = req.header("x-goog-api-key", &self.key);
+                json!({
+                    "requests": texts.iter().map(|t| json!({
+                        "model": format!("models/{}", self.model),
+                        "content": { "parts": [{ "text": t }] },
+                    })).collect::<Vec<_>>(),
+                })
+            }
+            ProviderKind::Mistral => {
+                req = req.header("Authorization", format!("Bearer {}", self.key));
+                json!({ "model": self.model, "input": texts })
+            }
+            ProviderKind::Cohere => {
+                req = req.header("Authorization", format!("Bearer {}", self.key));
+                json!({
+                    "model": self.model,
+                    "texts": texts,
+                    "input_type": "search_document",
+                    "embedding_types": ["float"],
+                })
+            }
+        };
+        req.json(&payload)
+    }
+
+    /// Extract the embedding arrays in input order.
+    fn parse_embeddings(&self, resp: &Value, n: usize) -> Result<Vec<Value>, EmbedError> {
+        let vecs: Vec<Value> = match self.kind {
+            ProviderKind::Gemini => resp
+                .get("embeddings")
+                .and_then(|e| e.as_array())
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|e| e.get("values").cloned().unwrap_or(Value::Null))
+                .collect(),
+            ProviderKind::Mistral => {
+                let mut data: Vec<&Value> = resp
+                    .get("data")
+                    .and_then(|d| d.as_array())
+                    .map(|a| a.iter().collect())
+                    .unwrap_or_default();
+                data.sort_by_key(|d| d.get("index").and_then(|i| i.as_u64()).unwrap_or(0));
+                data.iter()
+                    .map(|d| d.get("embedding").cloned().unwrap_or(Value::Null))
+                    .collect()
+            }
+            ProviderKind::Cohere => resp
+                .get("embeddings")
+                .and_then(|e| e.get("float"))
+                .and_then(|f| f.as_array())
+                .cloned()
+                .unwrap_or_default(),
+        };
+        if vecs.len() != n {
+            return Err(EmbedError::BadResponse(format!(
+                "batch returned {} embeddings for {} inputs",
+                vecs.len(),
+                n
+            )));
+        }
+        for (i, v) in vecs.iter().enumerate() {
+            if !v.is_array() || v.as_array().map(|a| a.is_empty()).unwrap_or(true) {
+                return Err(EmbedError::BadResponse(format!(
+                    "embedding {i} missing or empty"
+                )));
+            }
+        }
+        Ok(vecs)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP with retries (provider-aware)
+// ---------------------------------------------------------------------------
+
+/// POST with exponential backoff. Returns (parsed JSON, failed attempts).
+/// HTTP 400 raises ContentRejected immediately (never retried, never
+/// counted) — deterministic per input on all three providers.
+fn call_with_retries(
+    provider: &Provider,
+    client: &Client,
+    texts: &[String],
+) -> Result<(Value, u32), EmbedError> {
+    let mut failed_attempts = 0u32;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let req = provider.request(client, texts);
+        match req.send() {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    let body: Value = resp.json().map_err(|e| {
+                        EmbedError::BadResponse(format!("provider response was not valid JSON: {e}"))
+                    })?;
+                    return Ok((body, failed_attempts));
+                }
+                let code = status.as_u16();
+                let body_text = resp
+                    .text()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(400)
+                    .collect::<String>();
+                eprintln!("[fb_embed:{}] attempt {attempt}: HTTP {code}", provider.model);
+                failed_attempts += 1;
+                if code == 400 {
+                    return Err(EmbedError::ContentRejected(code, body_text));
+                }
+                if code == 429 && !provider.retry_429() {
+                    return Err(EmbedError::HttpAfterRetries {
+                        code,
+                        attempts: attempt,
+                        body: format!("rate/plan limit (no retry for {}): {body_text}", provider.model),
+                    });
+                }
+                if matches!(code, 401 | 429 | 500 | 502 | 503 | 504) && attempt < MAX_ATTEMPTS {
+                    thread::sleep(Duration::from_secs((1 << attempt).min(60)));
+                    continue;
+                }
+                return Err(EmbedError::HttpAfterRetries {
+                    code,
+                    attempts: attempt,
+                    body: body_text,
+                });
+            }
+            Err(e) => {
+                eprintln!("[fb_embed:{}] attempt {attempt}: {e}", provider.model);
+                failed_attempts += 1;
+                if attempt < MAX_ATTEMPTS {
+                    thread::sleep(Duration::from_secs((1 << attempt).min(60)));
+                    continue;
+                }
+                return Err(EmbedError::TransportAfterRetries {
+                    attempts: attempt,
+                    detail: e.to_string(),
+                });
+            }
+        }
+    }
+    unreachable!("loop always returns or errors")
+}
+
+// ---------------------------------------------------------------------------
+// Batch embedding with 400 bisection
+// ---------------------------------------------------------------------------
+
+struct Embedder {
+    client: Client,
+    provider: Provider,
+    pace: Duration,
+}
+
+impl Embedder {
+    /// Embed one batch. On a deterministic HTTP 400, bisect recursively
+    /// until the offending text(s) are isolated; singles that 400 are
+    /// rejected (recorded, not embedded) and the rest still embeds.
+    fn embed_texts(
+        &self,
+        batch: &[Item],
+    ) -> Result<(Vec<String>, Vec<Reject>, u32), EmbedError> {
+        let texts: Vec<String> = batch
+            .iter()
+            .map(|b| {
+                if b.text.trim().is_empty() {
+                    " ".to_string()
+                } else {
+                    b.text.clone()
+                }
+            })
+            .collect();
+        match call_with_retries(&self.provider, &self.client, &texts) {
+            Ok((r, trail)) => self.lines_for(batch, &r, trail),
+            Err(EmbedError::ContentRejected(code, e)) => {
+                if batch.len() == 1 {
+                    return Ok((
+                        vec![],
+                        vec![Reject {
+                            chunk_id: batch[0].chunk_id.clone(),
+                            reason: format!(
+                                "HTTP {code} rejected by {}: {e}",
+                                self.provider.model
+                            ),
+                            model: self.provider.model.to_string(),
+                        }],
+                        0,
+                    ));
+                }
+                let mid = batch.len() / 2;
+                let (l1, r1, t1) = self.embed_texts(&batch[..mid])?;
+                let (l2, r2, t2) = self.embed_texts(&batch[mid..])?;
+                let mut lines = l1;
+                lines.extend(l2);
+                let mut rejects = r1;
+                rejects.extend(r2);
+                Ok((lines, rejects, t1 + t2))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn lines_for(
+        &self,
+        batch: &[Item],
+        resp: &Value,
+        retries: u32,
+    ) -> Result<(Vec<String>, Vec<Reject>, u32), EmbedError> {
+        let vecs = self.provider.parse_embeddings(resp, batch.len())?;
+        let mut lines = Vec::with_capacity(batch.len());
+        for (b, v) in batch.iter().zip(vecs) {
+            lines.push(
+                json!({
+                    "chunk_id": b.chunk_id,
+                    "embedding": v,
+                    "model": self.provider.model,
+                    "model_version": self.provider.model,
+                })
+                .to_string(),
+            );
+        }
+        thread::sleep(self.pace);
+        Ok((lines, vec![], retries))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main: resume, skip, thread pool, checkpointing, model.json
+// ---------------------------------------------------------------------------
+
+struct BatchResult {
+    lines: Vec<String>,
+    rejects: Vec<Reject>,
+    retries: u32,
+}
+
+fn load_done_ids(path: &Path) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    if let Ok(text) = fs::read_to_string(path) {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                if let Some(id) = v.get("chunk_id").and_then(|c| c.as_str()) {
+                    ids.insert(id.to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn run() -> Result<(), EmbedError> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 5 {
+        eprintln!(
+            "usage: fb-embed <gemini|mistral|cohere> <in.jsonl> <out.jsonl> <model.json> [--skip <done.jsonl>] [--batch N] [--pace S]"
+        );
+        std::process::exit(2);
+    }
+    let kind = match args[1].as_str() {
+        "gemini" => ProviderKind::Gemini,
+        "mistral" => ProviderKind::Mistral,
+        "cohere" => ProviderKind::Cohere,
+        other => {
+            eprintln!("unknown provider: {other} (gemini|mistral|cohere)");
+            std::process::exit(2);
+        }
+    };
+    let in_path = args[2].clone();
+    let out_path = args[3].clone();
+    let model_path = args[4].clone();
+    let mut skip_path: Option<String> = None;
+    let mut batch_size: usize = 8;
+    let mut pace_secs: u64 = PACE_SECONDS;
+    let mut i = 5;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--skip" => {
+                i += 1;
+                skip_path = args.get(i).cloned();
+            }
+            "--batch" => {
+                i += 1;
+                batch_size = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(8)
+                    .max(1);
+            }
+            "--pace" => {
+                i += 1;
+                pace_secs = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1);
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    let workers: usize = env::var("FB_EMBED_WORKERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+
+    let provider = Provider::new(kind)?;
+    let client = Client::builder()
+        .build()
+        .map_err(|e| EmbedError::BadResponse(format!("http client build: {e}")))?;
+    eprintln!(
+        "[fb_embed] provider={} model={} batch_size={} workers={} skip={:?}",
+        args[1], provider.model, batch_size, workers, skip_path
+    );
+
+    let mut items: Vec<Item> = Vec::new();
+    for line in fs::read_to_string(&in_path)?.lines() {
+        let line = line.trim();
+        if !line.is_empty() {
+            items.push(serde_json::from_str(line)?);
+        }
+    }
+    let splits: Vec<Vec<Item>> = items.chunks(batch_size).map(|c| c.to_vec()).collect();
+
+    let tmp_path = format!("{out_path}.tmp");
+    let rejects_path = format!("{out_path}.rejected.jsonl");
+    let mut done_ids = load_done_ids(Path::new(&tmp_path));
+    if !done_ids.is_empty() {
+        eprintln!("[fb_embed] resuming: {} chunks already done", done_ids.len());
+    }
+    // Already-rejected chunk_ids are never resubmitted.
+    done_ids.extend(load_done_ids(Path::new(&rejects_path)));
+    // Chunk_ids already embedded by another provider are never resubmitted.
+    if let Some(skip) = &skip_path {
+        let skipped = load_done_ids(Path::new(skip));
+        eprintln!("[fb_embed] skipping {} chunks from {skip}", skipped.len());
+        done_ids.extend(skipped);
+    }
+
+    let mut pending: Vec<(usize, Vec<Item>)> = Vec::new();
+    for (bi, batch) in splits.iter().enumerate() {
+        let remaining: Vec<Item> = batch
+            .iter()
+            .filter(|b| !done_ids.contains(&b.chunk_id))
+            .cloned()
+            .collect();
+        if !remaining.is_empty() {
+            pending.push((bi, remaining));
+        }
+    }
+    let total_batches = splits.len();
+    eprintln!("[fb_embed] {}/{} batches pending", pending.len(), total_batches);
+
+    // Thread pool: N workers pull batches from a shared queue; the main
+    // thread appends each completed batch to .tmp immediately
+    // (progressive checkpointing: a killed process loses at most one
+    // batch). Order does not matter: the loader joins by chunk_id.
+    let queue: Arc<Mutex<VecDeque<(usize, Vec<Item>)>>> =
+        Arc::new(Mutex::new(pending.into_iter().collect()));
+    let (tx, rx) = mpsc::channel::<Result<BatchResult, EmbedError>>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let embedder = Arc::new(Embedder {
+        client: client.clone(),
+        provider,
+        pace: Duration::from_secs(pace_secs),
+    });
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let queue = Arc::clone(&queue);
+        let tx = tx.clone();
+        let stop = Arc::clone(&stop);
+        let embedder = Arc::clone(&embedder);
+        handles.push(thread::spawn(move || loop {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let job = queue.lock().unwrap().pop_front();
+            let Some((_bi, batch)) = job else { return };
+            let result = embedder
+                .embed_texts(&batch)
+                .map(|(lines, rejects, retries)| BatchResult {
+                    lines,
+                    rejects,
+                    retries,
+                });
+            let fatal = result.is_err();
+            if tx.send(result).is_err() {
+                return;
+            }
+            if fatal {
+                stop.store(true, Ordering::SeqCst);
+                return;
+            }
+        }));
+    }
+    drop(tx);
+
+    let mut out_f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&tmp_path)?;
+    let mut rej_f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&rejects_path)?;
+    let mut total_retries = 0u32;
+    let mut total_rejects = 0usize;
+    let mut completed = 0usize;
+    let mut first_error: Option<EmbedError> = None;
+    let initial_pending = splits
+        .iter()
+        .filter(|b| b.iter().any(|i| !done_ids.contains(&i.chunk_id)))
+        .count();
+    let mut received = 0usize;
+    for result in rx {
+        received += 1;
+        match result {
+            Ok(r) => {
+                for line in &r.lines {
+                    writeln!(out_f, "{line}")?;
+                }
+                out_f.flush()?;
+                for rej in &r.rejects {
+                    writeln!(rej_f, "{}", serde_json::to_string(rej)?)?;
+                }
+                rej_f.flush()?;
+                total_retries += r.retries;
+                total_rejects += r.rejects.len();
+                completed += 1;
+                if completed % 50 == 0 {
+                    eprintln!(
+                        "[fb_embed] {completed}/{initial_pending} batches rejects={total_rejects}"
+                    );
+                }
+            }
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+        }
+        if received >= initial_pending {
+            break;
+        }
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    drop(out_f);
+    drop(rej_f);
+    if let Some(e) = first_error {
+        // Fail-closed: no rename, no model.json. The .tmp keeps every
+        // completed batch for the next resume.
+        return Err(e);
+    }
+    // All done: atomic rename to final path.
+    fs::rename(&tmp_path, &out_path)?;
+    let out_text = fs::read_to_string(&out_path)?;
+    let out_lines: Vec<&str> = out_text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let dims = out_lines
+        .first()
+        .and_then(|l| serde_json::from_str::<Value>(l).ok())
+        .and_then(|v| v.get("embedding")?.as_array().map(|a| a.len()))
+        .unwrap_or(0);
+    let model_info = json!({
+        "model": embedder.provider.model,
+        "model_version": embedder.provider.model,
+        "provider": args[1],
+        "dims": dims,
+        "texts": items.len(),
+        "skipped": done_ids.len(),
+        "skip_file": skip_path,
+        "batches": total_batches,
+        "batch_size": batch_size,
+        "pace_seconds": pace_secs,
+        "retries": total_retries,
+        "rejected": total_rejects,
+    });
+    fs::write(&model_path, serde_json::to_string_pretty(&model_info)? + "\n")?;
+    eprintln!(
+        "[fb_embed] done: texts={} batches={} dims={} retries={} rejects={}",
+        items.len(),
+        total_batches,
+        dims,
+        total_retries,
+        total_rejects
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("[fb_embed] FATAL: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

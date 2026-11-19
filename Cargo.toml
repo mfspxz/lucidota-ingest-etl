@@ -7,6 +7,7 @@ members = [
     "organelle-contracts",
     "organelle-core-adapter",
     "nv-embed",
+    "fb-embed",
     "phase-a-proof",
     "etl-native",
     "merge-embeddings",

@@ -1,0 +1,15 @@
+[package]
+name = "fb-embed"
+version = "0.1.0"
+edition = "2021"
+description = "Fallback batch-embed client (Gemini/Mistral/Cohere) — never-fail lane for the NVIDIA embed outage, 2026-11-18"
+
+[[bin]]
+name = "fb-embed"
+path = "src/main.rs"
+
+[dependencies]
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
