@@ -903,6 +903,22 @@ pub struct ChunkStage {
     pub overlap: usize,
 }
 
+/// Coerce an inherited frontmatter value to string-or-null for the
+/// filemeta record (C5+C7 merge fix-up): filemeta has no contract and
+/// no quarantine path (C5 is chunk-only), so a wrong-typed inherited
+/// value must not reach C7's boundary gate, which would hard-fail the
+/// run. The violation is still recorded — the chunk built from the
+/// same input carries the raw value and is quarantined by the chunk
+/// contract. Null here means "no usable value", not "the source said
+/// null". The chunk record construction deliberately does NOT coerce.
+fn opt_string_or_null(v: &Value) -> Value {
+    if v.is_string() || v.is_null() {
+        v.clone()
+    } else {
+        Value::Null
+    }
+}
+
 impl Stage for ChunkStage {
     fn id(&self) -> &str {
         "chunk"
@@ -944,9 +960,9 @@ impl Stage for ChunkStage {
                 "size_bytes": p["size_bytes"], "mtime_unix": p["mtime_unix"],
                 "sha256_raw": p["sha256_raw"], "content_id": content_id,
                 "text_norm": text, "text_norm_chars": p["text_norm_chars"],
-                "source_created": p["source_created"],
-                "source_published": p["source_published"],
-                "source_share_url": p["source_share_url"],
+                "source_created": opt_string_or_null(&p["source_created"]),
+                "source_published": opt_string_or_null(&p["source_published"]),
+                "source_share_url": opt_string_or_null(&p["source_share_url"]),
             })));
             for c in chunk_text(text, self.size, self.overlap) {
                 // rel_path in the preimage: two files with identical bytes
@@ -2140,6 +2156,10 @@ printf '{"model":"stub","dims":3}\n' > "$3"
         // silently dropped.
         assert_eq!(out.records.len(), 1);
         assert_eq!(out.records[0].payload["kind"], "filemeta");
+        // C5+C7 merge: the filemeta inherits the bad value coerced to
+        // null (it has no quarantine path); the violation is recorded
+        // on the quarantined chunk below, not lost.
+        assert!(out.records[0].payload["source_created"].is_null());
         let q = drain_quarantine();
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].stage, "chunk");
