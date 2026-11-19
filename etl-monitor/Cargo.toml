@@ -1,0 +1,9 @@
+[package]
+name = "etl-monitor"
+version = "0.1.0"
+edition = "2021"
+description = "Five-pillar run monitors for CHIMNEY (R4 §7 / BENCHMARK steal #9): freshness, quality, volume, schema, lineage — computed deterministically from a run's own receipts and counts. LOCAL-ONLY: writes to the run manifest / local files, never to the network, never telemetry."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

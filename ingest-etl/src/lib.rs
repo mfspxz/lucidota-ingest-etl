@@ -29,6 +29,7 @@ pub mod receipt;
 pub mod stage;
 
 pub use checks::{Check, CheckResult};
+pub use etl_monitor::{Monitor, MonitorReport, Status as MonitorStatus};
 pub use manifest::RunManifest;
 pub use pipeline::{Pipeline, PipelineError};
 pub use receipt::{StageReceipt, ETL_PIPELINE_VERSION};

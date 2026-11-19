@@ -8,6 +8,7 @@ description = "The dream ETL pipeline: deterministic typed stages (Extract/Trans
 blake2 = { workspace = true }
 digest = { workspace = true }
 etl-bounded-io = { path = "../etl-bounded-io" }
+etl-monitor = { path = "../etl-monitor" }
 etl-scrub = { path = "../etl-scrub" }
 serde = { workspace = true }
 serde_json = { workspace = true }

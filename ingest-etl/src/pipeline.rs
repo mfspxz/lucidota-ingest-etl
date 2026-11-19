@@ -8,6 +8,8 @@
 //! forensics.
 
 use chrono::Utc;
+use etl_monitor::Monitor;
+use std::cell::RefCell;
 use thiserror::Error;
 
 use crate::manifest::RunManifest;
@@ -32,6 +34,10 @@ pub enum PipelineError {
 pub struct Pipeline {
     stages: Vec<Box<dyn Stage>>,
     run_id: String,
+    /// Five-pillar monitor (C8), when attached. `RefCell` because
+    /// `run` takes `&self` (public API — the binary calls it on a
+    /// shared pipeline) and the pipeline is single-threaded.
+    monitor: Option<RefCell<Monitor>>,
 }
 
 impl Pipeline {
@@ -39,7 +45,19 @@ impl Pipeline {
         Pipeline {
             stages: Vec::new(),
             run_id: run_id.to_string(),
+            monitor: None,
         }
+    }
+
+    /// Attach a five-pillar monitor (etl-monitor, C8). The monitor is
+    /// built by the caller at run start with the inputs (paths +
+    /// mtimes) and an optional contract; `run()` records every stage
+    /// transition and the finish, and seals the report into the
+    /// manifest's `monitors` section. A pipeline with no monitor
+    /// behaves exactly as before (the manifest has no `monitors` key).
+    pub fn monitored(mut self, monitor: Monitor) -> Self {
+        self.monitor = Some(RefCell::new(monitor));
+        self
     }
 
     pub fn add<S: Stage + 'static>(mut self, stage: S) -> Self {
@@ -106,10 +124,41 @@ impl Pipeline {
                 started_at,
                 finished_at,
             ));
+            // Monitor hook (C8): one record per stage transition.
+            // Typed stages all pass Records, so in/out counts are the
+            // same unit and the volume drop rule applies (comparable).
+            if let Some(m) = &self.monitor {
+                m.borrow_mut().record_stage(
+                    stage.id(),
+                    input_records.len() as u64,
+                    output.records.len() as u64,
+                    true,
+                );
+            }
             input_hash = output_hash;
             prev_records = output.records;
         }
 
-        Ok(RunManifest::seal(&self.run_id, receipts))
+        // Monitor finish (C8): input records = what the Extract stage
+        // produced from the outside world, unless the caller already
+        // set the count. The lineage chain check is the same one
+        // RunManifest::verify runs over the receipts (manifest hash
+        // excluded — it covers the seal, not the chain), computed here
+        // so the report is sealed WITH the manifest.
+        let monitors = self.monitor.as_ref().map(|m| {
+            let mut m = m.borrow_mut();
+            if m.input_records().is_none() {
+                if let Some(first) = receipts.first() {
+                    m.set_input_records(first.records_out as u64);
+                }
+            }
+            let chain_ok = receipts.iter().all(|r| r.verify())
+                && receipts.windows(2).all(|w| w[1].input_hash == w[0].output_hash);
+            m.set_chain_verified(chain_ok);
+            m.finish(Utc::now().timestamp());
+            m.report()
+        });
+
+        Ok(RunManifest::seal_with_monitors(&self.run_id, receipts, monitors))
     }
 }

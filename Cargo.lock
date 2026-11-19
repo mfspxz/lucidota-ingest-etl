@@ -932,6 +932,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "etl-monitor"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "etl-native"
 version = "0.1.0"
 dependencies = [
@@ -975,6 +983,7 @@ dependencies = [
  "etl-exchange",
  "etl-extract",
  "etl-guard",
+ "etl-monitor",
  "etl-parse",
  "etl-stage",
  "organelle-contracts",
@@ -1576,6 +1585,7 @@ dependencies = [
  "chrono",
  "digest 0.10.7",
  "etl-bounded-io",
+ "etl-monitor",
  "etl-scrub",
  "serde",
  "serde_json",

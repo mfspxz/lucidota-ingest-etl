@@ -46,4 +46,5 @@ pub use embed_lane::{
 pub use flow::{
     run_pipeline, PipelineConfig, PipelineError, PipelineRun,
 };
+pub use etl_monitor::{Monitor, MonitorReport, Status as MonitorStatus};
 pub use receipt::{PipelineReceipt, StageReceipt};

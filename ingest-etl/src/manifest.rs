@@ -6,6 +6,7 @@
 //! "where did this data come from" is unknown — fail closed.
 
 use chrono::{DateTime, Utc};
+use etl_monitor::MonitorReport;
 use serde::{Deserialize, Serialize};
 
 use crate::receipt::{StageReceipt, ETL_PIPELINE_VERSION};
@@ -19,16 +20,34 @@ pub struct RunManifest {
     pub pipeline_version: String,
     pub receipts: Vec<StageReceipt>,
     pub sealed_at: DateTime<Utc>,
+    /// Five-pillar monitor report (C8), present when the run was
+    /// monitored. An informational assessment, NOT covered by the
+    /// manifest hash: the hash seals the receipt chain (evidence);
+    /// the monitors section is a derived judgement over it, so it
+    /// rides in the manifest JSON without changing what the seal
+    /// proves. Old manifests without the field deserialize to None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitors: Option<MonitorReport>,
 }
 
 impl RunManifest {
     pub fn seal(run_id: &str, receipts: Vec<StageReceipt>) -> Self {
+        Self::seal_with_monitors(run_id, receipts, None)
+    }
+
+    /// Seal with a monitor report attached (see `Pipeline::monitored`).
+    pub fn seal_with_monitors(
+        run_id: &str,
+        receipts: Vec<StageReceipt>,
+        monitors: Option<MonitorReport>,
+    ) -> Self {
         let mut m = RunManifest {
             manifest_id: String::new(),
             run_id: run_id.to_string(),
             pipeline_version: ETL_PIPELINE_VERSION.to_string(),
             receipts,
             sealed_at: Utc::now(),
+            monitors,
         };
         m.manifest_id = m.canonical_hash();
         m
@@ -203,5 +222,79 @@ mod tests {
             .add(PassThrough)
             .run("genesis");
         assert!(matches!(bad_last, Err(PipelineError::Ordering(_))));
+    }
+
+    #[test]
+    fn monitored_run_seals_monitors_section() {
+        let monitor = crate::Monitor::new("test-run-m1", chrono::Utc::now().timestamp());
+        let m = Pipeline::new("test-run-m1")
+            .monitored(monitor)
+            .add(ExtractAll { n: 3 })
+            .add(PassThrough)
+            .add(Collect)
+            .run("genesis")
+            .expect("run seals");
+        assert!(m.verify(), "monitored manifest still verifies");
+        let monitors = m.monitors.as_ref().expect("monitors section present");
+        assert_eq!(monitors.run_id, "test-run-m1");
+        assert_eq!(
+            monitors.pillars.volume.status,
+            etl_monitor::Status::Ok,
+            "3 records in, 3 out"
+        );
+        assert_eq!(
+            monitors.pillars.lineage.status,
+            etl_monitor::Status::Ok,
+            "3 stages, chain verified"
+        );
+        // No contract in force on this run: schema WARNs, honestly.
+        assert_eq!(monitors.pillars.schema.status, etl_monitor::Status::Warn);
+        // The section lands in the manifest JSON under "monitors".
+        let json = serde_json::to_value(&m).expect("manifest serializes");
+        assert_eq!(json["monitors"]["pillars"]["volume"]["status"], "ok");
+        assert_eq!(json["monitors"]["worst"], "warn");
+    }
+
+    #[test]
+    fn zero_input_monitored_run_flags_volume_fail() {
+        let monitor = crate::Monitor::new("test-run-m2", chrono::Utc::now().timestamp());
+        let m = Pipeline::new("test-run-m2")
+            .monitored(monitor)
+            .add(ExtractAll { n: 0 })
+            .add(PassThrough)
+            .add(Collect)
+            .run("genesis")
+            .expect("empty run still seals");
+        let monitors = m.monitors.as_ref().expect("monitors section present");
+        assert_eq!(
+            monitors.pillars.volume.status,
+            etl_monitor::Status::Fail,
+            "zero-input run must flag volume FAIL, not silently succeed"
+        );
+        assert_eq!(monitors.worst, etl_monitor::Status::Fail);
+    }
+
+    #[test]
+    fn unmonitored_manifest_has_no_monitors_key() {
+        let m = Pipeline::new("test-run-m3")
+            .add(ExtractAll { n: 1 })
+            .add(PassThrough)
+            .add(Collect)
+            .run("genesis")
+            .expect("run seals");
+        assert!(m.monitors.is_none());
+        let json = serde_json::to_value(&m).expect("manifest serializes");
+        assert!(json.get("monitors").is_none(), "absent, not null");
+        // And an old manifest without the field still deserializes.
+        let old = serde_json::json!({
+            "manifest_id": m.manifest_id,
+            "run_id": m.run_id,
+            "pipeline_version": m.pipeline_version,
+            "receipts": m.receipts,
+            "sealed_at": m.sealed_at,
+        });
+        let parsed: crate::RunManifest = serde_json::from_value(old).expect("old shape parses");
+        assert!(parsed.monitors.is_none());
+        assert!(parsed.verify());
     }
 }

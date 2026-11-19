@@ -23,6 +23,7 @@ members = [
     "etl-load-embeddings",
     "etl-bounded-io",
     "etl-scrub",
+    "etl-monitor",
 ]
 
 [workspace.dependencies]
