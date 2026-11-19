@@ -1023,6 +1023,7 @@ mod tests {
                 &["hello".to_string(), "world".to_string()],
             ),
         }];
+        let lineage = etl_lineage::LineageEmitter::new(&dir);
         let out = finish(
             "run",
             "corpus",
@@ -1036,6 +1037,8 @@ mod tests {
             &batches,
             Some("flag"),
             Instant::now(),
+            &lineage,
+            1_763_000_000,
         );
         assert!(out.is_ok(), "{out:?}");
         let summary: serde_json::Value =
