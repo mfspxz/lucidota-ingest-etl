@@ -8,9 +8,7 @@
 //! status. ReadOnly.
 
 use crate::common::{build_manifest, failed, read_op};
-use crate::store::{
-    open_state_db_readonly, queue_by_status, state_db_path, table_counts,
-};
+use crate::store::{pipeline_status_at, state_db_path};
 use organelle_contracts::{Batch, Stage};
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 use organelle_manifest::OrganelleManifest;
@@ -52,38 +50,30 @@ fn status(store_dir: &PathBuf) -> Result<Value, OrganelleError> {
         "latest_batch": Value::Null,
     });
     if db.exists() {
-        let conn = open_state_db_readonly(&db).map_err(|e| failed(format!("ps.status: {e}")))?;
-        let counts = table_counts(&conn).map_err(|e| failed(format!("ps.status: {e}")))?;
-        st["tables"] = serde_json::to_value(&counts).unwrap_or(Value::Null);
-        let queue = queue_by_status(&conn).map_err(|e| failed(format!("ps.status: {e}")))?;
-        st["queue_by_status"] = serde_json::to_value(&queue).unwrap_or(Value::Null);
-        let journal_mode: String = conn
-            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-            .unwrap_or_else(|_| "unknown".to_string());
-        st["journal_mode"] = serde_json::json!(journal_mode);
+        // Least privilege (D7): one narrow store call reads counts +
+        // queue + journal mode + latest batch in a single open —
+        // this unit never holds a DB handle. The stage-string →
+        // `Stage` mapping below is the unit's logic, not the store's.
+        let ps = pipeline_status_at(&db).map_err(|e| failed(format!("ps.status: {e}")))?;
+        st["tables"] = serde_json::to_value(&ps.counts).unwrap_or(Value::Null);
+        st["queue_by_status"] = serde_json::to_value(&ps.queue).unwrap_or(Value::Null);
+        st["journal_mode"] = serde_json::json!(ps.journal_mode);
         // Latest batch row by insertion order.
-        let latest: Option<Batch> = conn
-            .query_row(
-                "SELECT batch_id, stage, manifest_hash, receipt_chain_head FROM batches ORDER BY rowid DESC LIMIT 1",
-                [],
-                |r| {
-                    let stage_s: String = r.get(1)?;
-                    let stage = match stage_s.as_str() {
-                        "staged" => Stage::Staged,
-                        "validated" => Stage::Validated,
-                        "published" => Stage::Published,
-                        "quarantined" => Stage::Quarantined,
-                        _ => Stage::Staged,
-                    };
-                    Ok(Batch {
-                        batch_id: r.get(0)?,
-                        stage,
-                        manifest_hash: r.get(2)?,
-                        receipt_chain_head: r.get(3)?,
-                    })
-                },
-            )
-            .ok();
+        let latest: Option<Batch> = ps.latest_batch.map(|b| {
+            let stage = match b.stage.as_str() {
+                "staged" => Stage::Staged,
+                "validated" => Stage::Validated,
+                "published" => Stage::Published,
+                "quarantined" => Stage::Quarantined,
+                _ => Stage::Staged,
+            };
+            Batch {
+                batch_id: b.batch_id,
+                stage,
+                manifest_hash: b.manifest_hash,
+                receipt_chain_head: b.receipt_chain_head,
+            }
+        });
         st["latest_batch"] = match latest {
             Some(b) => serde_json::to_value(b).unwrap_or(Value::Null),
             None => Value::Null,

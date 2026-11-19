@@ -27,10 +27,17 @@
 //! pairs (same-step coexistence) counts twice. The distinct count is
 //! derivable from the queue_before/after maps (embedded_after -
 //! embedded_before); the maps are the authoritative record.
+//!
+//! Least privilege (CHIMNEY 10/10 D7): the drain runs through the
+//! narrow [`DrainDb`] trait (`crate::db`) — queue counts,
+//! blocked-task count, and ONE transactional drain-and-verify — never
+//! a raw `Connection`. The SQL lives in `db.rs`, verbatim what this
+//! module ran before D7 (same transaction scope: every pair drain +
+//! the tasks verify commit together).
 
 use crate::config::LoadError;
+use crate::db::{DrainDb, SqliteLoadDbMut};
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -90,83 +97,39 @@ pub fn drain_reason(model: &str, config: &str, date: &str, files: &[String]) -> 
     )
 }
 
-fn count_queue_by_state(conn: &Connection) -> Result<HashMap<String, i64>, LoadError> {
-    let mut stmt = conn.prepare("select state, count(*) from embedding_queue group by state")?;
-    let rows = stmt.query_map([], |r| {
-        let s: String = r.get(0)?;
-        let c: i64 = r.get(1)?;
-        Ok((s, c))
-    })?;
-    let mut out = HashMap::new();
-    for row in rows {
-        let (s, c) = row?;
-        out.insert(s, c);
-    }
-    Ok(out)
-}
-
-fn count_blocked_embed_tasks(conn: &Connection) -> Result<i64, LoadError> {
-    let n: i64 = conn.query_row(
-        "select count(*) from tasks where operation='embed' and state='blocked'",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(n)
-}
-
 /// Drain the queue for one (model, config) pair (FB3-U5's `drain_queue`).
+/// Runs through the narrow [`DrainDb`] trait — no raw DB session.
 pub fn drain_queue(
-    conn: &mut Connection,
+    db: &mut dyn DrainDb,
     model: &str,
     config: &str,
     reason: &str,
 ) -> Result<DrainReport, LoadError> {
     drain_queue_multi(
-        conn,
+        db,
         &[(model.to_string(), config.to_string(), reason.to_string())],
     )
 }
 
 /// Drain the queue for several (model, config, reason) triples, in drain
 /// order, with ONE tasks-verify at the end. All updates run in a single
-/// transaction (Python's `with c:`).
+/// transaction (Python's `with c:`) — the transaction lives inside the
+/// adapter's `drain_pairs_and_verify`. Runs through the narrow
+/// [`DrainDb`] trait — no raw DB session.
 pub fn drain_queue_multi(
-    conn: &mut Connection,
+    db: &mut dyn DrainDb,
     drains: &[(String, String, String)],
 ) -> Result<DrainReport, LoadError> {
-    let queue_before = count_queue_by_state(conn)?;
-    let embed_tasks_blocked_before = count_blocked_embed_tasks(conn)?;
+    let queue_before = db.queue_counts_by_state()?;
+    let embed_tasks_blocked_before = db.blocked_embed_tasks_count()?;
 
     let mut ordered: Vec<(String, String, String)> = drains.to_vec();
     sort_drains(&mut ordered);
 
-    let tx = conn.transaction()?;
-    let mut drained: i64 = 0;
-    for (model, config, reason) in &ordered {
-        // Drain UPDATE (model+config scoped) PLUS the config-column write.
-        // Python sets state+reason only; the Rust port also writes config.
-        let n = tx.execute(
-            "update embedding_queue set state='embedded', reason=?, config=? \
-             where chunk_id in (select chunk_id from embeddings where model=? and config=?)",
-            rusqlite::params![reason, config, model, config],
-        )? as i64;
-        drained += n;
-    }
+    let (drained, verified) = db.drain_pairs_and_verify(&ordered)?;
 
-    // Tasks verify (UNCHANGED, unscoped by design — see module docs).
-    // Run ONCE: an already-verified task still matches the UPDATE and would
-    // be double-counted if this ran per pair.
-    let verified = tx.execute(
-        "update tasks set state='verified', error=NULL \
-         where operation='embed' and id in \
-         (select task_id from embedding_queue where state='embedded')",
-        [],
-    )? as i64;
-
-    tx.commit()?;
-
-    let queue_after = count_queue_by_state(conn)?;
-    let embed_tasks_blocked_after = count_blocked_embed_tasks(conn)?;
+    let queue_after = db.queue_counts_by_state()?;
+    let embed_tasks_blocked_after = db.blocked_embed_tasks_count()?;
 
     Ok(DrainReport {
         queue_before,
@@ -256,9 +219,9 @@ impl Organelle for QueueDrain {
                 reason.to_string(),
             ));
         }
-        let mut conn = Connection::open(db_path)
+        let mut db = SqliteLoadDbMut::open(std::path::Path::new(db_path))
             .map_err(|e| OrganelleError::ExecutionFailed(format!("open db: {e}")))?;
-        let report = drain_queue_multi(&mut conn, &drains)
+        let report = drain_queue_multi(&mut db, &drains)
             .map_err(|e| OrganelleError::ExecutionFailed(format!("drain: {e}")))?;
         let out = serde_json::to_value(&report)
             .map_err(|e| OrganelleError::OutputInvalid(format!("serialize: {e}")))?;
@@ -272,6 +235,7 @@ impl Organelle for QueueDrain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
 
     fn setup() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -324,13 +288,15 @@ mod tests {
             "mistral-embed/passage/float32",
             "t1",
         );
+        let mut db = SqliteLoadDbMut::borrowed(&mut conn);
         let r = drain_queue(
-            &mut conn,
+            &mut db,
             "mistral-embed",
             "mistral-embed/passage/float32",
             "embedded by mistral-embed (mistral-embed/passage/float32); loaded 2026-11-19 from f.jsonl",
         )
         .unwrap();
+        drop(db);
         assert_eq!(r.queue_drained, 1);
         assert_eq!(r.embed_tasks_verified, 1);
         assert_eq!(r.embed_tasks_blocked_before, 1);
@@ -366,8 +332,9 @@ mod tests {
         .unwrap();
         // Drains passed in the WRONG order (gemini first) — sort_drains
         // must reorder so gemini (winner) drains LAST.
+        let mut db = SqliteLoadDbMut::borrowed(&mut conn);
         let r = drain_queue_multi(
-            &mut conn,
+            &mut db,
             &[
                 (
                     "gemini-embedding-001".to_string(),
@@ -382,6 +349,7 @@ mod tests {
             ],
         )
         .unwrap();
+        drop(db);
         // queue_drained counts per-pair matches (2); the queue row names the
         // winner (gemini) — the LAST drain wins.
         assert_eq!(r.queue_drained, 2);

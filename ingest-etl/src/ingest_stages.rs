@@ -2571,7 +2571,7 @@ printf '{"model":"stub","dims":3}\n' > "$3"
             serde_json::from_str(&fs::read_to_string(dir.join("run-params.json")).unwrap())
                 .unwrap();
         assert_eq!(params["contracts"]["chunk"], json!("1.1.0"));
-        assert_eq!(params["contracts"]["manifest"], json!("1.2.0"));
+        assert_eq!(params["contracts"]["manifest"], json!("1.3.0"));
         // D2: the map records every contract LoadStage enforces, and
         // agrees with the stage's contracts() refs (drift guard).
         let refs: std::collections::BTreeSet<String> = LoadStage {

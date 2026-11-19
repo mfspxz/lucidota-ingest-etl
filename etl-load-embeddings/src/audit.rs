@@ -46,8 +46,16 @@
 //!   - FB8-U3's `assert_per_model_matches` was called with the audit's OWN
 //!     counts (tautological). The loader calls it with the RECONCILED counts
 //!     (snapshot + inserted - replaced); see `load.rs`.
+//!
+//! Least privilege (CHIMNEY 10/10 D7): the audits run through the
+//! narrow [`AuditDb`] trait (`crate::db`) — embedding rows, shapes,
+//! and duplicate detection over a chunk set — never a raw `Connection`.
+//! The main flow shares its live connection via the borrowed adapter;
+//! the organelles open their own via [`SqliteLoadDb::open`]. The SQL
+//! lives in `db.rs`, verbatim what this module ran before D7.
 
 use crate::config::{provider_table, LoadError};
+use crate::db::{AuditDb, SqliteLoadDb};
 use crate::dedup::DedupReport;
 use crate::manifest::BoundaryManifest;
 use crate::provenance::ModelFileVerdict;
@@ -83,45 +91,6 @@ pub fn plan_steps() -> Vec<Vec<String>> {
     }
     steps.retain(|s| !s.is_empty());
     steps
-}
-
-/// Chunk size for IN (...) queries (SQLite's variable limit).
-const IN_CHUNK: usize = 500;
-
-/// Run a parameterized IN query in chunks, collecting (chunk_id, model,
-/// config) rows. Used by both audits for the loaded chunk set.
-fn query_rows_for_chunks(
-    conn: &rusqlite::Connection,
-    chunk_ids: &[String],
-    sql_template: &str,
-) -> Result<Vec<(String, String, String)>, LoadError> {
-    // sql_template contains "{}" for the placeholders list; the query must
-    // return (chunk_id, model, config) columns.
-    let mut out = Vec::new();
-    for chunk in chunk_ids.chunks(IN_CHUNK) {
-        if chunk.is_empty() {
-            continue;
-        }
-        let placeholders = std::iter::repeat("?")
-            .take(chunk.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = sql_template.replace("{}", &placeholders);
-        let mut stmt = conn.prepare(&sql)?;
-        let params: Vec<&dyn rusqlite::ToSql> =
-            chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-        let rows = stmt.query_map(params.as_slice(), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            out.push(row?);
-        }
-    }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -168,8 +137,9 @@ impl MixedLoadAuditData {
 /// Post-load audit: for each shard input file, map chunk_id -> shard, then
 /// query embeddings grouped by (model, config) restricted to that shard's
 /// chunk set, and compare against the manifest's expected split.
+/// Runs through the narrow [`AuditDb`] trait — no raw DB session.
 pub fn audit_mixed_load(
-    conn: &rusqlite::Connection,
+    db: &dyn AuditDb,
     shard_input_files: &[PathBuf],
     manifest: &BoundaryManifest,
 ) -> Result<Vec<MixedLoadAuditData>, LoadError> {
@@ -205,11 +175,7 @@ pub fn audit_mixed_load(
         actual.insert("nvidia/nemotron-3-embed-1b".to_string(), 0);
 
         if !chunk_ids.is_empty() {
-            let rows = query_rows_for_chunks(
-                conn,
-                &chunk_ids,
-                "SELECT chunk_id, model, config FROM embeddings WHERE chunk_id IN ({})",
-            )?;
+            let rows = db.embedding_rows_for_chunks(&chunk_ids)?;
             // Aggregate per model here (the chunked queries return raw rows).
             let mut counts: HashMap<String, i64> = HashMap::new();
             for (_cid, model, _config) in &rows {
@@ -228,39 +194,20 @@ pub fn audit_mixed_load(
             }
 
             // Shape checks: dimensions == 2048 and length(vector) == 8192 on
-            // every row (chunked). The column is `dimensions`, not `dims`.
-            for chunk in chunk_ids.chunks(IN_CHUNK) {
-                if chunk.is_empty() {
-                    continue;
+            // every row (chunked inside the adapter). The column is
+            // `dimensions`, not `dims`.
+            for (dims, vlen) in db.embedding_shapes_for_chunks(&chunk_ids)? {
+                if dims != 2048 {
+                    return Err(LoadError::Audit(format!(
+                        "shape: dimensions {} != 2048 in shard {}",
+                        dims, basename
+                    )));
                 }
-                let placeholders = std::iter::repeat("?")
-                    .take(chunk.len())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let sql = format!(
-                    "SELECT dimensions, length(vector) FROM embeddings WHERE chunk_id IN ({})",
-                    placeholders
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let params: Vec<&dyn rusqlite::ToSql> =
-                    chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-                let rows = stmt.query_map(params.as_slice(), |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-                })?;
-                for row in rows {
-                    let (dims, vlen) = row?;
-                    if dims != 2048 {
-                        return Err(LoadError::Audit(format!(
-                            "shape: dimensions {} != 2048 in shard {}",
-                            dims, basename
-                        )));
-                    }
-                    if vlen != 8192 {
-                        return Err(LoadError::Audit(format!(
-                            "shape: length(vector) {} != 8192 in shard {}",
-                            vlen, basename
-                        )));
-                    }
+                if vlen != 8192 {
+                    return Err(LoadError::Audit(format!(
+                        "shape: length(vector) {} != 8192 in shard {}",
+                        vlen, basename
+                    )));
                 }
             }
         }
@@ -323,8 +270,9 @@ pub struct AuditResult {
 /// Run the dedup audit. Uses the corrected SQL: GROUP BY chunk_id, model
 /// (per plan step). Duplicate = the same (chunk_id, model) twice (same model,
 /// different config — the PK allows it; the loader must never create it).
+/// Runs through the narrow [`AuditDb`] trait — no raw DB session.
 pub fn audit_dedup(
-    conn: &rusqlite::Connection,
+    db: &dyn AuditDb,
     loaded_chunk_ids: &[String],
 ) -> Result<AuditResult, LoadError> {
     let mut duplicates: BTreeSet<String> = BTreeSet::new();
@@ -333,40 +281,10 @@ pub fn audit_dedup(
         if loaded_chunk_ids.is_empty() {
             break;
         }
-        // Chunked: for each chunk of ids, GROUP BY chunk_id, model within
-        // this step's models, HAVING COUNT(*) > 1. (A duplicate's rows share
-        // a chunk_id, so chunking by chunk_id never splits a duplicate pair
-        // across chunks — both rows of a pair have the same chunk_id.)
-        for chunk in loaded_chunk_ids.chunks(IN_CHUNK) {
-            let placeholders = std::iter::repeat("?")
-                .take(chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let model_placeholders = std::iter::repeat("?")
-                .take(step.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT chunk_id, model, COUNT(*) AS c FROM embeddings \
-                 WHERE chunk_id IN ({}) AND model IN ({}) \
-                 GROUP BY chunk_id, model HAVING c > 1",
-                placeholders, model_placeholders
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let mut params: Vec<&dyn rusqlite::ToSql> = chunk
-                .iter()
-                .map(|s| s as &dyn rusqlite::ToSql)
-                .collect();
-            for m in &step {
-                params.push(m as &dyn rusqlite::ToSql);
-            }
-            let rows = stmt.query_map(params.as_slice(), |row| {
-                let chunk_id: String = row.get(0)?;
-                Ok(chunk_id)
-            })?;
-            for r in rows {
-                duplicates.insert(r?);
-            }
+        // Chunked inside the adapter (a duplicate's rows share a
+        // chunk_id, so chunking by chunk_id never splits a pair).
+        for cid in db.duplicate_chunk_ids(loaded_chunk_ids, &step)? {
+            duplicates.insert(cid);
         }
     }
     let mut duplicate_chunk_ids: Vec<String> = duplicates.into_iter().collect();
@@ -376,11 +294,7 @@ pub fn audit_dedup(
     let mut per_model_counts: HashMap<String, u64> = HashMap::new();
     let mut total_rows: u64 = 0;
     if !loaded_chunk_ids.is_empty() {
-        let rows = query_rows_for_chunks(
-            conn,
-            loaded_chunk_ids,
-            "SELECT chunk_id, model, config FROM embeddings WHERE chunk_id IN ({})",
-        )?;
+        let rows = db.embedding_rows_for_chunks(loaded_chunk_ids)?;
         for (_cid, model, config) in &rows {
             let key = format!("{}|{}", model, config);
             *per_model_counts.entry(key).or_insert(0) += 1;
@@ -400,13 +314,13 @@ pub fn audit_dedup(
 /// Assert that the report's per-model counts equal the DB's GROUP BY counts
 /// over the loaded set. The caller passes RECONCILED counts (snapshot +
 /// inserted - replaced), NOT the audit's own counts (that would be
-/// tautological).
+/// tautological). Runs through the narrow [`AuditDb`] trait.
 pub fn assert_per_model_matches(
-    conn: &rusqlite::Connection,
+    db: &dyn AuditDb,
     loaded_chunk_ids: &[String],
     report_counts: &HashMap<String, u64>,
 ) -> Result<(), LoadError> {
-    let audit = audit_dedup(conn, loaded_chunk_ids)?;
+    let audit = audit_dedup(db, loaded_chunk_ids)?;
     if audit.per_model_counts != *report_counts {
         return Err(LoadError::Audit(format!(
             "per-model counts mismatch: db={:?} report={:?}",
@@ -581,9 +495,9 @@ impl Organelle for DedupAudit {
             })?
             .unwrap_or_default();
 
-        let conn = rusqlite::Connection::open(db_path)
+        let db = SqliteLoadDb::open(Path::new(db_path))
             .map_err(|e| OrganelleError::ExecutionFailed(format!("open db: {e}")))?;
-        let audit = audit_dedup(&conn, &loaded_chunk_ids)
+        let audit = audit_dedup(&db, &loaded_chunk_ids)
             .map_err(|e| OrganelleError::ExecutionFailed(format!("audit: {e}")))?;
 
         let report = DedupAuditReport {
@@ -657,9 +571,9 @@ impl Organelle for MixedLoadAudit {
         let manifest =
             BoundaryManifest::load(Path::new(manifest_path), DEFAULT_MAX_PROVIDER_BYTES)
                 .map_err(|e| OrganelleError::ExecutionFailed(format!("manifest: {e}")))?;
-        let conn = rusqlite::Connection::open(db_path)
+        let db = SqliteLoadDb::open(Path::new(db_path))
             .map_err(|e| OrganelleError::ExecutionFailed(format!("open db: {e}")))?;
-        let data = audit_mixed_load(&conn, &shard_files, &manifest)
+        let data = audit_mixed_load(&db, &shard_files, &manifest)
             .map_err(|e| OrganelleError::ExecutionFailed(format!("audit: {e}")))?;
         let out = serde_json::to_value(&data)
             .map_err(|e| OrganelleError::OutputInvalid(format!("serialize: {e}")))?;
@@ -733,7 +647,8 @@ mod tests {
             insert(&conn, &cid, "nvidia/nemotron-3.5-embed-1b", "cfg");
             insert(&conn, &cid, "embed-english-v3.0", "cfg");
         }
-        let res = audit_dedup(&conn, &ids).unwrap();
+        let db = SqliteLoadDb::borrowed(&conn);
+        let res = audit_dedup(&db, &ids).unwrap();
         assert!(res.passes, "expected pass, got {:?}", res.duplicate_chunk_ids);
         assert!(res.duplicate_chunk_ids.is_empty());
         assert_eq!(res.total_rows, 20);
@@ -751,7 +666,8 @@ mod tests {
         // audit must flag it.
         insert(&conn, &cid, "embed-english-v3.0", "cfgA");
         insert(&conn, &cid, "embed-english-v3.0", "cfgB");
-        let res = audit_dedup(&conn, &[cid.clone()]).unwrap();
+        let db = SqliteLoadDb::borrowed(&conn);
+        let res = audit_dedup(&db, &[cid.clone()]).unwrap();
         assert!(!res.passes);
         assert_eq!(res.duplicate_chunk_ids, vec![cid]);
         drop(conn);
@@ -766,7 +682,8 @@ mod tests {
         let cid = "chunk-coexist".to_string();
         insert(&conn, &cid, "nvidia/nemotron-3.5-embed-1b", "cfg");
         insert(&conn, &cid, "nvidia/nemotron-3-embed-1b", "cfg");
-        let res = audit_dedup(&conn, &[cid]).unwrap();
+        let db = SqliteLoadDb::borrowed(&conn);
+        let res = audit_dedup(&db, &[cid]).unwrap();
         assert!(res.passes, "same-step different models must pass");
         assert!(res.duplicate_chunk_ids.is_empty());
         drop(conn);
@@ -780,7 +697,8 @@ mod tests {
         setup_schema(&conn);
         let cid = "chunk-rt".to_string();
         insert(&conn, &cid, "embed-english-v3.0", "cfg");
-        let audit = audit_dedup(&conn, &[cid]).unwrap();
+        let db = SqliteLoadDb::borrowed(&conn);
+        let audit = audit_dedup(&db, &[cid]).unwrap();
 
         let mut dedup = DedupReport::default();
         dedup
@@ -842,6 +760,74 @@ mod tests {
         };
         d.recompute_matches();
         assert!(d.matches);
+    }
+
+    /// In-memory AuditDb (D7): the audit runs against this fake with
+    /// no SQLite at all — proof the worker performs its operations
+    /// through the narrow API, not a raw session.
+    struct FakeAuditDb {
+        rows: Vec<(String, String, String)>,
+        duplicates: Vec<String>,
+    }
+
+    impl AuditDb for FakeAuditDb {
+        fn embedding_rows_for_chunks(
+            &self,
+            chunk_ids: &[String],
+        ) -> Result<Vec<(String, String, String)>, LoadError> {
+            Ok(self
+                .rows
+                .iter()
+                .filter(|(c, _, _)| chunk_ids.contains(c))
+                .cloned()
+                .collect())
+        }
+
+        fn embedding_shapes_for_chunks(
+            &self,
+            _chunk_ids: &[String],
+        ) -> Result<Vec<(i64, i64)>, LoadError> {
+            Ok(vec![])
+        }
+
+        fn duplicate_chunk_ids(
+            &self,
+            chunk_ids: &[String],
+            _models: &[String],
+        ) -> Result<Vec<String>, LoadError> {
+            Ok(self
+                .duplicates
+                .iter()
+                .filter(|c| chunk_ids.contains(c))
+                .cloned()
+                .collect())
+        }
+    }
+
+    #[test]
+    fn audit_runs_through_the_narrow_api_without_sqlite() {
+        let db = FakeAuditDb {
+            rows: vec![
+                ("c1".to_string(), "mistral-embed".to_string(), "cfg".to_string()),
+                ("c1".to_string(), "mistral-embed".to_string(), "other".to_string()),
+                ("c2".to_string(), "mistral-embed".to_string(), "cfg".to_string()),
+            ],
+            duplicates: vec!["c1".to_string()],
+        };
+        let ids = vec!["c1".to_string(), "c2".to_string()];
+        let res = audit_dedup(&db, &ids).unwrap();
+        assert!(!res.passes);
+        assert_eq!(res.duplicate_chunk_ids, vec!["c1".to_string()]);
+        assert_eq!(res.total_rows, 3);
+        assert_eq!(res.per_model_counts["mistral-embed|cfg"], 2);
+        assert_eq!(res.per_model_counts["mistral-embed|other"], 1);
+        // And the reconciled-counts assert runs through the trait too.
+        let mut reconciled = HashMap::new();
+        reconciled.insert("mistral-embed|cfg".to_string(), 2);
+        reconciled.insert("mistral-embed|other".to_string(), 1);
+        assert_per_model_matches(&db, &ids, &reconciled).unwrap();
+        reconciled.insert("mistral-embed|cfg".to_string(), 1);
+        assert!(assert_per_model_matches(&db, &ids, &reconciled).is_err());
     }
 }
 

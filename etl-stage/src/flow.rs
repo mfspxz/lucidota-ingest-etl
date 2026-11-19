@@ -42,10 +42,7 @@ use crate::adapters::{
     adapted_consistency, adapted_phase10, adapted_phase11, call_unit, AdaptedPhase10,
     AdaptedPhase11,
 };
-use crate::db::{
-    read_index_sets, stored_source_hashes, upsert_embedding, upsert_fts_batch, DbError,
-    StageDb, WriteCounts,
-};
+use crate::db::{DbError, StageDb, WriteCounts};
 use crate::health::HealthTracker;
 use crate::mappers::{
     consistency_payload, deletion_envelope, embedding_to_db_row, embeddings_to_krx_records,
@@ -247,7 +244,9 @@ pub fn run_stage(
     // Change detection (WO-115, real): stored vs supplied source_hash.
     let chunk_ids: Vec<String> =
         items.iter().map(|i| i.embedding.chunk_id.clone()).collect();
-    let stored = stored_source_hashes(db.conn(), &chunk_ids)
+    // Least privilege (D7): the flow reads through StageDb methods —
+    // never a raw Connection (db.rs is the designated DB module).
+    let stored = db.stored_source_hashes(&chunk_ids)
         .map_err(|e| record_db_failure(&mut health, e))?;
     let stored_map: HashMap<String, String> = stored.into_iter().collect();
     let mut to_stage: Vec<&StageItem> = Vec::new();
@@ -311,9 +310,11 @@ pub fn run_stage(
     let mut write_counts = WriteCounts::default();
     let reconciliations: Vec<Value>;
     {
+        // Least privilege (D7): the transaction is a narrow StageTx —
+        // upsert / read-back / commit / rollback only, no raw handle.
         let tx = db.transaction().map_err(|e| record_db_failure(&mut health, e))?;
         for row in rows.iter() {
-            let n = upsert_embedding(&tx, row).map_err(|e| record_db_failure(&mut health, e))?;
+            let n = tx.upsert_embedding(row).map_err(|e| record_db_failure(&mut health, e))?;
             write_counts.embeddings_upserted += n;
         }
         // ONE batched FTS upsert (one full-table scan for the batch —
@@ -323,7 +324,8 @@ pub fn run_stage(
             .iter()
             .map(|i| (i.embedding.chunk_id.as_str(), i.source_id.as_str(), i.text.as_str()))
             .collect();
-        let fc = upsert_fts_batch(&tx, &fts_items)
+        let fc = tx
+            .upsert_fts_batch(&fts_items)
             .map_err(|e| record_db_failure(&mut health, e))?;
         write_counts.fts_deleted += fc.fts_deleted;
         write_counts.fts_inserted += fc.fts_inserted;
@@ -332,7 +334,8 @@ pub fn run_stage(
         health.record_success("vector-store");
         health.record_success("fts");
         // Read-back INSIDE the transaction (sees uncommitted writes).
-        let (fts_ids, vector_ids) = read_index_sets(&tx, &staged_ids)
+        let (fts_ids, vector_ids) = tx
+            .read_index_sets(&staged_ids)
             .map_err(|e| record_db_failure(&mut health, e))?;
         // u7 per embedding with the REAL sets. Any failure rolls the
         // whole transaction back (the `?` drops `tx` uncommitted —
@@ -661,7 +664,7 @@ pub fn plan_deletion(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{create_test_db, read_vector};
+    use crate::db::create_test_db;
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("etl_stage_flow_{tag}_{}", std::process::id()));
@@ -744,12 +747,16 @@ mod tests {
         assert_eq!(row_count(&db_path, "embeddings"), 3);
         assert_eq!(row_count(&db_path, "fulltext"), 3);
         assert_eq!(row_count(&db_path, "fts_source_rows"), 3);
-        // Vectors read back exactly.
+        // Vectors read back exactly (through the StageDb method —
+        // the raw read_vector free fn is private to db.rs since D7).
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        let v = read_vector(&conn, "c1", "nvidia/nemotron-3.5-embed-1b", "nemotron-3.5-embed-1b/passage/float32")
+        let db = StageDb::open(&db_path, false).unwrap();
+        let v = db
+            .read_vector("c1", "nvidia/nemotron-3.5-embed-1b", "nemotron-3.5-embed-1b/passage/float32")
             .unwrap()
             .unwrap();
         assert_eq!(v, vec![0.1f32, 0.2, 0.3]);
+        drop(db);
         // FTS search finds the text.
         let found: Vec<String> = {
             let mut stmt = conn

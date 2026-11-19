@@ -126,7 +126,7 @@ fn digest_on_standard_fixture_carries_real_monitor_verdicts() {
             "entity@1.0.0",
             "file@1.0.0",
             "filemeta@1.0.0",
-            "manifest@1.2.0",
+            "manifest@1.3.0",
             "quarantine@1.0.0",
             "run-params@1.0.0",
         ],

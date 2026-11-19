@@ -23,6 +23,10 @@
 //!   intentional DB divergence from the Python loader) + tasks verify.
 //! - [`receipt`]: FB3-U6 receipt (catalogue JSON-list key + ISO `now()`).
 //! - [`audit`]: FB7-U3 mixed-load audit + FB8-U3 dedup audit + report.
+//! - [`db`]: the least-privilege boundary (CHIMNEY 10/10 D7) — narrow
+//!   traits ([`AuditDb`], [`ChecksDb`], [`DrainDb`], [`ReceiptDb`])
+//!   the helpers run through, plus the SQLite adapters. The main flow
+//!   (`load`) keeps its `Connection`; the helpers never see one.
 //! - [`arrow_rows`]: the embedding row source (CHIMNEY 10/10 D6) —
 //!   one iterator over the JSONL leg and the Arrow IPC leg
 //!   (`.arrow` / `.arrows` inputs); the load loop, dedup pre-pass,
@@ -40,6 +44,7 @@ pub mod audit;
 pub mod checks;
 pub mod cli;
 pub mod config;
+pub mod db;
 pub mod dedup;
 pub mod drain;
 pub mod load;
@@ -51,6 +56,7 @@ pub use arrow_rows::*;
 pub use audit::*;
 pub use checks::*;
 pub use config::*;
+pub use db::{AuditDb, ChecksDb, DrainDb, ReceiptDb, SqliteLoadDb, SqliteLoadDbMut};
 pub use dedup::*;
 pub use drain::*;
 pub use load::*;

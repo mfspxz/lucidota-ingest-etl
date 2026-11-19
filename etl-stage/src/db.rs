@@ -49,6 +49,21 @@
 //! `SourceDoc.content_hash` — sha256 of the SOURCE bytes). It is NOT
 //! the chunk sha256 (verified: `embeddings.source_hash !=
 //! chunks.sha256` in production) and the stage never invents it.
+//!
+//! ## Least privilege (CHIMNEY 10/10 D7)
+//!
+//! This module is the stage's designated DB module: it is the ONLY
+//! place in the crate that holds a rusqlite `Connection` or
+//! `Transaction`. Callers get narrow surfaces only — [`StageDb`]
+//! methods for reads (`stored_source_hashes`, `read_index_sets`,
+//! `read_vector`) and [`StageTx`] for the run's single write
+//! transaction (upsert embedding / FTS batch / in-transaction
+//! read-back / commit / rollback). The free functions that used to
+//! take `&Connection`/`&Transaction` are private here; the flow
+//! (`flow.rs`) and the pipeline (`etl-pipeline`) never see a raw
+//! handle. `StageDb::conn` survives ONLY as a `#[cfg(test)]`
+//! escape hatch for test assertions (raw COUNT / MATCH queries) —
+//! production code cannot call it.
 
 use rusqlite::{params, Connection, Transaction};
 use std::path::Path;
@@ -199,16 +214,55 @@ impl StageDb {
             .map_err(sql_err)
     }
 
-    /// Borrow the connection for read-only queries (change detection,
-    /// index-set read-back). Writes go through `transaction` only.
+    /// Test-only escape hatch for raw assertions (COUNT / MATCH
+    /// queries in tests). Production code cannot call it — the
+    /// least-privilege boundary (D7) routes all production reads
+    /// through the methods below.
+    #[cfg(test)]
     pub fn conn(&self) -> &Connection {
         &self.conn
     }
 
     /// Begin the run's single write transaction. All writes happen
-    /// inside it; the caller commits or rolls back.
-    pub fn transaction(&mut self) -> Result<Transaction<'_>, DbError> {
-        self.conn.transaction().map_err(sql_err)
+    /// inside it; the caller commits or rolls back. Returns a
+    /// [`StageTx`] — the caller never sees the raw `Transaction`.
+    pub fn transaction(&mut self) -> Result<StageTx<'_>, DbError> {
+        Ok(StageTx {
+            tx: self.conn.transaction().map_err(sql_err)?,
+        })
+    }
+
+    /// Read the stored `(chunk_id, source_hash)` pairs for `chunk_ids`
+    /// (change detection input). Chunks absent from the embeddings
+    /// table are simply missing from the result.
+    pub fn stored_source_hashes(
+        &self,
+        chunk_ids: &[String],
+    ) -> Result<Vec<(String, String)>, DbError> {
+        stored_source_hashes(&self.conn, chunk_ids)
+    }
+
+    /// Read the chunk ids present in the FTS index and in the vector
+    /// (embeddings) table, restricted to `chunk_ids` (u7
+    /// reconciliation input). Post-commit read-back; for the
+    /// pre-commit read-back (sees uncommitted writes) use
+    /// [`StageTx::read_index_sets`].
+    pub fn read_index_sets(
+        &self,
+        chunk_ids: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), DbError> {
+        read_index_sets(&self.conn, chunk_ids)
+    }
+
+    /// Read one stored embedding vector back as f32s (read-back
+    /// verification). Returns None when the row is absent.
+    pub fn read_vector(
+        &self,
+        chunk_id: &str,
+        model: &str,
+        config: &str,
+    ) -> Result<Option<Vec<f32>>, DbError> {
+        read_vector(&self.conn, chunk_id, model, config)
     }
 
     /// Checkpoint the WAL (TRUNCATE) after a commit. Only when
@@ -228,10 +282,69 @@ impl StageDb {
     }
 }
 
+/// The run's single write transaction, behind a narrow API
+/// (CHIMNEY 10/10 D7). The flow writes through these five methods
+/// only — upsert embedding, upsert FTS (single + batch), the
+/// in-transaction read-back, commit, rollback. Dropping a `StageTx`
+/// without committing rolls back, exactly as rusqlite's `Transaction`
+/// does (the inner transaction is dropped uncommitted).
+pub struct StageTx<'t> {
+    tx: Transaction<'t>,
+}
+
+impl<'t> StageTx<'t> {
+    /// Upsert one embedding row (INSERT OR REPLACE on the
+    /// `(chunk_id, model, config)` primary key). Returns 1.
+    pub fn upsert_embedding(&self, row: &DbEmbeddingRow) -> Result<u64, DbError> {
+        upsert_embedding(&self.tx, row)
+    }
+
+    /// Upsert one FTS row. See the `upsert_fts` warning: never call
+    /// in a per-chunk loop over a real batch — use
+    /// `upsert_fts_batch`.
+    pub fn upsert_fts(
+        &self,
+        chunk_id: &str,
+        source_id: &str,
+        text: &str,
+    ) -> Result<WriteCounts, DbError> {
+        upsert_fts(&self.tx, chunk_id, source_id, text)
+    }
+
+    /// Upsert a whole batch of FTS rows with ONE full-table scan for
+    /// the deletes.
+    pub fn upsert_fts_batch(
+        &self,
+        items: &[(&str, &str, &str)],
+    ) -> Result<WriteCounts, DbError> {
+        upsert_fts_batch(&self.tx, items)
+    }
+
+    /// Read the FTS/vector index sets INSIDE the transaction (sees
+    /// uncommitted writes — exactly what the flow's pre-commit
+    /// consistency check needs).
+    pub fn read_index_sets(
+        &self,
+        chunk_ids: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), DbError> {
+        read_index_sets(&self.tx, chunk_ids)
+    }
+
+    /// Commit the transaction.
+    pub fn commit(self) -> Result<(), DbError> {
+        self.tx.commit().map_err(sql_err)
+    }
+
+    /// Roll the transaction back explicitly.
+    pub fn rollback(self) -> Result<(), DbError> {
+        self.tx.rollback().map_err(sql_err)
+    }
+}
+
 /// Upsert one embedding row inside `tx` (INSERT OR REPLACE on the
 /// `(chunk_id, model, config)` primary key). Returns 1 (one row
 /// written — REPLACE counts as one upsert, whether insert or replace).
-pub fn upsert_embedding(tx: &Transaction<'_>, row: &DbEmbeddingRow) -> Result<u64, DbError> {
+fn upsert_embedding(tx: &Transaction<'_>, row: &DbEmbeddingRow) -> Result<u64, DbError> {
     let n = tx
         .execute(
             "INSERT OR REPLACE INTO embeddings(chunk_id, model, dimensions, config, source_hash, vector, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -259,7 +372,7 @@ pub fn upsert_embedding(tx: &Transaction<'_>, row: &DbEmbeddingRow) -> Result<u6
 /// per-chunk loop over a real batch — use `upsert_fts_batch`, which
 /// does ONE scan for the whole batch. This single-row form exists for
 /// unit tests only.
-pub fn upsert_fts(
+fn upsert_fts(
     tx: &Transaction<'_>,
     chunk_id: &str,
     source_id: &str,
@@ -275,7 +388,7 @@ pub fn upsert_fts(
 /// Items are processed in input order; duplicate chunk ids within one
 /// batch are the caller's bug (the flow rejects them before opening
 /// the transaction).
-pub fn upsert_fts_batch(
+fn upsert_fts_batch(
     tx: &Transaction<'_>,
     items: &[(&str, &str, &str)],
 ) -> Result<WriteCounts, DbError> {
@@ -333,7 +446,7 @@ pub fn upsert_fts_batch(
 /// Read the stored `(chunk_id, source_hash)` pairs for `chunk_ids`
 /// (change detection input). Chunks absent from the embeddings table
 /// are simply missing from the result.
-pub fn stored_source_hashes(
+fn stored_source_hashes(
     conn: &Connection,
     chunk_ids: &[String],
 ) -> Result<Vec<(String, String)>, DbError> {
@@ -366,7 +479,7 @@ pub fn stored_source_hashes(
 /// input). Both queries run against the given connection — inside a
 /// transaction they see uncommitted writes, which is exactly what the
 /// flow's pre-commit consistency check needs.
-pub fn read_index_sets(
+fn read_index_sets(
     conn: &Connection,
     chunk_ids: &[String],
 ) -> Result<(Vec<String>, Vec<String>), DbError> {
@@ -409,7 +522,7 @@ pub fn read_index_sets(
 
 /// Read one stored embedding vector back as f32s (read-back
 /// verification). Returns None when the row is absent.
-pub fn read_vector(
+fn read_vector(
     conn: &Connection,
     chunk_id: &str,
     model: &str,
@@ -516,12 +629,11 @@ mod tests {
         let mut db = create_test_db(&db_path, false).unwrap();
         {
             let tx = db.transaction().unwrap();
-            let n = upsert_embedding(&tx, &sample_row("c1")).unwrap();
+            let n = tx.upsert_embedding(&sample_row("c1")).unwrap();
             assert_eq!(n, 1);
             tx.commit().unwrap();
         }
-        let back = read_vector(
-            db.conn(),
+        let back = db.read_vector(
             "c1",
             "nvidia/nemotron-3.5-embed-1b",
             "nemotron-3.5-embed-1b/passage/float32",
@@ -534,11 +646,10 @@ mod tests {
             let tx = db.transaction().unwrap();
             let mut row = sample_row("c1");
             row.vector_blob = crate::mappers::f32_le_bytes(&[0.9, 0.8, 0.7]);
-            upsert_embedding(&tx, &row).unwrap();
+            tx.upsert_embedding(&row).unwrap();
             tx.commit().unwrap();
         }
-        let back2 = read_vector(
-            db.conn(),
+        let back2 = db.read_vector(
             "c1",
             "nvidia/nemotron-3.5-embed-1b",
             "nemotron-3.5-embed-1b/passage/float32",
@@ -562,12 +673,12 @@ mod tests {
         let mut db = create_test_db(&db_path, false).unwrap();
         {
             let tx = db.transaction().unwrap();
-            let c1 = upsert_fts(&tx, "c1", "s1", "hello world").unwrap();
+            let c1 = tx.upsert_fts("c1", "s1", "hello world").unwrap();
             assert_eq!(c1.fts_deleted, 0);
             assert_eq!(c1.fts_inserted, 1);
             assert_eq!(c1.fts_mappings_inserted, 1);
             // Re-upsert replaces: old row + mapping removed, new added.
-            let c2 = upsert_fts(&tx, "c1", "s1", "hello changed world").unwrap();
+            let c2 = tx.upsert_fts("c1", "s1", "hello changed world").unwrap();
             assert_eq!(c2.fts_deleted, 1);
             assert_eq!(c2.fts_inserted, 1);
             assert_eq!(c2.fts_mappings_deleted, 1);
@@ -605,8 +716,7 @@ mod tests {
         let mut db = create_test_db(&db_path, false).unwrap();
         {
             let tx = db.transaction().unwrap();
-            let first = upsert_fts_batch(
-                &tx,
+            let first = tx.upsert_fts_batch(
                 &[("c1", "s1", "first text"), ("c2", "s1", "second text")],
             )
             .unwrap();
@@ -615,7 +725,7 @@ mod tests {
             assert_eq!(first.fts_deleted, 0);
             // Re-upsert c1 only: its old row + mapping are replaced; c2 untouched.
             let second =
-                upsert_fts_batch(&tx, &[("c1", "s9", "replacement text")]).unwrap();
+                tx.upsert_fts_batch(&[("c1", "s9", "replacement text")]).unwrap();
             assert_eq!(second.fts_deleted, 1);
             assert_eq!(second.fts_mappings_deleted, 1);
             assert_eq!(second.fts_inserted, 1);
@@ -633,7 +743,7 @@ mod tests {
             .unwrap();
         assert_eq!(n, 2);
         let (fts, _vecs) =
-            read_index_sets(db.conn(), &["c1".to_string(), "c2".to_string()]).unwrap();
+            db.read_index_sets(&["c1".to_string(), "c2".to_string()]).unwrap();
         assert_eq!(fts, vec!["c1".to_string(), "c2".to_string()]);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -646,20 +756,18 @@ mod tests {
         let mut db = create_test_db(&db_path, false).unwrap();
         {
             let tx = db.transaction().unwrap();
-            upsert_embedding(&tx, &sample_row("c1")).unwrap();
-            upsert_fts(&tx, "c1", "s1", "text one").unwrap();
-            upsert_embedding(&tx, &sample_row("c2")).unwrap();
+            tx.upsert_embedding(&sample_row("c1")).unwrap();
+            tx.upsert_fts("c1", "s1", "text one").unwrap();
+            tx.upsert_embedding(&sample_row("c2")).unwrap();
             // c2 has a vector but NO fts row — the sets must disagree.
             tx.commit().unwrap();
         }
-        let hashes = stored_source_hashes(
-            db.conn(),
+        let hashes = db.stored_source_hashes(
             &["c1".to_string(), "c2".to_string(), "c3".to_string()],
         )
         .unwrap();
         assert_eq!(hashes.len(), 2, "c3 absent");
-        let (fts, vecs) = read_index_sets(
-            db.conn(),
+        let (fts, vecs) = db.read_index_sets(
             &["c1".to_string(), "c2".to_string()],
         )
         .unwrap();
@@ -676,8 +784,8 @@ mod tests {
         let mut db = create_test_db(&db_path, false).unwrap();
         {
             let tx = db.transaction().unwrap();
-            upsert_embedding(&tx, &sample_row("c1")).unwrap();
-            upsert_fts(&tx, "c1", "s1", "text").unwrap();
+            tx.upsert_embedding(&sample_row("c1")).unwrap();
+            tx.upsert_fts("c1", "s1", "text").unwrap();
             tx.rollback().unwrap();
         }
         let count: i64 = db

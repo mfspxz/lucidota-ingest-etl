@@ -22,10 +22,15 @@
 //!   - The norm Option fields serialize with `skip_serializing_if` — Python
 //!     OMITS norm_min/max/mean when there are no norms (it does not emit
 //!     nulls).
+//!
+//! Least privilege (CHIMNEY 10/10 D7): the checks run through the
+//! narrow [`ChecksDb`] trait (`crate::db`) — seven counts, nothing
+//! else — never a raw `Connection`. The SQL lives in `db.rs`,
+//! verbatim what this module ran before D7.
 
 use crate::config::LoadError;
+use crate::db::{ChecksDb, SqliteLoadDb};
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
-use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 /// Post-load check results (same keys as the Python `checks` dict).
@@ -58,57 +63,31 @@ impl PostLoadChecks {
 
 /// Run the post-load checks. `pairs` are the (model, config, dims) triples
 /// this run loaded; the scoped counts are summed over them. `norms` are the
-/// sampled L2 norms from the load loop.
+/// sampled L2 norms from the load loop. Runs through the narrow
+/// [`ChecksDb`] trait — no raw DB session.
 pub fn perform_checks(
-    conn: &Connection,
+    db: &dyn ChecksDb,
     pairs: &[(String, String, usize)],
     norms: &[f64],
 ) -> Result<PostLoadChecks, LoadError> {
-    let embeddings_after: i64 =
-        conn.query_row("SELECT count(*) FROM embeddings", [], |r| r.get(0))?;
+    let embeddings_after: i64 = db.embeddings_count()?;
 
     let mut wrong_blob_bytes: i64 = 0;
     let mut wrong_dims: i64 = 0;
     for (model, config, dims) in pairs {
-        let expected_blob_size = (*dims as i64) * 4;
-        let wbb: i64 = conn.query_row(
-            "SELECT count(*) FROM embeddings WHERE model=? AND config=? AND length(vector)!=?",
-            params![model, config, expected_blob_size],
-            |r| r.get(0),
-        )?;
-        wrong_blob_bytes += wbb;
-        let wd: i64 = conn.query_row(
-            "SELECT count(*) FROM embeddings WHERE model=? AND config=? AND dimensions!=?",
-            params![model, config, *dims as i64],
-            |r| r.get(0),
-        )?;
-        wrong_dims += wd;
+        wrong_blob_bytes += db.wrong_blob_bytes_for_pair(model, config, *dims)?;
+        wrong_dims += db.wrong_dims_for_pair(model, config, *dims)?;
     }
 
     // Python's join: ch.id = e.chunk_id (the chunks PK is `id`).
-    let orphan_embeddings: i64 = conn.query_row(
-        "SELECT count(*) FROM embeddings e LEFT JOIN chunks ch ON ch.id=e.chunk_id WHERE ch.id IS NULL",
-        [],
-        |r| r.get(0),
-    )?;
+    let orphan_embeddings: i64 = db.orphan_embeddings_count()?;
 
-    let distinct_chunk_ids: i64 =
-        conn.query_row("SELECT count(DISTINCT chunk_id) FROM embeddings", [], |r| {
-            r.get(0)
-        })?;
+    let distinct_chunk_ids: i64 = db.distinct_chunk_ids_count()?;
 
-    let empty_text_chunks: i64 = conn.query_row(
-        "SELECT count(*) FROM chunks WHERE text IS NULL OR text = ''",
-        [],
-        |r| r.get(0),
-    )?;
+    let empty_text_chunks: i64 = db.empty_text_chunks_count()?;
 
     // Python: text is null or trim(text)=''.
-    let blank_text_chunks: i64 = conn.query_row(
-        "SELECT count(*) FROM chunks WHERE text IS NULL OR trim(text) = ''",
-        [],
-        |r| r.get(0),
-    )?;
+    let blank_text_chunks: i64 = db.blank_text_chunks_count()?;
 
     let norm_sample_n = norms.len();
     let (norm_min, norm_max, norm_mean) = if norms.is_empty() {
@@ -184,9 +163,9 @@ impl Organelle for ScopedPostLoadChecks {
         }
         let norms: Vec<f64> = serde_json::from_value(context["norms"].clone())
             .map_err(|e| OrganelleError::ExecutionFailed(format!("Invalid norms array: {e}")))?;
-        let conn = Connection::open(db_path)
+        let db = SqliteLoadDb::open(std::path::Path::new(db_path))
             .map_err(|e| OrganelleError::ExecutionFailed(format!("open db: {e}")))?;
-        let checks = perform_checks(&conn, &pairs, &norms)
+        let checks = perform_checks(&db, &pairs, &norms)
             .map_err(|e| OrganelleError::ExecutionFailed(format!("checks: {e}")))?;
         // `checks` is a concrete serializable struct, so to_value
         // cannot fail in practice — but a violated invariant is a
@@ -203,6 +182,7 @@ impl Organelle for ScopedPostLoadChecks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::{params, Connection};
 
     /// The REAL schema (catalogue.py), not the factory's wrong fixture schema.
     fn setup_db() -> Connection {
@@ -238,8 +218,9 @@ mod tests {
         let conn = setup_db();
         insert_emb(&conn, "c1", "nvidia/nemotron-3.5-embed-1b", "nemotron-3.5-embed-1b/passage/float32", 2048, 8192);
         insert_emb(&conn, "c2", "gemini-embedding-001", "gemini-embedding-001/passage/float32", 3072, 12288);
+        let db = SqliteLoadDb::borrowed(&conn);
         let res = perform_checks(
-            &conn,
+            &db,
             &[
                 (
                     "gemini-embedding-001".to_string(),
@@ -265,8 +246,9 @@ mod tests {
         let conn = setup_db();
         insert_emb(&conn, "c1", "nvidia/nemotron-3.5-embed-1b", "nemotron-3.5-embed-1b/passage/float32", 2048, 100);
         insert_emb(&conn, "c2", "gemini-embedding-001", "gemini-embedding-001/passage/float32", 3072, 12288);
+        let db = SqliteLoadDb::borrowed(&conn);
         let res = perform_checks(
-            &conn,
+            &db,
             &[(
                 "gemini-embedding-001".to_string(),
                 "gemini-embedding-001/passage/float32".to_string(),
@@ -277,8 +259,9 @@ mod tests {
         .unwrap();
         assert_eq!(res.wrong_blob_bytes, 0);
         // ... but the NVIDIA-scoped check sees it.
+        let db2 = SqliteLoadDb::borrowed(&conn);
         let res2 = perform_checks(
-            &conn,
+            &db2,
             &[(
                 "nvidia/nemotron-3.5-embed-1b".to_string(),
                 "nemotron-3.5-embed-1b/passage/float32".to_string(),
@@ -296,8 +279,9 @@ mod tests {
         let conn = setup_db();
         // c-orphan has no chunks row.
         insert_emb(&conn, "c-orphan", "mistral-embed", "mistral-embed/passage/float32", 1024, 4096);
+        let db = SqliteLoadDb::borrowed(&conn);
         let res = perform_checks(
-            &conn,
+            &db,
             &[(
                 "mistral-embed".to_string(),
                 "mistral-embed/passage/float32".to_string(),
@@ -322,7 +306,8 @@ mod tests {
             [],
         )
         .unwrap();
-        let res = perform_checks(&conn, &[], &[]).unwrap();
+        let db = SqliteLoadDb::borrowed(&conn);
+        let res = perform_checks(&db, &[], &[]).unwrap();
         assert_eq!(res.empty_text_chunks, 1); // only the NULL row
         assert_eq!(res.blank_text_chunks, 2); // NULL + whitespace-only
         // Norm keys are OMITTED (not null) when there are no norms.

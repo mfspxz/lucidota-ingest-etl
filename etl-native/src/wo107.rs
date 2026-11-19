@@ -8,7 +8,7 @@
 //! retrieved ranking; there is no other source for them. ReadOnly.
 
 use crate::common::{as_object, build_manifest, failed, read_op, sha256_json};
-use crate::store::{blob_to_vec, cosine, open_state_db_readonly, state_db_path};
+use crate::store::{all_embeddings_at, blob_to_vec, cosine, state_db_path};
 use organelle_contracts::{Batch, Stage};
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 use organelle_manifest::OrganelleManifest;
@@ -51,23 +51,19 @@ fn evaluate(store_dir: &PathBuf, input: &Value) -> Result<Value, OrganelleError>
     }
     let k = crate::common::opt_usize(obj, "k").unwrap_or(10).max(1);
 
-    let conn = open_state_db_readonly(&state_db_path(store_dir))
+    // Least privilege (D7): the corpus comes from one narrow store
+    // call — this unit never holds a DB handle.
+    let rows = all_embeddings_at(&state_db_path(store_dir))
         .map_err(|e| failed(format!("re.evaluate: {e}")))?;
-    let mut stmt = conn
-        .prepare("SELECT chunk_id, vector FROM embeddings")
-        .map_err(|e| failed(format!("re.evaluate: prepare: {e}")))?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))
-        .map_err(|e| failed(format!("re.evaluate: rows: {e}")))?;
     let mut corpus: Vec<(String, Vec<f32>)> = Vec::new();
     for row in rows {
-        let (chunk_id, blob) = row.map_err(|e| failed(format!("re.evaluate: row: {e}")))?;
-        let Some(v) = blob_to_vec(&blob) else {
+        let Some(v) = blob_to_vec(&row.vector_blob) else {
             return Err(failed(format!(
-                "re.evaluate: stored vector for {chunk_id} is corrupt"
+                "re.evaluate: stored vector for {} is corrupt",
+                row.chunk_id
             )));
         };
-        corpus.push((chunk_id, v));
+        corpus.push((row.chunk_id, v));
     }
     if corpus.is_empty() {
         return Err(failed("re.evaluate: vector store is empty"));

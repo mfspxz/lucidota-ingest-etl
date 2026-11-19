@@ -34,14 +34,15 @@
 //! guard's WO-140 paths). `run_pipeline` fail-closes via custody's
 //! CWD check on the first stage.
 
+pub mod db;
 pub mod embed_lane;
 pub mod flow;
 pub mod receipt;
 
+pub use db::SqliteDoneSet;
 pub use embed_lane::{
     run_embed_lane, DoneSetSource, EmbedLaneConfig, EmbedLaneRun,
     FbEmbedProviderFactory, MemoryDoneSet, PlanEmbedProvider, PlanProviderFactory,
-    SqliteDoneSet,
 };
 pub use flow::{
     run_digest, run_pipeline, validate_chunk_for_embed, validate_chunk_for_extract,
