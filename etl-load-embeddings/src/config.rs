@@ -230,6 +230,8 @@ pub enum LoadError {
     Dedup(String),
     #[error("audit error: {0} Fix: check the report path is writable, then re-run the loader")]
     Audit(String),
+    #[error("schema contract error: {0}")]
+    Contract(String),
     #[error("bounded read: {0}")]
     BoundedRead(#[from] BoundedReadError),
     #[error("{0} Fix: fix the reported fault, then re-run the loader")]

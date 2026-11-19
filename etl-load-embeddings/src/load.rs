@@ -125,6 +125,12 @@ pub struct LoadReport {
     pub audit_mixed: Vec<MixedLoadAuditData>,
     pub loaded_pairs: Vec<(String, String)>,
     pub per_model_counts: HashMap<String, u64>,
+    /// Schema contracts enforced during the run (CHIMNEY 10/10 C5), as
+    /// `{name, version}` refs — the run is auditable against the
+    /// contracts that governed it. `#[serde(default)]` keeps older
+    /// serialized reports deserializable.
+    #[serde(default)]
+    pub contracts: Vec<etl_schema::ContractRef>,
 }
 
 // ---------------------------------------------------------------------------
@@ -373,8 +379,8 @@ struct PrePass {
 ///
 /// The pre-pass applies the SAME per-row validation as the load loop up to
 /// the dedup decision (parse, chunk_id, embedding extractable, resolve,
-/// table lookup, dims) — otherwise the two passes would disagree on which
-/// rows load and the winner selection would be wrong.
+/// table lookup, dims, contract) — otherwise the two passes would disagree
+/// on which rows load and the winner selection would be wrong.
 ///
 /// Unknown-model INCOMING rows are SKIPPED here (the load loop rejects them
 /// per-row into the rejected file — one bad row must not kill a 100K-row
@@ -389,6 +395,7 @@ fn dedup_pre_pass(
     table: &HashMap<String, ProviderEntry>,
     conn: &rusqlite::Connection,
     limit: u64,
+    contract: &etl_schema::Contract,
 ) -> Result<PrePass, LoadError> {
     let mut incoming: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for ctx in file_ctxs {
@@ -445,6 +452,12 @@ fn dedup_pre_pass(
             if !vec_ok {
                 continue;
             }
+            // Contract-invalid rows never load either (same gate as the
+            // load loop — the pre-pass must agree with it, or a rejected
+            // row could win the dedup and drop a loadable loser).
+            if contract.validate(&v).is_err() {
+                continue;
+            }
             incoming.entry(cid).or_default().insert(model);
         }
     }
@@ -486,6 +499,13 @@ pub fn load_embeddings(
     } else {
         cfg.max_provider_bytes
     };
+
+    // Schema contract (CHIMNEY 10/10 C5): the shipped embedding contract
+    // gates every row in the pre-pass and the load loop. A broken shipped
+    // contract fails the run closed — never load unvalidated rows.
+    let embedding_contract = etl_schema::embedding_contract().map_err(|e| {
+        LoadError::Contract(format!("shipped embedding contract unusable: {e}"))
+    })?;
 
     // ---- manifest resolution (part of preflight) ----
     // --manifest given: load + validate. Absent: derive at load time for
@@ -722,6 +742,7 @@ pub fn load_embeddings(
         &table,
         conn,
         max_bytes,
+        &embedding_contract,
     )?;
     let embeddings_before: u64 = prepass
         .existing
@@ -808,6 +829,43 @@ pub fn load_embeddings(
                 }
             };
             let row_model = v.get("model").and_then(|x| x.as_str());
+
+            // Schema-contract gate (CHIMNEY 10/10 C5): every row is
+            // validated against the shipped embedding contract BEFORE
+            // any insert. A violation rejects the row into the existing
+            // rejects path with the typed reason — one bad row must not
+            // kill a 100K-row load. Placement is deliberate: AFTER the
+            // chunk_id/embedding extraction above, so the established
+            // malformed-row semantics are untouched (missing chunk_id,
+            // missing/unparseable embedding, and null components still
+            // count bad_dims exactly as the Python port does). The gate
+            // catches what extraction cannot: wrong types on model /
+            // model_version / usage, unknown fields under freeze, and
+            // contract-version mismatch.
+            if let Err(violation) = embedding_contract.validate(&v) {
+                reject_row(
+                    cfg,
+                    &mut rejected_writers,
+                    &mut rejected_files,
+                    &mut provenance_reports[file_idx],
+                    &mut rejected_per_file_model,
+                    &mut rejected_rows_per_file,
+                    &ctx.basename,
+                    this_line,
+                    &cid,
+                    row_model.map(|s| s.to_string()),
+                    manifest
+                        .as_ref()
+                        .and_then(|m| m.model_for_line(&ctx.basename, this_line))
+                        .map(|r| r.model.clone()),
+                    &format!(
+                        "contract violation ({} v{}): {}",
+                        embedding_contract.name, embedding_contract.version, violation
+                    ),
+                    &line,
+                )?;
+                continue;
+            }
 
             // Resolve the row's model (per-row PRIMARY, manifest cross-check).
             let model = match resolve_line_model(
@@ -1277,6 +1335,7 @@ pub fn load_embeddings(
         audit_mixed,
         loaded_pairs,
         per_model_counts,
+        contracts: vec![embedding_contract.reference()],
     })
 }
 
@@ -2127,6 +2186,102 @@ mod tests {
             .query_row("select count(*) from embeddings", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contract_unknown_field_row_rejected_not_loaded() {
+        let dir = tmpdir("contract-freeze");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "t");
+        insert_chunk(&conn, "c2", "t");
+        let path = dir.join("in.jsonl");
+        // A valid row smuggling an unknown field: the frozen embedding
+        // contract must reject it.
+        let mut bad = row_json("c1", None, 1024, 1.0);
+        bad.pop();
+        bad.push_str(r#","text":"smuggled"}"#);
+        write_jsonl(&path, &[bad, row_json("c2", None, 1024, 1.0)]);
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path];
+        let report = load_embeddings(&cfg, &mut conn).unwrap();
+        // The frozen contract rejects the smuggled-field row; the valid
+        // row still loads. One bad row must not kill the load.
+        assert_eq!(report.stats.inserted, 1);
+        assert_eq!(report.provenance[0].rows_rejected, 1);
+        assert_eq!(report.rejected_files.len(), 1);
+        let rejected = std::fs::read_to_string(&report.rejected_files[0]).unwrap();
+        assert!(rejected.contains("c1"));
+        assert!(rejected.contains("contract violation"));
+        assert!(rejected.contains("unknown field"));
+        // The run is auditable against its contract.
+        assert_eq!(report.contracts.len(), 1);
+        assert_eq!(report.contracts[0].name, "embedding");
+        assert_eq!(report.contracts[0].version, "1.0.0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contract_wrong_type_model_row_rejected() {
+        let dir = tmpdir("contract-type");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "t");
+        let path = dir.join("in.jsonl");
+        // A non-string model would silently inherit the configured model
+        // without the gate (row_model reads None for non-strings); the
+        // contract catches it.
+        let line = format!(
+            "{{\"chunk_id\":\"c1\",\"embedding\":{},\"model\":42}}",
+            vec_json(1024, 1.0, 0.0)
+        );
+        write_jsonl(&path, &[line]);
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path];
+        let report = load_embeddings(&cfg, &mut conn).unwrap();
+        assert_eq!(report.stats.inserted, 0);
+        assert_eq!(report.provenance[0].rows_rejected, 1);
+        let rejected = std::fs::read_to_string(&report.rejected_files[0]).unwrap();
+        assert!(rejected.contains("contract violation"));
+        assert!(rejected.contains("model"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contract_producer_shapes_load() {
+        // Every field the three embed binaries emit must pass the
+        // frozen contract: nv/fb-embed's model_version, cf-embed's
+        // usage object (first batch line) and usage null (other lines).
+        let dir = tmpdir("contract-shapes");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "t");
+        insert_chunk(&conn, "c2", "t");
+        insert_chunk(&conn, "c3", "t");
+        let path = dir.join("in.jsonl");
+        let lines = vec![
+            format!(
+                "{{\"chunk_id\":\"c1\",\"embedding\":{},\"model\":\"{MISTRAL}\",\"model_version\":\"{MISTRAL}\"}}",
+                vec_json(1024, 1.0, 0.0)
+            ),
+            format!(
+                "{{\"chunk_id\":\"c2\",\"embedding\":{},\"model\":\"{MISTRAL}\",\"usage\":{{\"prompt_tokens\":5}}}}",
+                vec_json(1024, 2.0, 0.0)
+            ),
+            format!(
+                "{{\"chunk_id\":\"c3\",\"embedding\":{},\"model\":\"{MISTRAL}\",\"usage\":null}}",
+                vec_json(1024, 3.0, 0.0)
+            ),
+        ];
+        write_jsonl(&path, &lines);
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path];
+        let report = load_embeddings(&cfg, &mut conn).unwrap();
+        assert_eq!(report.stats.inserted, 3);
+        assert_eq!(report.provenance[0].rows_rejected, 0);
+        assert_eq!(report.contracts.len(), 1);
+        assert_eq!(report.contracts[0].version, "1.0.0");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

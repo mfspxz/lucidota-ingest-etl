@@ -949,6 +949,7 @@ dependencies = [
  "chrono",
  "clap",
  "etl-bounded-io",
+ "etl-schema",
  "etl-scrub",
  "organelle-core",
  "rusqlite",
@@ -1011,6 +1012,16 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "etl-schema"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_yaml",
  "thiserror 2.0.21",
 ]
 
@@ -1605,6 +1616,7 @@ dependencies = [
  "chrono",
  "digest 0.10.7",
  "etl-bounded-io",
+ "etl-schema",
  "etl-scrub",
  "organelle-contracts",
  "serde",

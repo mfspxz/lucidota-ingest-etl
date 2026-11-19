@@ -1,0 +1,76 @@
+# Data contract: chunk record (CHIMNEY 10/10 C5, ODCS-style).
+#
+# The chunk record as emitted by ChunkStage (ingest-etl/src/ingest_stages.rs,
+# `ChunkStage::run`) — every field below is pinned to that `json!` block.
+# The optional embedding fields are added downstream by EmbedStage
+# (same file) and by merge-embeddings, so a post-embed chunk record still
+# validates against this contract.
+#
+# ODCS v3.2 flavour: apiVersion/kind/id/version + logicalType per field.
+# `freeze` is the dlt contract mode (BENCHMARK.md steal #4): evidence
+# tables default freeze — an unknown field is a rejection, not a new
+# column. Bump `version` (semver) on ANY field change; never edit in place.
+apiVersion: odcs/v3.2
+kind: DataContract
+id: chimney.chunk
+name: chunk
+version: 1.0.0
+description: 'One chunk of one normalized file: 2000 chars / 200 char overlap, paragraph-boundary splits.'
+freeze: true
+schema:
+  required:
+    - name: kind
+      logicalType: string
+      description: Always "chunk".
+    - name: corpus
+      logicalType: string
+      description: Corpus the source file belongs to.
+    - name: rel_path
+      logicalType: string
+      description: "'/'-joined path relative to the corpus root."
+    - name: content_id
+      logicalType: string
+      description: sha256_hex of the normalized (scrubbed) file text.
+    - name: chunk_id
+      logicalType: string
+      description: sha256_hex('chunk' || 0x00 || content_id || 0x00 || rel_path || 0x00 || chunk_idx).
+    - name: chunk_idx
+      logicalType: integer
+      description: 0-based chunk index within the file.
+    - name: body_start
+      logicalType: integer
+      description: Char offset into the normalized text where this chunk's NEW content starts.
+    - name: body_end
+      logicalType: integer
+      description: Char offset into the normalized text where this chunk's NEW content ends.
+    - name: overlap_chars
+      logicalType: integer
+      description: Chars carried over from the previous chunk's tail.
+    - name: text
+      logicalType: string
+      description: Chunk text (overlap + new content).
+    - name: mtime_unix
+      logicalType: integer
+      description: Source file mtime, seconds since the Unix epoch.
+    - name: source_created
+      logicalType: string
+      nullable: true
+      description: Frontmatter `created` value; null when the file has no frontmatter date.
+    - name: source_published
+      logicalType: string
+      nullable: true
+      description: Frontmatter `published` value; null when absent.
+  optional:
+    - name: embedding
+      logicalType: array
+      items: number
+      description: Embedding vector, added by EmbedStage / merge-embeddings.
+    - name: embedding_dim
+      logicalType: integer
+      description: Length of `embedding`.
+    - name: embedding_model
+      logicalType: string
+      description: Model that produced `embedding`.
+    - name: embedding_model_version
+      logicalType: string
+      description: Provider-reported model version string.

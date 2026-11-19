@@ -1,0 +1,42 @@
+# Data contract: run manifest (CHIMNEY 10/10 C5, ODCS-style).
+#
+# The run manifest as sealed by ingest-etl (ingest-etl/src/manifest.rs,
+# `RunManifest`) and written as manifest.json by the ingest binary.
+# Every field below is pinned to that struct.
+#
+# TODO (contract v2): nested object schemas. v1 checks `receipts` and
+# `contracts` are arrays of objects only — it does NOT validate the
+# receipt fields (receipt_id, run_id, stage_id, stage_kind, input_hash,
+# output_hash, records_in, records_out, checks, started_at, finished_at)
+# or the contract-ref fields (name, version) inside them. The type system
+# has no nested-object shape yet; adding one is a v2 contract change.
+apiVersion: odcs/v3.2
+kind: DataContract
+id: chimney.manifest
+name: manifest
+version: 1.0.0
+description: 'The sealed top-level receipt for one pipeline run: run id, pipeline version, stage receipts, seal time, and the schema contracts the run was audited against.'
+freeze: true
+schema:
+  required:
+    - name: manifest_id
+      logicalType: string
+      description: blake2b-256 over (run_id, pipeline_version, receipt ids, contracts, sealed_at).
+    - name: run_id
+      logicalType: string
+      description: The run this manifest seals.
+    - name: pipeline_version
+      logicalType: string
+      description: ETL_PIPELINE_VERSION at seal time.
+    - name: receipts
+      logicalType: array
+      items: object
+      description: One sealed StageReceipt per stage, hash-chained stage-to-stage.
+    - name: sealed_at
+      logicalType: string
+      description: RFC 3339 seal timestamp (UTC).
+    - name: contracts
+      logicalType: array
+      items: object
+      description: Schema contracts enforced during the run, as {name, version} refs (empty when no stage reported one).
+  optional: []
