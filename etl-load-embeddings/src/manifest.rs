@@ -113,18 +113,36 @@ pub struct BoundaryManifest {
 /// Manifest errors.
 #[derive(Debug, thiserror::Error)]
 pub enum ManifestError {
-    #[error("io: {0}")]
+    #[error("io: {0} Fix: check the manifest path exists and is readable, then re-run")]
     Io(#[from] std::io::Error),
-    #[error("json: {0}")]
+    #[error("json: {0} Fix: delete the corrupt manifest and regenerate it with the embed step, or fix the JSON by hand")]
     Json(#[from] serde_json::Error),
-    #[error("manifest stale: {0}")]
+    #[error("manifest stale: {0} Fix: regenerate the manifest with the embed step (the input files changed since it was written)")]
     Stale(String),
-    #[error("mismatch: {0}")]
+    #[error("mismatch: {0} Fix: regenerate the manifest with the embed step, or re-run the load against the files the manifest was built from")]
     Mismatch(String),
-    #[error("missing: {0}")]
+    #[error("missing: {0} Fix: pass an existing --manifest path, or re-run the embed step to produce the manifest")]
     Missing(String),
     #[error("bounded read: {0}")]
     BoundedRead(#[from] BoundedReadError),
+}
+
+impl ManifestError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one. `BoundedRead` delegates to the inner
+    /// [`BoundedReadError::suggestion`] — its Display already carries
+    /// the inner `Fix: ...`, so no second Fix line is appended here.
+    /// All other variants append the same text to Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            ManifestError::Io(_) => "check the manifest path exists and is readable, then re-run",
+            ManifestError::Json(_) => "delete the corrupt manifest and regenerate it with the embed step, or fix the JSON by hand",
+            ManifestError::Stale(_) => "regenerate the manifest with the embed step (the input files changed since it was written)",
+            ManifestError::Mismatch(_) => "regenerate the manifest with the embed step, or re-run the load against the files the manifest was built from",
+            ManifestError::Missing(_) => "pass an existing --manifest path, or re-run the embed step to produce the manifest",
+            ManifestError::BoundedRead(e) => return e.suggestion(),
+        })
+    }
 }
 
 impl From<ManifestError> for crate::config::LoadError {
@@ -1016,5 +1034,41 @@ mod tests {
             }],
         };
         assert!(b.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_manifest_errors() -> Vec<ManifestError> {
+        let json_err = serde_json::from_str::<serde_json::Value>("{bad").unwrap_err();
+        vec![
+            ManifestError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")),
+            ManifestError::Json(json_err),
+            ManifestError::Stale("stale".to_string()),
+            ManifestError::Mismatch("mismatch".to_string()),
+            ManifestError::Missing("missing".to_string()),
+            ManifestError::BoundedRead(BoundedReadError::TooLarge {
+                what: "manifest.json".to_string(),
+                limit: 1,
+            }),
+        ]
+    }
+
+    #[test]
+    fn manifest_error_suggestion_present() {
+        for e in all_manifest_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn manifest_error_display_has_fix() {
+        for e in all_manifest_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

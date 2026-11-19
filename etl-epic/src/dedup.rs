@@ -31,10 +31,21 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum DedupError {
-    #[error("dedup store load failed ({path}): {detail}")]
+    #[error("dedup store load failed ({path}): {detail} Fix: delete the corrupt seen-set file (<run_dir>/epic_seen.jsonl) to start fresh, or fix the malformed lines to 64-hex ids")]
     Load { path: String, detail: String },
-    #[error("dedup store append failed ({path}): {detail}")]
+    #[error("dedup store append failed ({path}): {detail} Fix: check the run dir is writable and the seen-set file (<run_dir>/epic_seen.jsonl) is not locked, then re-run")]
     Append { path: String, detail: String },
+}
+
+impl DedupError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            DedupError::Load { .. } => "delete the corrupt seen-set file (<run_dir>/epic_seen.jsonl) to start fresh, or fix the malformed lines to 64-hex ids",
+            DedupError::Append { .. } => "check the run dir is writable and the seen-set file (<run_dir>/epic_seen.jsonl) is not locked, then re-run",
+        })
+    }
 }
 
 /// A seen-set id is a 64-hex sha256 (same shape krx-dedup validates).
@@ -206,5 +217,33 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let d = TripleDedupStore::load(&path).unwrap();
         assert!(d.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_dedup_errors() -> Vec<DedupError> {
+        vec![
+            DedupError::Load { path: "/run/epic_seen.jsonl".to_string(), detail: "boom".to_string() },
+            DedupError::Append { path: "/run/epic_seen.jsonl".to_string(), detail: "boom".to_string() },
+        ]
+    }
+
+    #[test]
+    fn dedup_error_suggestion_present() {
+        for e in all_dedup_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn dedup_error_display_has_fix() {
+        for e in all_dedup_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

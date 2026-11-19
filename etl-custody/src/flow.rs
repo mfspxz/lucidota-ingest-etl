@@ -31,9 +31,9 @@ use thiserror::Error;
 /// errors (see `QuarantineRecord`).
 #[derive(Debug, Error)]
 pub enum CustodyError {
-    #[error("CWD mismatch: the pipeline must run with CWD = run dir {expected}, current CWD is {actual}")]
+    #[error("CWD mismatch: the pipeline must run with CWD = run dir {expected}, current CWD is {actual} Fix: cd to the run dir shown as expected, then re-run custody from there")]
     CwdMismatch { expected: String, actual: String },
-    #[error("organelle error in {unit}: {detail}")]
+    #[error("organelle error in {unit}: {detail} Fix: re-run custody; if the unit keeps failing, check the unit inputs under the run dir")]
     Organelle {
         unit: &'static str,
         /// Debug-formatted at construction: OrganelleError does not
@@ -41,18 +41,35 @@ pub enum CustodyError {
         /// as a #[source].
         detail: String,
     },
-    #[error("host call failed (fc.{op}): {detail}")]
+    #[error("host call failed (fc.{op}): {detail} Fix: check the host call inputs in the run dir, then re-run custody")]
     HostCall { op: &'static str, detail: String },
-    #[error("CAS id mismatch: ref-file-cas returned id {returned} for content whose sha256 is {expected}")]
+    #[error("CAS id mismatch: ref-file-cas returned id {returned} for content whose sha256 is {expected} Fix: delete the corrupt CAS entry under <run_dir>/cas and re-run custody to re-land the content")]
     CasIdMismatch { expected: String, returned: String },
-    #[error("u2 returned an unexpected landed path: {0}")]
+    #[error("u2 returned an unexpected landed path: {0} Fix: re-run custody; if u2 keeps returning an unexpected path, check source_root and the run dir")]
     UnexpectedLandedPath(String),
-    #[error("malformed unit output ({unit}): {detail}")]
+    #[error("malformed unit output ({unit}): {detail} Fix: re-run custody; if the unit keeps emitting malformed output, check the unit inputs under the run dir")]
     MalformedOutput { unit: &'static str, detail: String },
-    #[error("io error: {0}")]
+    #[error("io error: {0} Fix: check the file path exists and is readable, then re-run custody")]
     Io(String),
-    #[error("json error: {0}")]
+    #[error("json error: {0} Fix: fix the malformed JSON in the custody input file, then re-run custody")]
     Json(String),
+}
+
+impl CustodyError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            CustodyError::CwdMismatch { .. } => "cd to the run dir shown as expected, then re-run custody from there",
+            CustodyError::Organelle { .. } => "re-run custody; if the unit keeps failing, check the unit inputs under the run dir",
+            CustodyError::HostCall { .. } => "check the host call inputs in the run dir, then re-run custody",
+            CustodyError::CasIdMismatch { .. } => "delete the corrupt CAS entry under <run_dir>/cas and re-run custody to re-land the content",
+            CustodyError::UnexpectedLandedPath(_) => "re-run custody; if u2 keeps returning an unexpected path, check source_root and the run dir",
+            CustodyError::MalformedOutput { .. } => "re-run custody; if the unit keeps emitting malformed output, check the unit inputs under the run dir",
+            CustodyError::Io(_) => "check the file path exists and is readable, then re-run custody",
+            CustodyError::Json(_) => "fix the malformed JSON in the custody input file, then re-run custody",
+        })
+    }
 }
 
 fn org_err(unit: &'static str, e: OrganelleError) -> CustodyError {
@@ -628,5 +645,45 @@ mod tests {
         assert!(ok.is_ok(), "u4 with etl.write executes: {ok:?}");
         drop(_guard);
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_custody_errors() -> Vec<CustodyError> {
+        vec![
+            CustodyError::CwdMismatch {
+                expected: "/run".to_string(),
+                actual: "/elsewhere".to_string(),
+            },
+            CustodyError::Organelle { unit: "u1", detail: "boom".to_string() },
+            CustodyError::HostCall { op: "land", detail: "boom".to_string() },
+            CustodyError::CasIdMismatch {
+                expected: "aaa".to_string(),
+                returned: "bbb".to_string(),
+            },
+            CustodyError::UnexpectedLandedPath("/odd/path".to_string()),
+            CustodyError::MalformedOutput { unit: "u2", detail: "boom".to_string() },
+            CustodyError::Io("io boom".to_string()),
+            CustodyError::Json("json boom".to_string()),
+        ]
+    }
+
+    #[test]
+    fn custody_error_suggestion_present() {
+        for e in all_custody_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn custody_error_display_has_fix() {
+        for e in all_custody_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

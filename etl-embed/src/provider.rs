@@ -131,17 +131,17 @@ pub enum ProviderError {
     /// `status` is the HTTP status when known (503/504 during the
     /// outage). It is a struct field, not part of the Display text —
     /// the flow formats it explicitly ("HTTP 503: ...").
-    #[error("retryable provider failure: {detail}")]
+    #[error("retryable provider failure: {detail} Fix: re-run the embed run to retry the failed batch; if the provider stays down, switch to another provider (fb-embed <gemini|mistral|cohere>, nv-embed, or cf-embed)")]
     Retryable {
         /// HTTP status when known (503/504 during the outage).
         status: Option<u16>,
         detail: String,
     },
-    #[error("permanent provider failure: {detail}")]
+    #[error("permanent provider failure: {detail} Fix: check the provider setup (FB_EMBED_BIN / NV_EMBED_BIN / CF_EMBED_BIN path, model name, provider binary) and re-run the embed run")]
     Permanent { detail: String },
     /// Plan/rate quota exhausted — stop the run, do not retry.
     /// `provider` names which quota died (for the receipt/flow).
-    #[error("quota exhausted for {provider}: {detail}")]
+    #[error("quota exhausted for {provider}: {detail} Fix: wait for the quota window to reset, or switch to another provider (fb-embed <gemini|mistral|cohere>, nv-embed, or cf-embed) and re-run the remaining chunks")]
     QuotaExhausted {
         status: Option<u16>,
         detail: String,
@@ -151,8 +151,21 @@ pub enum ProviderError {
     /// bounded-read cap (C2 / R6 W6). Never retried: the same
     /// provider returns the same oversized output. `what` names the
     /// thing read; `limit` is the cap in bytes.
-    #[error("{what} exceeds the {limit}-byte bounded-read limit")]
+    #[error("{what} exceeds the {limit}-byte bounded-read limit Fix: raise the cap with NV_EMBED_MAX_RESPONSE_BYTES, FB_EMBED_MAX_RESPONSE_BYTES, or CF_EMBED_MAX_RESPONSE_BYTES (default 67108864), or shrink the batch with --batch N")]
     ResponseTooLarge { what: String, limit: u64 },
+}
+
+impl ProviderError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            ProviderError::Retryable { .. } => "re-run the embed run to retry the failed batch; if the provider stays down, switch to another provider (fb-embed <gemini|mistral|cohere>, nv-embed, or cf-embed)",
+            ProviderError::Permanent { .. } => "check the provider setup (FB_EMBED_BIN / NV_EMBED_BIN / CF_EMBED_BIN path, model name, provider binary) and re-run the embed run",
+            ProviderError::QuotaExhausted { .. } => "wait for the quota window to reset, or switch to another provider (fb-embed <gemini|mistral|cohere>, nv-embed, or cf-embed) and re-run the remaining chunks",
+            ProviderError::ResponseTooLarge { .. } => "raise the cap with NV_EMBED_MAX_RESPONSE_BYTES, FB_EMBED_MAX_RESPONSE_BYTES, or CF_EMBED_MAX_RESPONSE_BYTES (default 67108864), or shrink the batch with --batch N",
+        })
+    }
 }
 
 impl From<etl_bounded_io::BoundedReadError> for ProviderError {
@@ -674,5 +687,39 @@ if rejects:
             std::env::set_var("NV_EMBED_BIN", v);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_provider_errors() -> Vec<ProviderError> {
+        vec![
+            ProviderError::Retryable { status: Some(503), detail: "upstream 503".to_string() },
+            ProviderError::Permanent { detail: "bad config".to_string() },
+            ProviderError::QuotaExhausted {
+                status: Some(429),
+                detail: "cap hit".to_string(),
+                provider: "mistral".to_string(),
+            },
+            ProviderError::ResponseTooLarge { what: "response".to_string(), limit: 1024 },
+        ]
+    }
+
+    #[test]
+    fn provider_error_suggestion_present() {
+        for e in all_provider_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn provider_error_display_has_fix() {
+        for e in all_provider_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

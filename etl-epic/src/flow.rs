@@ -52,7 +52,7 @@ pub const SEEN_SET_FILE: &str = "epic_seen.jsonl";
 /// not errors (see `StepStatus::Failed`).
 #[derive(Debug, Error)]
 pub enum EpicError {
-    #[error("organelle error in {unit}: {detail}")]
+    #[error("organelle error in {unit}: {detail} Fix: re-run the epic; if the unit keeps failing, check the unit inputs under the run dir")]
     Organelle {
         unit: &'static str,
         /// Debug-formatted at construction: OrganelleError does not
@@ -60,14 +60,31 @@ pub enum EpicError {
         /// as a #[source].
         detail: String,
     },
-    #[error("malformed unit output ({unit}): {detail}")]
+    #[error("malformed unit output ({unit}): {detail} Fix: re-run the epic; if the unit keeps emitting malformed output, check the unit inputs under the run dir")]
     MalformedOutput { unit: &'static str, detail: String },
     #[error("dedup store error: {0}")]
     Dedup(#[from] DedupError),
-    #[error("io error: {0}")]
+    #[error("io error: {0} Fix: check the file path exists and is readable, then re-run the epic")]
     Io(String),
-    #[error("json error: {0}")]
+    #[error("json error: {0} Fix: fix the malformed JSON in the epic input file, then re-run the epic")]
     Json(String),
+}
+
+impl EpicError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one. `Dedup` delegates to the inner [`DedupError::suggestion`]
+    /// — its Display already carries the inner `Fix: ...`, so no
+    /// second Fix line is appended here. All other variants append the
+    /// same text to Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            EpicError::Organelle { .. } => "re-run the epic; if the unit keeps failing, check the unit inputs under the run dir",
+            EpicError::MalformedOutput { .. } => "re-run the epic; if the unit keeps emitting malformed output, check the unit inputs under the run dir",
+            EpicError::Io(_) => "check the file path exists and is readable, then re-run the epic",
+            EpicError::Json(_) => "fix the malformed JSON in the epic input file, then re-run the epic",
+            EpicError::Dedup(e) => return e.suggestion(),
+        })
+    }
 }
 
 fn org_err(unit: &'static str, e: OrganelleError) -> EpicError {
@@ -739,5 +756,39 @@ mod tests {
         let run = run_epic(&host, &config, &organelle_core_adapter::read_context()).expect("epic runs");
         assert_eq!(run.steps.len(), 9);
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_epic_errors() -> Vec<EpicError> {
+        vec![
+            EpicError::Organelle { unit: "u1", detail: "boom".to_string() },
+            EpicError::MalformedOutput { unit: "u1", detail: "boom".to_string() },
+            EpicError::Dedup(DedupError::Load {
+                path: "/run/epic_seen.jsonl".to_string(),
+                detail: "boom".to_string(),
+            }),
+            EpicError::Io("io boom".to_string()),
+            EpicError::Json("json boom".to_string()),
+        ]
+    }
+
+    #[test]
+    fn epic_error_suggestion_present() {
+        for e in all_epic_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn epic_error_display_has_fix() {
+        for e in all_epic_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

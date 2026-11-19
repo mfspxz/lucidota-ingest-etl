@@ -97,12 +97,24 @@ pub enum PlanRank {
 /// Dedup error — fail-closed on unknown model strings.
 #[derive(Debug, thiserror::Error)]
 pub enum DedupError {
-    #[error("unknown model string (not in provider table): {0}")]
+    #[error("unknown model string (not in provider table): {0} Fix: use a model from the provider table (e.g. nvidia/nemotron-3.5-embed-1b, gemini-embedding-001, mistral-embed, embed-english-v3.0, @cf/baai/bge-m3)")]
     UnknownModel(String),
-    #[error("dedup db error: {0}")]
+    #[error("dedup db error: {0} Fix: check the --db path points at a readable SQLite file, then re-run the loader")]
     Db(String),
-    #[error("dedup io error: {0}")]
+    #[error("dedup io error: {0} Fix: check the file path exists and is readable, then re-run the loader")]
     Io(String),
+}
+
+impl DedupError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            DedupError::UnknownModel(_) => "use a model from the provider table (e.g. nvidia/nemotron-3.5-embed-1b, gemini-embedding-001, mistral-embed, embed-english-v3.0, @cf/baai/bge-m3)",
+            DedupError::Db(_) => "check the --db path points at a readable SQLite file, then re-run the loader",
+            DedupError::Io(_) => "check the file path exists and is readable, then re-run the loader",
+        })
+    }
 }
 
 /// `plan_rank` — the ONE override point for the coordinator decision.
@@ -626,5 +638,34 @@ mod tests {
         assert_eq!(o.layer(), Layer::Global);
         // Write, not ReadOnly: dedup deletes pre-existing lower rows.
         assert_eq!(o.mutation_class(), MutationClass::Write);
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_dedup_errors() -> Vec<DedupError> {
+        vec![
+            DedupError::UnknownModel("nope-model".to_string()),
+            DedupError::Db("db boom".to_string()),
+            DedupError::Io("io boom".to_string()),
+        ]
+    }
+
+    #[test]
+    fn dedup_error_suggestion_present() {
+        for e in all_dedup_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn dedup_error_display_has_fix() {
+        for e in all_dedup_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

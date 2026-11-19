@@ -64,7 +64,7 @@ use thiserror::Error;
 /// rejections, or retryable failures — not errors (see `EmbedRun`).
 #[derive(Debug, Error)]
 pub enum EmbedError {
-    #[error("organelle error in {unit}: {detail}")]
+    #[error("organelle error in {unit}: {detail} Fix: re-run the embed run; if the unit keeps failing, check the unit inputs under the run dir")]
     Organelle {
         unit: &'static str,
         /// Debug-formatted at construction: OrganelleError does not
@@ -72,12 +72,25 @@ pub enum EmbedError {
         /// as a #[source].
         detail: String,
     },
-    #[error("provider client failure: {0}")]
+    #[error("provider client failure: {0} Fix: fix the provider error named in the detail (config, key, quota), then re-run the embed run")]
     Provider(String),
-    #[error("duplicate chunk_id in embed input: {0}")]
+    #[error("duplicate chunk_id in embed input: {0} Fix: remove the duplicate chunk_id from the embed input file, or re-run custody/parse to regenerate chunk ids, then re-run")]
     DuplicateChunkId(String),
-    #[error("json error: {0}")]
+    #[error("json error: {0} Fix: fix the malformed JSON in the embed input/output file, then re-run")]
     Json(String),
+}
+
+impl EmbedError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            EmbedError::Organelle { .. } => "re-run the embed run; if the unit keeps failing, check the unit inputs under the run dir",
+            EmbedError::Provider(_) => "fix the provider error named in the detail (config, key, quota), then re-run the embed run",
+            EmbedError::DuplicateChunkId(_) => "remove the duplicate chunk_id from the embed input file, or re-run custody/parse to regenerate chunk ids, then re-run",
+            EmbedError::Json(_) => "fix the malformed JSON in the embed input/output file, then re-run",
+        })
+    }
 }
 
 fn org_err(unit: &'static str, e: OrganelleError) -> EmbedError {
@@ -1027,5 +1040,35 @@ mod tests {
         bad.dimensions = 3;
         let err = check_embedding_shape(&bad).unwrap_err();
         assert!(err.contains("dimensions 3 != vector length 2"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_embed_errors() -> Vec<EmbedError> {
+        vec![
+            EmbedError::Organelle { unit: "u1", detail: "boom".to_string() },
+            EmbedError::Provider("provider down".to_string()),
+            EmbedError::DuplicateChunkId("chunk-1".to_string()),
+            EmbedError::Json("bad json".to_string()),
+        ]
+    }
+
+    #[test]
+    fn embed_error_suggestion_present() {
+        for e in all_embed_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn embed_error_display_has_fix() {
+        for e in all_embed_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

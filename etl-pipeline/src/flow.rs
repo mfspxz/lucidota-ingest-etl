@@ -56,14 +56,38 @@ pub enum PipelineError {
     Guard(#[from] GuardError),
     #[error("db failed: {0}")]
     Db(#[from] etl_stage::DbError),
-    #[error("host call failed ({op}): {detail}")]
+    #[error("host call failed ({op}): {detail} Fix: check the host call inputs in the run dir, then re-run the pipeline")]
     HostCall { op: &'static str, detail: String },
-    #[error("io error: {0}")]
+    #[error("io error: {0} Fix: check the file path exists and is readable, then re-run the pipeline")]
     Io(String),
-    #[error("injected crash after stage {0} (G1.4 hook)")]
+    #[error("injected crash after stage {0} (G1.4 hook) Fix: clear the fail_after_stage injection (set fail_after_stage to None) and re-run")]
     InjectedCrash(String),
-    #[error("pipeline accounting mismatch: {0}")]
+    #[error("pipeline accounting mismatch: {0} Fix: re-run the pipeline; if the mismatch persists, compare the stage receipts in the run dir")]
     AccountingMismatch(String),
+}
+
+impl PipelineError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one. The stage-wrapper variants (Custody/Parse/Extract/Embed/
+    /// Stage/Guard/Db) delegate to the inner error's suggestion — the
+    /// inner Display already carries its own `Fix: ...`, so no second
+    /// Fix line is appended for those. All other variants append the
+    /// same text to Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            PipelineError::HostCall { .. } => "check the host call inputs in the run dir, then re-run the pipeline",
+            PipelineError::Io(_) => "check the file path exists and is readable, then re-run the pipeline",
+            PipelineError::InjectedCrash(_) => "clear the fail_after_stage injection (set fail_after_stage to None) and re-run",
+            PipelineError::AccountingMismatch(_) => "re-run the pipeline; if the mismatch persists, compare the stage receipts in the run dir",
+            PipelineError::Custody(e) => return e.suggestion(),
+            PipelineError::Parse(e) => return e.suggestion(),
+            PipelineError::Extract(e) => return e.suggestion(),
+            PipelineError::Embed(e) => return e.suggestion(),
+            PipelineError::Stage(e) => return e.suggestion(),
+            PipelineError::Guard(e) => return e.suggestion(),
+            PipelineError::Db(e) => return e.suggestion(),
+        })
+    }
 }
 
 /// Configuration for one pipeline run. All paths absolute; the run
@@ -779,5 +803,42 @@ mod tests {
         );
         drop(_guard);
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_pipeline_errors() -> Vec<PipelineError> {
+        vec![
+            PipelineError::Custody(CustodyError::Io("io boom".to_string())),
+            PipelineError::Parse(ParseError::Json("json boom".to_string())),
+            PipelineError::Extract(ExtractError::Json("json boom".to_string())),
+            PipelineError::Embed(EmbedError::Json("json boom".to_string())),
+            PipelineError::Stage(StageError::Json("json boom".to_string())),
+            PipelineError::Guard(GuardError::Json("json boom".to_string())),
+            PipelineError::Db(etl_stage::DbError::Io("io boom".to_string())),
+            PipelineError::HostCall { op: "sc.sign", detail: "boom".to_string() },
+            PipelineError::Io("io boom".to_string()),
+            PipelineError::InjectedCrash("parse".to_string()),
+            PipelineError::AccountingMismatch("mismatch".to_string()),
+        ]
+    }
+
+    #[test]
+    fn pipeline_error_suggestion_present() {
+        for e in all_pipeline_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn pipeline_error_display_has_fix() {
+        for e in all_pipeline_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

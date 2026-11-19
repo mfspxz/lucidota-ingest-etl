@@ -75,26 +75,44 @@ pub enum OutModelProvenance {
 /// Errors from the provenance pre-flight check.
 #[derive(Debug, thiserror::Error)]
 pub enum ProvenanceError {
-    #[error("no per-row model and no manifest for {file} — refusing to load")]
+    #[error("no per-row model and no manifest for {file} — refusing to load Fix: add a per-row \"model\" field to the input rows, or pass --manifest <path> to a boundary manifest")]
     NoModelNoManifest { file: String },
-    #[error("out file read failed for {file}: {source}")]
+    #[error("out file read failed for {file}: {source} Fix: check the out file exists and is readable, then re-run the loader")]
     OutRead {
         file: String,
         #[source]
         source: std::io::Error,
     },
-    #[error("model file mismatch for {file}: sidecar says {file_model}, rows say {rows_model} — refusing to load")]
+    #[error("model file mismatch for {file}: sidecar says {file_model}, rows say {rows_model} — refusing to load Fix: fix the sidecar model file (embed6_fb_model<N>.json) to match the rows, or delete it and re-run")]
     ModelFileMismatch {
         file: String,
         file_model: String,
         rows_model: String,
     },
-    #[error("model files disagree: {0}")]
+    #[error("model files disagree: {0} Fix: delete the disagreeing model files (embed6_fb_*_model<N>.json) and re-run the embed step to regenerate them")]
     ModelFileCorruption(String),
-    #[error("io error: {0}")]
+    #[error("io error: {0} Fix: check the file path exists and is readable, then re-run the loader")]
     Io(String),
     #[error("bounded read: {0}")]
     BoundedRead(#[from] BoundedReadError),
+}
+
+impl ProvenanceError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one. `BoundedRead` delegates to the inner
+    /// [`BoundedReadError::suggestion`] — its Display already carries
+    /// the inner `Fix: ...`, so no second Fix line is appended here.
+    /// All other variants append the same text to Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            ProvenanceError::NoModelNoManifest { .. } => "add a per-row \"model\" field to the input rows, or pass --manifest <path> to a boundary manifest",
+            ProvenanceError::OutRead { .. } => "check the out file exists and is readable, then re-run the loader",
+            ProvenanceError::ModelFileMismatch { .. } => "fix the sidecar model file (embed6_fb_model<N>.json) to match the rows, or delete it and re-run",
+            ProvenanceError::ModelFileCorruption(_) => "delete the disagreeing model files (embed6_fb_*_model<N>.json) and re-run the embed step to regenerate them",
+            ProvenanceError::Io(_) => "check the file path exists and is readable, then re-run the loader",
+            ProvenanceError::BoundedRead(e) => return e.suggestion(),
+        })
+    }
 }
 
 impl From<ProvenanceError> for crate::config::LoadError {
@@ -356,16 +374,33 @@ pub enum ModelFileVerdict {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ModelFileError {
-    #[error("IO error: {0}")]
+    #[error("IO error: {0} Fix: check the model file path exists and is readable, then re-run")]
     Io(#[from] std::io::Error),
-    #[error("JSON error: {0}")]
+    #[error("JSON error: {0} Fix: fix the JSON in the model file (embed6_fb_model<N>.json), or delete it and re-run the embed step")]
     Json(#[from] serde_json::Error),
-    #[error("Corruption: multiple model files disagree {0}")]
+    #[error("Corruption: multiple model files disagree {0} Fix: delete the disagreeing model files and re-run the embed step to regenerate them")]
     Corruption(String),
-    #[error("Invalid model: {0} not in provider table")]
+    #[error("Invalid model: {0} not in provider table Fix: set the model file's model to one in the provider table (e.g. nvidia/nemotron-3.5-embed-1b)")]
     InvalidModel(String),
     #[error("bounded read: {0}")]
     BoundedRead(#[from] BoundedReadError),
+}
+
+impl ModelFileError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one. `BoundedRead` delegates to the inner
+    /// [`BoundedReadError::suggestion`] — its Display already carries
+    /// the inner `Fix: ...`, so no second Fix line is appended here.
+    /// All other variants append the same text to Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            ModelFileError::Io(_) => "check the model file path exists and is readable, then re-run",
+            ModelFileError::Json(_) => "fix the JSON in the model file (embed6_fb_model<N>.json), or delete it and re-run the embed step",
+            ModelFileError::Corruption(_) => "delete the disagreeing model files and re-run the embed step to regenerate them",
+            ModelFileError::InvalidModel(_) => "set the model file's model to one in the provider table (e.g. nvidia/nemotron-3.5-embed-1b)",
+            ModelFileError::BoundedRead(e) => return e.suggestion(),
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -783,5 +818,77 @@ mod tests {
         // The factory's wrong string fails.
         assert!(ModelFileTolerance::validate_model_exists("cohere-embed-english-v3.0").is_err());
         assert!(ModelFileTolerance::validate_model_exists("unknown-model-123").is_err());
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_provenance_errors() -> Vec<ProvenanceError> {
+        vec![
+            ProvenanceError::NoModelNoManifest { file: "f.jsonl".to_string() },
+            ProvenanceError::OutRead {
+                file: "f.jsonl".to_string(),
+                source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+            },
+            ProvenanceError::ModelFileMismatch {
+                file: "f.jsonl".to_string(),
+                file_model: "a".to_string(),
+                rows_model: "b".to_string(),
+            },
+            ProvenanceError::ModelFileCorruption("a vs b".to_string()),
+            ProvenanceError::Io("io boom".to_string()),
+            ProvenanceError::BoundedRead(BoundedReadError::TooLarge {
+                what: "f.jsonl".to_string(),
+                limit: 1,
+            }),
+        ]
+    }
+
+    fn all_model_file_errors() -> Vec<ModelFileError> {
+        let json_err = serde_json::from_str::<serde_json::Value>("{bad").unwrap_err();
+        vec![
+            ModelFileError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")),
+            ModelFileError::Json(json_err),
+            ModelFileError::Corruption("a vs b".to_string()),
+            ModelFileError::InvalidModel("nope-model".to_string()),
+            ModelFileError::BoundedRead(BoundedReadError::TooLarge {
+                what: "model.json".to_string(),
+                limit: 1,
+            }),
+        ]
+    }
+
+    #[test]
+    fn provenance_error_suggestion_present() {
+        for e in all_provenance_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn provenance_error_display_has_fix() {
+        for e in all_provenance_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
+    }
+
+    #[test]
+    fn model_file_error_suggestion_present() {
+        for e in all_model_file_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn model_file_error_display_has_fix() {
+        for e in all_model_file_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }

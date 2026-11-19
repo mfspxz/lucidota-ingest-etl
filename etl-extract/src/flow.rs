@@ -64,7 +64,7 @@ use thiserror::Error;
 /// errors (see `QuarantineRecord`).
 #[derive(Debug, Error)]
 pub enum ExtractError {
-    #[error("organelle error in {unit}: {detail}")]
+    #[error("organelle error in {unit}: {detail} Fix: re-run the extract; if the unit keeps failing, check the unit inputs under the run dir")]
     Organelle {
         unit: &'static str,
         /// Debug-formatted at construction: OrganelleError does not
@@ -72,10 +72,22 @@ pub enum ExtractError {
         /// as a #[source].
         detail: String,
     },
-    #[error("malformed unit output ({unit}): {detail}")]
+    #[error("malformed unit output ({unit}): {detail} Fix: re-run the extract; if the unit keeps emitting malformed output, check the unit inputs under the run dir")]
     MalformedOutput { unit: &'static str, detail: String },
-    #[error("json error: {0}")]
+    #[error("json error: {0} Fix: fix the malformed JSON in the extract input file, then re-run the extract")]
     Json(String),
+}
+
+impl ExtractError {
+    /// Concrete next action for the user (B3). Every variant carries
+    /// one; the same text is appended to the Display as `Fix: ...`.
+    pub fn suggestion(&self) -> Option<&'static str> {
+        Some(match self {
+            ExtractError::Organelle { .. } => "re-run the extract; if the unit keeps failing, check the unit inputs under the run dir",
+            ExtractError::MalformedOutput { .. } => "re-run the extract; if the unit keeps emitting malformed output, check the unit inputs under the run dir",
+            ExtractError::Json(_) => "fix the malformed JSON in the extract input file, then re-run the extract",
+        })
+    }
 }
 
 fn org_err(unit: &'static str, e: OrganelleError) -> ExtractError {
@@ -1038,5 +1050,34 @@ mod tests {
         let back: Extraction = serde_json::from_value(out).unwrap();
         assert_eq!(back, extraction);
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn all_extract_errors() -> Vec<ExtractError> {
+        vec![
+            ExtractError::Organelle { unit: "u1", detail: "boom".to_string() },
+            ExtractError::MalformedOutput { unit: "u1", detail: "boom".to_string() },
+            ExtractError::Json("json boom".to_string()),
+        ]
+    }
+
+    #[test]
+    fn extract_error_suggestion_present() {
+        for e in all_extract_errors() {
+            assert!(e.suggestion().is_some_and(|s| !s.is_empty()), "{e:?} has no suggestion");
+        }
+    }
+
+    #[test]
+    fn extract_error_display_has_fix() {
+        for e in all_extract_errors() {
+            let shown = e.to_string();
+            assert!(shown.contains("Fix: "), "{shown}");
+            assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
+        }
     }
 }
