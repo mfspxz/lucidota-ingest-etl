@@ -39,7 +39,10 @@ pub use fb_provider::{
     classify_subprocess_failure, FallbackProviderConfig, FallbackProviderKind,
     FbEmbedProvider, FbEmbedProviderOrganelle, RunScopedCheckpointState, SkipEntry,
 };
-pub use flow::{run_embed, EmbedConfig, EmbedError, EmbedOutcome, EmbedRun, FailedChunk};
+pub use flow::{
+    run_embed, validate_embed_request, BoundaryViolation, EmbedConfig, EmbedError,
+    EmbedOutcome, EmbedRun, FailedChunk,
+};
 pub use mappers::QuarantineRecord;
 pub use provider::{
     BatchOutcome, EmbedProvider, EmbedRequest, EmbedResponse, FakeProvider,

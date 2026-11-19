@@ -28,6 +28,11 @@
 //! * u3 budget rejection — typed `budget_exceeded` record via u5.
 //! * u3/u6 chunk validation failure — per-chunk quarantine.
 //! * u7 quality `Quarantined` batch — per-chunk quarantine.
+//! * C7 output gate (`validate_parsed_doc` / `validate_parse_chunk`):
+//!   a doc or chunk that fails the parse-output boundary shape check
+//!   (empty required string, oversize text, over-deep or oversize
+//!   metadata, invalid byte range) quarantines with a typed reason
+//!   naming the `parse-output` boundary — never passed downstream.
 //!
 //! u6 phase 4 (WO-055 golden tests) is NOT called by this flow: it
 //! errors for any source outside its two-case corpus. It is exercised
@@ -42,10 +47,13 @@ use crate::mappers::{
     CrossChunkContextReport, ParserErrorKind, ParserErrorRecord,
 };
 use crate::receipt::{ParseReceipt, StageReceipt};
-use organelle_contracts::limits::MAX_DOC_BYTES;
+use organelle_contracts::limits::{
+    check_value_depth, JsonLimitError, MAX_DOC_BYTES, MAX_JSON_BYTES,
+};
 use organelle_contracts::{Batch, Chunk, ParsedDoc, SourceDoc, Stage};
 use organelle_host::{CallContext, Host, OrganelleError};
 use serde_json::Value;
+use std::fmt;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -131,6 +139,162 @@ impl ParseRun {
             self.chunks_total as usize == accepted + self.quarantined_chunks.len();
         docs_ok && chunks_ok
     }
+}
+
+// ---------------------------------------------------------------------------
+// C7: parse-output boundary validation (BENCHMARK.md §5 steal #6).
+//
+// The parse stage's output boundary is the `ParseOutcome` it hands to
+// extract/embed: one `ParsedDoc` + its accepted `Chunk`s. Every record
+// is validated here, at the boundary, before it leaves the stage:
+// required strings non-empty, sizes within the C4 limits
+// (`MAX_DOC_BYTES` for doc text, `MAX_JSON_BYTES` for chunk text and
+// metadata), metadata an object no deeper than `MAX_JSON_DEPTH`,
+// chunk byte ranges inside the doc. A violation quarantines the doc
+// (or the chunk) with the typed reason below — never a panic, never
+// a silent drop, never passed downstream. Missing-field / wrong-type
+// shapes at this typed boundary are impossible by construction: the
+// flow deserializes every unit output with serde, and a missing or
+// mistyped field is already a hard `MalformedOutput` error there.
+// ---------------------------------------------------------------------------
+
+/// A typed reason a record failed the `parse-output` boundary gate.
+/// The Display form always names the boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundaryViolation {
+    /// A required string field is empty.
+    EmptyString { field: &'static str },
+    /// A field's bytes exceed a C4 limit.
+    Oversize { field: &'static str, bytes: usize, max: usize },
+    /// A JSON value nests deeper than `MAX_JSON_DEPTH`.
+    TooDeep { field: &'static str, depth: usize, max: usize },
+    /// A JSON value has the wrong type.
+    WrongType { field: &'static str, expected: &'static str },
+    /// A numeric range is invalid (start > end, end past the doc, zero
+    /// chunk size).
+    InvalidRange { field: &'static str, detail: String },
+}
+
+impl fmt::Display for BoundaryViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BoundaryViolation::EmptyString { field } => {
+                write!(f, "parse-output: field `{field}` is empty")
+            }
+            BoundaryViolation::Oversize { field, bytes, max } => {
+                write!(
+                    f,
+                    "parse-output: field `{field}` is {bytes} bytes, exceeds limit of {max}"
+                )
+            }
+            BoundaryViolation::TooDeep { field, depth, max } => {
+                write!(
+                    f,
+                    "parse-output: field `{field}` nests {depth} deep, exceeds limit of {max}"
+                )
+            }
+            BoundaryViolation::WrongType { field, expected } => {
+                write!(
+                    f,
+                    "parse-output: field `{field}` has the wrong JSON type (expected {expected})"
+                )
+            }
+            BoundaryViolation::InvalidRange { field, detail } => {
+                write!(f, "parse-output: field `{field}` has an invalid range: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BoundaryViolation {}
+
+/// Validate a `ParsedDoc` at the parse-output boundary: required
+/// strings non-empty, text within `MAX_DOC_BYTES`, metadata an object
+/// within `MAX_JSON_BYTES` and `MAX_JSON_DEPTH`. Pure and unit-testable.
+pub fn validate_parsed_doc(doc: &ParsedDoc) -> Result<(), BoundaryViolation> {
+    if doc.source_id.is_empty() {
+        return Err(BoundaryViolation::EmptyString { field: "source_id" });
+    }
+    if doc.format.is_empty() {
+        return Err(BoundaryViolation::EmptyString { field: "format" });
+    }
+    if doc.parser_id.is_empty() {
+        return Err(BoundaryViolation::EmptyString { field: "parser_id" });
+    }
+    if doc.text.is_empty() {
+        return Err(BoundaryViolation::EmptyString { field: "text" });
+    }
+    if doc.text.len() > MAX_DOC_BYTES {
+        return Err(BoundaryViolation::Oversize {
+            field: "text",
+            bytes: doc.text.len(),
+            max: MAX_DOC_BYTES,
+        });
+    }
+    if !doc.metadata.is_object() {
+        return Err(BoundaryViolation::WrongType {
+            field: "metadata",
+            expected: "object",
+        });
+    }
+    if let Err(JsonLimitError::TooDeep { depth, max }) = check_value_depth(&doc.metadata) {
+        return Err(BoundaryViolation::TooDeep { field: "metadata", depth, max });
+    }
+    let meta_bytes = serde_json::to_string(&doc.metadata).map(|s| s.len()).unwrap_or(0);
+    if meta_bytes > MAX_JSON_BYTES {
+        return Err(BoundaryViolation::Oversize {
+            field: "metadata",
+            bytes: meta_bytes,
+            max: MAX_JSON_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Validate a `Chunk` at the parse-output boundary: required strings
+/// non-empty, text within `MAX_JSON_BYTES`, chunk size positive, byte
+/// range ordered and inside the parsed doc (`doc_text_len` bytes).
+/// Pure and unit-testable.
+pub fn validate_parse_chunk(
+    chunk: &Chunk,
+    doc_text_len: usize,
+) -> Result<(), BoundaryViolation> {
+    if chunk.chunk_id.is_empty() {
+        return Err(BoundaryViolation::EmptyString { field: "chunk_id" });
+    }
+    if chunk.source_id.is_empty() {
+        return Err(BoundaryViolation::EmptyString { field: "source_id" });
+    }
+    if chunk.text.is_empty() {
+        return Err(BoundaryViolation::EmptyString { field: "text" });
+    }
+    if chunk.text.len() > MAX_JSON_BYTES {
+        return Err(BoundaryViolation::Oversize {
+            field: "text",
+            bytes: chunk.text.len(),
+            max: MAX_JSON_BYTES,
+        });
+    }
+    if chunk.chunk_size == 0 {
+        return Err(BoundaryViolation::InvalidRange {
+            field: "chunk_size",
+            detail: "must be > 0".to_string(),
+        });
+    }
+    let (start, end) = chunk.byte_range;
+    if start > end {
+        return Err(BoundaryViolation::InvalidRange {
+            field: "byte_range",
+            detail: format!("start {start} > end {end}"),
+        });
+    }
+    if end > doc_text_len {
+        return Err(BoundaryViolation::InvalidRange {
+            field: "byte_range",
+            detail: format!("end {end} > doc text length {doc_text_len}"),
+        });
+    }
+    Ok(())
 }
 
 /// Run the full parse flow over already-custodied source docs.
@@ -438,6 +602,17 @@ fn parse_one_doc(
         ParseError::MalformedOutput { unit: "u5-taxonomy", detail: e.to_string() }
     })?;
 
+    // C7 output gate: a doc that fails the boundary shape check
+    // quarantines here, with the typed reason — it never reaches
+    // chunking or any downstream stage.
+    if let Err(v) = validate_parsed_doc(&parsed) {
+        return Ok(ParseOne::QuarantinedDoc(QuarantineRecord {
+            uri: doc.uri.clone(),
+            reason: v.to_string(),
+            taxonomy: None,
+        }));
+    }
+
     // Phase 5: chunk the normalized doc.
     let fanout = call_unit_many(
         &a5.chunking,
@@ -456,12 +631,25 @@ fn parse_one_doc(
     let mut reports = Vec::new();
     let mut batches = Vec::new();
     let mut chunk_quarantines = Vec::new();
+    let doc_text_len = parsed.text.len();
     for chunk in chunks {
         match process_one_chunk(host, a5, ctx, doc, chunk) {
             Ok(ChunkOne::Accepted { chunk, report, batch }) => {
-                accepted.push(chunk);
-                reports.push(report);
-                batches.push(batch);
+                // C7 output gate per chunk: an accepted chunk that
+                // fails the boundary shape check quarantines instead
+                // of leaving the stage (its report/batch drop with it).
+                match validate_parse_chunk(&chunk, doc_text_len) {
+                    Ok(()) => {
+                        accepted.push(chunk);
+                        reports.push(report);
+                        batches.push(batch);
+                    }
+                    Err(v) => chunk_quarantines.push(QuarantineRecord {
+                        uri: doc.uri.clone(),
+                        reason: v.to_string(),
+                        taxonomy: None,
+                    }),
+                }
             }
             Ok(ChunkOne::Quarantined(record)) => chunk_quarantines.push(record),
             Err(e) => return Err(e),
@@ -975,5 +1163,153 @@ mod tests {
         let batch: Batch = serde_json::from_value(out).unwrap();
         assert_eq!(batch.stage, Stage::Quarantined);
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    // C7 output-gate tests: the validators are pure, so every invalid
+    // shape is asserted directly against them (an invalid doc/chunk
+    // can only arise from unit misbehavior, which the flow cannot
+    // inject — the gate wiring itself is exercised by the e2e tests
+    // above, which still pass with the gates live).
+
+    fn valid_doc() -> ParsedDoc {
+        ParsedDoc {
+            source_id: "s1".into(),
+            format: "markdown".into(),
+            text: "# Hello\nSome text here.".into(),
+            metadata: serde_json::json!({"uri": "file:///x.md"}),
+            parser_id: "md/1.0".into(),
+        }
+    }
+
+    fn valid_chunk() -> Chunk {
+        Chunk {
+            chunk_id: "c1".into(),
+            source_id: "s1".into(),
+            text: "# Hello".into(),
+            byte_range: (0, 7),
+            chunk_size: 2000,
+        }
+    }
+
+    #[test]
+    fn c7_valid_doc_and_chunk_pass_unchanged() {
+        assert!(validate_parsed_doc(&valid_doc()).is_ok());
+        assert!(validate_parse_chunk(&valid_chunk(), 24).is_ok());
+    }
+
+    #[test]
+    fn c7_empty_required_strings_rejected() {
+        for (field, doc) in [
+            ("source_id", ParsedDoc { source_id: String::new(), ..valid_doc() }),
+            ("format", ParsedDoc { format: String::new(), ..valid_doc() }),
+            ("parser_id", ParsedDoc { parser_id: String::new(), ..valid_doc() }),
+            ("text", ParsedDoc { text: String::new(), ..valid_doc() }),
+        ] {
+            let err = validate_parsed_doc(&doc).unwrap_err();
+            assert_eq!(err, BoundaryViolation::EmptyString { field });
+            assert!(err.to_string().starts_with("parse-output:"), "{err}");
+        }
+        for (field, chunk) in [
+            ("chunk_id", Chunk { chunk_id: String::new(), ..valid_chunk() }),
+            ("source_id", Chunk { source_id: String::new(), ..valid_chunk() }),
+            ("text", Chunk { text: String::new(), ..valid_chunk() }),
+        ] {
+            let err = validate_parse_chunk(&chunk, 24).unwrap_err();
+            assert_eq!(err, BoundaryViolation::EmptyString { field });
+            assert!(err.to_string().starts_with("parse-output:"), "{err}");
+        }
+    }
+
+    #[test]
+    fn c7_oversize_text_rejected() {
+        let big_doc = ParsedDoc {
+            text: "x".repeat(MAX_DOC_BYTES + 1),
+            ..valid_doc()
+        };
+        let err = validate_parsed_doc(&big_doc).unwrap_err();
+        assert_eq!(
+            err,
+            BoundaryViolation::Oversize {
+                field: "text",
+                bytes: MAX_DOC_BYTES + 1,
+                max: MAX_DOC_BYTES
+            }
+        );
+        assert!(err.to_string().contains("parse-output"), "{err}");
+        let big_chunk = Chunk {
+            text: "x".repeat(MAX_JSON_BYTES + 1),
+            byte_range: (0, 7),
+            ..valid_chunk()
+        };
+        let err = validate_parse_chunk(&big_chunk, MAX_JSON_BYTES + 1).unwrap_err();
+        assert!(matches!(
+            err,
+            BoundaryViolation::Oversize { field: "text", max: MAX_JSON_BYTES, .. }
+        ));
+        assert!(err.to_string().contains("parse-output"), "{err}");
+    }
+
+    #[test]
+    fn c7_metadata_wrong_type_too_deep_and_oversize_rejected() {
+        // Wrong type: metadata must be an object.
+        let array_meta = ParsedDoc {
+            metadata: serde_json::json!([1, 2, 3]),
+            ..valid_doc()
+        };
+        let err = validate_parsed_doc(&array_meta).unwrap_err();
+        assert_eq!(
+            err,
+            BoundaryViolation::WrongType { field: "metadata", expected: "object" }
+        );
+        assert!(err.to_string().contains("parse-output"), "{err}");
+        // Too deep: 65 nested arrays (past MAX_JSON_DEPTH = 64).
+        let deep: Value =
+            serde_json::from_str(&format!("{}{}{}", "[".repeat(65), "1", "]".repeat(65)))
+                .unwrap();
+        let deep_meta = ParsedDoc {
+            metadata: serde_json::json!({"nested": deep}),
+            ..valid_doc()
+        };
+        let err = validate_parsed_doc(&deep_meta).unwrap_err();
+        assert!(matches!(
+            err,
+            BoundaryViolation::TooDeep { field: "metadata", depth: 66, max: 64 }
+        ));
+        assert!(err.to_string().contains("parse-output"), "{err}");
+        // Oversize: metadata serializes past MAX_JSON_BYTES.
+        let fat_meta = ParsedDoc {
+            metadata: serde_json::json!({"blob": "x".repeat(MAX_JSON_BYTES)}),
+            ..valid_doc()
+        };
+        let err = validate_parsed_doc(&fat_meta).unwrap_err();
+        assert!(matches!(
+            err,
+            BoundaryViolation::Oversize { field: "metadata", max: MAX_JSON_BYTES, .. }
+        ));
+        assert!(err.to_string().contains("parse-output"), "{err}");
+    }
+
+    #[test]
+    fn c7_invalid_chunk_ranges_rejected() {
+        let zero_size = Chunk { chunk_size: 0, ..valid_chunk() };
+        let err = validate_parse_chunk(&zero_size, 24).unwrap_err();
+        assert!(matches!(
+            err,
+            BoundaryViolation::InvalidRange { field: "chunk_size", .. }
+        ));
+        assert!(err.to_string().contains("parse-output"), "{err}");
+        let reversed = Chunk { byte_range: (7, 0), ..valid_chunk() };
+        let err = validate_parse_chunk(&reversed, 24).unwrap_err();
+        assert!(matches!(
+            err,
+            BoundaryViolation::InvalidRange { field: "byte_range", .. }
+        ));
+        let past_end = Chunk { byte_range: (0, 25), ..valid_chunk() };
+        let err = validate_parse_chunk(&past_end, 24).unwrap_err();
+        assert!(matches!(
+            err,
+            BoundaryViolation::InvalidRange { field: "byte_range", .. }
+        ));
+        assert!(err.to_string().contains("end 25 > doc text length 24"), "{err}");
     }
 }

@@ -5,6 +5,15 @@
 //! filter (G1.3), guard evidence assembly, crash injection (G1.4),
 //! and organelle registration (register-if-absent).
 //!
+//! C7 stage-transition validation: the driver re-validates every
+//! record at each handoff it performs — custody→parse (`SourceDoc`),
+//! parse→extract and parse→embed (`Chunk`), embed→stage (`StageItem`).
+//! The stages already validate their own outputs, so a transition
+//! failure means a stage lied about its output: the run aborts with
+//! `PipelineError::BoundaryViolation` naming the transition (the
+//! pipeline has no per-item quarantine bucket — the hard error IS its
+//! existing fail-closed channel, same as `AccountingMismatch`).
+//!
 //! The driver never touches the canonical DB: the stage's `StageDb`
 //! refuses it (fail-closed guard, tested in etl-stage), and the
 //! driver only ever opens `config.db_path` (the caller's working-DB
@@ -24,10 +33,12 @@ use etl_stage::{
     run_stage, StageConfig, StageError, StageItem, StageRun,
 };
 use organelle_contracts::{Batch, Chunk, Stage as ContractStage};
+use organelle_contracts::limits::MAX_JSON_BYTES;
 use organelle_host::{CallContext, Host};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
@@ -64,6 +75,13 @@ pub enum PipelineError {
     InjectedCrash(String),
     #[error("pipeline accounting mismatch: {0}")]
     AccountingMismatch(String),
+    /// C7: a record failed validation at a stage transition. The
+    /// pipeline has no per-item quarantine bucket, so a transition
+    /// failure aborts the run — a stage that emits an invalid record
+    /// is a bug, and the run must fail loudly, never pass the record
+    /// downstream.
+    #[error("boundary validation failed at {boundary}: {reason}")]
+    BoundaryViolation { boundary: &'static str, reason: String },
 }
 
 /// Configuration for one pipeline run. All paths absolute; the run
@@ -141,6 +159,193 @@ impl PipelineRun {
     }
 }
 
+// ---------------------------------------------------------------------------
+// C7: stage-transition validation (BENCHMARK.md §5 steal #6).
+//
+// One `validate_*` gate per handoff the driver performs, each naming
+// its transition. All pure and unit-testable; all share the C4 limits
+// (chunk text within `MAX_JSON_BYTES`). Missing-field / wrong-type
+// shapes are impossible at these typed boundaries by construction
+// (serde enforces them where JSON is deserialized); the gates cover
+// empty required strings, oversize text, and invalid ranges/shapes.
+// ---------------------------------------------------------------------------
+
+/// A typed reason a record failed a stage-transition gate. The Display
+/// form always names the transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundaryViolation {
+    /// A required string field is empty.
+    EmptyString { boundary: &'static str, field: &'static str },
+    /// A field's bytes exceed a C4 limit.
+    Oversize { boundary: &'static str, field: &'static str, bytes: usize, max: usize },
+    /// A numeric range or shape is invalid (start > end, zero chunk
+    /// size, dimension mismatch, empty or non-finite vector).
+    InvalidRange { boundary: &'static str, field: &'static str, detail: String },
+}
+
+impl BoundaryViolation {
+    /// The transition this violation was raised at.
+    pub fn boundary(&self) -> &'static str {
+        match self {
+            BoundaryViolation::EmptyString { boundary, .. }
+            | BoundaryViolation::Oversize { boundary, .. }
+            | BoundaryViolation::InvalidRange { boundary, .. } => boundary,
+        }
+    }
+}
+
+impl fmt::Display for BoundaryViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BoundaryViolation::EmptyString { boundary, field } => {
+                write!(f, "{boundary}: field `{field}` is empty")
+            }
+            BoundaryViolation::Oversize { boundary, field, bytes, max } => {
+                write!(
+                    f,
+                    "{boundary}: field `{field}` is {bytes} bytes, exceeds limit of {max}"
+                )
+            }
+            BoundaryViolation::InvalidRange { boundary, field, detail } => {
+                write!(f, "{boundary}: field `{field}` has an invalid range: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BoundaryViolation {}
+
+impl From<BoundaryViolation> for PipelineError {
+    fn from(v: BoundaryViolation) -> Self {
+        PipelineError::BoundaryViolation { boundary: v.boundary(), reason: v.to_string() }
+    }
+}
+
+/// Validate a custody `SourceDoc` at the custody→parse transition:
+/// every identity field non-empty. Pure and unit-testable.
+pub fn validate_source_doc_for_parse(
+    doc: &organelle_contracts::SourceDoc,
+) -> Result<(), BoundaryViolation> {
+    const B: &'static str = "pipeline:custody-parse";
+    if doc.source_id.is_empty() {
+        return Err(BoundaryViolation::EmptyString { boundary: B, field: "source_id" });
+    }
+    if doc.uri.is_empty() {
+        return Err(BoundaryViolation::EmptyString { boundary: B, field: "uri" });
+    }
+    if doc.content_hash.is_empty() {
+        return Err(BoundaryViolation::EmptyString { boundary: B, field: "content_hash" });
+    }
+    if doc.landed_path.is_empty() {
+        return Err(BoundaryViolation::EmptyString { boundary: B, field: "landed_path" });
+    }
+    Ok(())
+}
+
+/// Shared chunk-shape check for the two parse-output transitions.
+/// The caller supplies the transition name, so the reason names the
+/// exact handoff that rejected the chunk.
+fn validate_chunk_shape(
+    chunk: &Chunk,
+    boundary: &'static str,
+) -> Result<(), BoundaryViolation> {
+    if chunk.chunk_id.is_empty() {
+        return Err(BoundaryViolation::EmptyString { boundary, field: "chunk_id" });
+    }
+    if chunk.source_id.is_empty() {
+        return Err(BoundaryViolation::EmptyString { boundary, field: "source_id" });
+    }
+    if chunk.text.is_empty() {
+        return Err(BoundaryViolation::EmptyString { boundary, field: "text" });
+    }
+    if chunk.text.len() > MAX_JSON_BYTES {
+        return Err(BoundaryViolation::Oversize {
+            boundary,
+            field: "text",
+            bytes: chunk.text.len(),
+            max: MAX_JSON_BYTES,
+        });
+    }
+    if chunk.chunk_size == 0 {
+        return Err(BoundaryViolation::InvalidRange {
+            boundary,
+            field: "chunk_size",
+            detail: "must be > 0".to_string(),
+        });
+    }
+    let (start, end) = chunk.byte_range;
+    if start > end {
+        return Err(BoundaryViolation::InvalidRange {
+            boundary,
+            field: "byte_range",
+            detail: format!("start {start} > end {end}"),
+        });
+    }
+    Ok(())
+}
+
+/// Validate a parse `Chunk` at the parse→extract transition.
+/// Pure and unit-testable.
+pub fn validate_chunk_for_extract(chunk: &Chunk) -> Result<(), BoundaryViolation> {
+    validate_chunk_shape(chunk, "pipeline:parse-extract")
+}
+
+/// Validate a parse `Chunk` at the parse→embed transition.
+/// Pure and unit-testable.
+pub fn validate_chunk_for_embed(chunk: &Chunk) -> Result<(), BoundaryViolation> {
+    validate_chunk_shape(chunk, "pipeline:parse-embed")
+}
+
+/// Validate a `StageItem` at the embed→stage transition: the embedding
+/// must be well-formed (non-empty ids, declared dimensions equal to
+/// the vector length, non-empty finite vector) and the item's text,
+/// source id, and source hash non-empty. Pure and unit-testable.
+pub fn validate_stage_item_for_stage(item: &StageItem) -> Result<(), BoundaryViolation> {
+    const B: &'static str = "pipeline:embed-stage";
+    let emb = &item.embedding;
+    if emb.chunk_id.is_empty() {
+        return Err(BoundaryViolation::EmptyString { boundary: B, field: "embedding.chunk_id" });
+    }
+    if emb.vector_id.is_empty() {
+        return Err(BoundaryViolation::EmptyString { boundary: B, field: "embedding.vector_id" });
+    }
+    if emb.vector.is_empty() {
+        return Err(BoundaryViolation::InvalidRange {
+            boundary: B,
+            field: "embedding.vector",
+            detail: "empty vector".to_string(),
+        });
+    }
+    if emb.dimensions != emb.vector.len() {
+        return Err(BoundaryViolation::InvalidRange {
+            boundary: B,
+            field: "embedding.dimensions",
+            detail: format!(
+                "dimensions {} != vector length {}",
+                emb.dimensions,
+                emb.vector.len()
+            ),
+        });
+    }
+    if let Some(i) = emb.vector.iter().position(|v| !v.is_finite()) {
+        return Err(BoundaryViolation::InvalidRange {
+            boundary: B,
+            field: "embedding.vector",
+            detail: format!("non-finite component at index {i}"),
+        });
+    }
+    if item.text.is_empty() {
+        return Err(BoundaryViolation::EmptyString { boundary: B, field: "text" });
+    }
+    if item.source_id.is_empty() {
+        return Err(BoundaryViolation::EmptyString { boundary: B, field: "source_id" });
+    }
+    if item.source_hash.is_empty() {
+        return Err(BoundaryViolation::EmptyString { boundary: B, field: "source_hash" });
+    }
+    Ok(())
+}
+
 /// Register `codon` on the host only if it is not already registered
 /// (double-ingest on one host must not fail on duplicate registration).
 fn ensure_registered(
@@ -190,6 +395,11 @@ pub fn run_pipeline(
     crash_check(config, "custody")?;
     let docs: Vec<organelle_contracts::SourceDoc> =
         custody.outcomes.iter().map(|o| o.doc.clone()).collect();
+    // C7 transition gate: custody→parse. A doc that fails the shape
+    // check aborts the run — custody lied about its output.
+    for d in &docs {
+        validate_source_doc_for_parse(d)?;
+    }
     let doc_by_id: HashMap<&str, &organelle_contracts::SourceDoc> =
         docs.iter().map(|d| (d.source_id.as_str(), d)).collect();
 
@@ -210,6 +420,10 @@ pub fn run_pipeline(
         .iter()
         .flat_map(|o| o.chunks.iter().cloned())
         .collect();
+    // C7 transition gate: parse→extract.
+    for c in &chunks {
+        validate_chunk_for_extract(c)?;
+    }
     let chunk_by_id: HashMap<&str, &Chunk> =
         chunks.iter().map(|c| (c.chunk_id.as_str(), c)).collect();
 
@@ -232,6 +446,12 @@ pub fn run_pipeline(
     // then nothing is staged and the filter is a no-op.
     let (chunks_to_embed, chunks_skipped_already_staged) =
         filter_already_staged(config, &chunks, &doc_by_id)?;
+    // C7 transition gate: parse→embed (the idempotency filter does not
+    // mutate chunks, but the handoff is validated at its own boundary
+    // regardless — the gate names the transition that rejected it).
+    for c in &chunks_to_embed {
+        validate_chunk_for_embed(c)?;
+    }
 
     // Stage 4: embed (only un-staged chunks reach the provider).
     let embed = run_embed(
@@ -276,6 +496,12 @@ pub fn run_pipeline(
             }
         })
         .collect();
+    // C7 transition gate: embed→stage. An ill-formed item aborts the
+    // run before any DB write — bad data never lands (Checkpoint-halt
+    // behavior at the driver's last handoff).
+    for item in &items {
+        validate_stage_item_for_stage(item)?;
+    }
     let stage = run_stage(
         host,
         &StageConfig {
@@ -779,5 +1005,179 @@ mod tests {
         );
         drop(_guard);
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    // C7 transition-gate tests: the validators are pure, so every
+    // invalid shape is asserted directly against them (an invalid
+    // record can only arise from a stage lying about its output, which
+    // the driver cannot inject — the gate wiring is exercised by the
+    // e2e tests above, which still pass with the gates live).
+
+    fn valid_doc() -> organelle_contracts::SourceDoc {
+        organelle_contracts::SourceDoc {
+            source_id: "s1".into(),
+            uri: "file:///x.md".into(),
+            content_hash: "ab".repeat(32),
+            landed_path: "/cas/x.md".into(),
+            discovered_at: 1_763_000_000,
+        }
+    }
+
+    fn valid_chunk() -> Chunk {
+        Chunk {
+            chunk_id: "c1".into(),
+            source_id: "s1".into(),
+            text: "hello world".into(),
+            byte_range: (0, 11),
+            chunk_size: 2000,
+        }
+    }
+
+    fn valid_item() -> StageItem {
+        StageItem {
+            embedding: organelle_contracts::Embedding {
+                chunk_id: "c1".into(),
+                vector_id: "m/p/passage/float32:abcd".into(),
+                dimensions: 2,
+                vector: vec![0.1, 0.2],
+            },
+            text: "hello world".into(),
+            source_id: "s1".into(),
+            source_hash: "ab".repeat(32),
+        }
+    }
+
+    #[test]
+    fn c7_valid_records_pass_every_transition() {
+        assert!(validate_source_doc_for_parse(&valid_doc()).is_ok());
+        assert!(validate_chunk_for_extract(&valid_chunk()).is_ok());
+        assert!(validate_chunk_for_embed(&valid_chunk()).is_ok());
+        assert!(validate_stage_item_for_stage(&valid_item()).is_ok());
+    }
+
+    #[test]
+    fn c7_empty_source_doc_fields_rejected_at_custody_parse() {
+        for (field, doc) in [
+            (
+                "source_id",
+                organelle_contracts::SourceDoc { source_id: String::new(), ..valid_doc() },
+            ),
+            ("uri", organelle_contracts::SourceDoc { uri: String::new(), ..valid_doc() }),
+            (
+                "content_hash",
+                organelle_contracts::SourceDoc {
+                    content_hash: String::new(),
+                    ..valid_doc()
+                },
+            ),
+            (
+                "landed_path",
+                organelle_contracts::SourceDoc {
+                    landed_path: String::new(),
+                    ..valid_doc()
+                },
+            ),
+        ] {
+            let err = validate_source_doc_for_parse(&doc).unwrap_err();
+            assert_eq!(
+                err,
+                BoundaryViolation::EmptyString { boundary: "pipeline:custody-parse", field }
+            );
+            assert_eq!(err.boundary(), "pipeline:custody-parse");
+            assert!(err.to_string().starts_with("pipeline:custody-parse:"), "{err}");
+            // The violation converts to the pipeline's hard error.
+            let perr = PipelineError::from(err);
+            assert!(
+                matches!(perr, PipelineError::BoundaryViolation { boundary, .. }
+                    if boundary == "pipeline:custody-parse"),
+                "{perr}"
+            );
+        }
+    }
+
+    #[test]
+    fn c7_invalid_chunks_rejected_at_both_parse_transitions() {
+        let cases: Vec<(Chunk, &str)> = vec![
+            (Chunk { chunk_id: String::new(), ..valid_chunk() }, "chunk_id"),
+            (Chunk { source_id: String::new(), ..valid_chunk() }, "source_id"),
+            (Chunk { text: String::new(), ..valid_chunk() }, "text"),
+            (Chunk { chunk_size: 0, ..valid_chunk() }, "chunk_size"),
+            (Chunk { byte_range: (11, 0), ..valid_chunk() }, "byte_range"),
+        ];
+        for (chunk, field) in cases {
+            for (name, gate) in [
+                (
+                    "pipeline:parse-extract",
+                    validate_chunk_for_extract as fn(&Chunk) -> Result<(), BoundaryViolation>,
+                ),
+                ("pipeline:parse-embed", validate_chunk_for_embed as fn(&Chunk) -> Result<(), BoundaryViolation>),
+            ] {
+                let err = gate(&chunk).unwrap_err();
+                assert_eq!(err.boundary(), name);
+                assert!(err.to_string().starts_with(name), "{err}");
+                assert!(err.to_string().contains(field), "{err}");
+            }
+        }
+        // Oversize text at the embed transition.
+        let big = Chunk { text: "x".repeat(MAX_JSON_BYTES + 1), ..valid_chunk() };
+        let err = validate_chunk_for_embed(&big).unwrap_err();
+        assert!(matches!(
+            err,
+            BoundaryViolation::Oversize {
+                boundary: "pipeline:parse-embed",
+                field: "text",
+                max: MAX_JSON_BYTES,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn c7_invalid_stage_items_rejected_at_embed_stage() {
+        let mut bad = valid_item();
+        bad.embedding.chunk_id.clear();
+        let err = validate_stage_item_for_stage(&bad).unwrap_err();
+        assert!(err.to_string().contains("embedding.chunk_id"), "{err}");
+        assert!(err.to_string().starts_with("pipeline:embed-stage:"), "{err}");
+
+        let mut bad = valid_item();
+        bad.embedding.vector_id.clear();
+        assert!(validate_stage_item_for_stage(&bad)
+            .unwrap_err()
+            .to_string()
+            .contains("embedding.vector_id"));
+
+        let mut bad = valid_item();
+        bad.embedding.vector.clear();
+        bad.embedding.dimensions = 0;
+        let err = validate_stage_item_for_stage(&bad).unwrap_err();
+        assert!(err.to_string().contains("empty vector"), "{err}");
+
+        let mut bad = valid_item();
+        bad.embedding.dimensions = 3;
+        let err = validate_stage_item_for_stage(&bad).unwrap_err();
+        assert!(err.to_string().contains("dimensions 3 != vector length 2"), "{err}");
+
+        let mut bad = valid_item();
+        bad.embedding.vector[0] = f32::NAN;
+        let err = validate_stage_item_for_stage(&bad).unwrap_err();
+        assert!(err.to_string().contains("non-finite"), "{err}");
+
+        for (field, mut bad) in [
+            ("text", valid_item()),
+            ("source_id", valid_item()),
+            ("source_hash", valid_item()),
+        ] {
+            match field {
+                "text" => bad.text.clear(),
+                "source_id" => bad.source_id.clear(),
+                _ => bad.source_hash.clear(),
+            }
+            let err = validate_stage_item_for_stage(&bad).unwrap_err();
+            assert_eq!(
+                err,
+                BoundaryViolation::EmptyString { boundary: "pipeline:embed-stage", field }
+            );
+        }
     }
 }
