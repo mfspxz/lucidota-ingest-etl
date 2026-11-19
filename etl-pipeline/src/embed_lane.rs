@@ -58,7 +58,7 @@ use etl_embed::cf_provider::{CfEmbedModel, CfProxyProvider, CfProxyProviderPair}
 use etl_bounded_io::{capped_lines, DEFAULT_MAX_PROVIDER_BYTES};
 use organelle_contracts::Chunk;
 use organelle_host::{CallContext, Host};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
