@@ -10,11 +10,14 @@
 # output_hash, records_in, records_out, checks, started_at, finished_at)
 # or the contract-ref fields (name, version) inside them. The type system
 # has no nested-object shape yet; adding one is a v2 contract change.
+#
+# v1.1.0 (C8 merge): optional `monitors` object — monitored runs seal a
+# five-pillar report (C8); v1.0.0 rejected it as an unknown field.
 apiVersion: odcs/v3.2
 kind: DataContract
 id: chimney.manifest
 name: manifest
-version: 1.0.0
+version: 1.1.0
 description: 'The sealed top-level receipt for one pipeline run: run id, pipeline version, stage receipts, seal time, and the schema contracts the run was audited against.'
 freeze: true
 schema:
@@ -39,4 +42,7 @@ schema:
       logicalType: array
       items: object
       description: Schema contracts enforced during the run, as {name, version} refs (empty when no stage reported one).
-  optional: []
+  optional:
+    - name: monitors
+      logicalType: object
+      description: Five-pillar monitor report (C8), present when the run was monitored; absent (not null) otherwise.

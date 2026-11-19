@@ -2228,7 +2228,7 @@ printf '{"model":"stub","dims":3}\n' > "$3"
             serde_json::from_str(&fs::read_to_string(dir.join("run-params.json")).unwrap())
                 .unwrap();
         assert_eq!(params["contracts"]["chunk"], json!("1.0.0"));
-        assert_eq!(params["contracts"]["manifest"], json!("1.0.0"));
+        assert_eq!(params["contracts"]["manifest"], json!("1.1.0"));
         assert_eq!(params["quarantined_records"], json!(0));
         assert_eq!(params["quarantine_file"], json!("quarantine.jsonl"));
         // quarantine.jsonl exists even when empty: presence proves the

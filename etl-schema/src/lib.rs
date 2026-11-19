@@ -697,12 +697,22 @@ schema:
     fn shipped_manifest_contract_validates_a_real_shaped_record() {
         let c = manifest_contract().expect("manifest contract parses");
         assert_eq!(c.name, "manifest");
-        assert_eq!(c.version, "1.0.0");
+        assert_eq!(c.version, "1.1.0");
         assert!(c
             .validate(&json!({
                 "manifest_id": "m", "run_id": "r", "pipeline_version": "1",
                 "receipts": [], "sealed_at": "2026-11-19T00:00:00Z",
                 "contracts": [{"name": "chunk", "version": "1.0.0"}],
+            }))
+            .is_ok());
+        // A monitored manifest (C8) carries an optional `monitors`
+        // object — v1.1.0 allows it; v1.0.0 rejected it as unknown.
+        assert!(c
+            .validate(&json!({
+                "manifest_id": "m", "run_id": "r", "pipeline_version": "1",
+                "receipts": [], "sealed_at": "2026-11-19T00:00:00Z",
+                "contracts": [],
+                "monitors": {"worst": "ok", "pillars": {}},
             }))
             .is_ok());
         // Pre-contracts manifests (no `contracts` key) do NOT validate
