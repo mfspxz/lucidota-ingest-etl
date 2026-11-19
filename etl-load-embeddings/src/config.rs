@@ -221,7 +221,11 @@ impl From<ConfigError> for LoadError {
 }
 
 /// Loader configuration (FB3-U1 shape + manifest_path + rejected_dir).
+///
+/// Strict parsing (C6): unknown keys ERROR at parse time — a config
+/// typo is a failure, not a silently ignored field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LoadConfig {
     pub db_path: PathBuf,
     pub input_files: Vec<PathBuf>,
@@ -521,6 +525,47 @@ pub fn receipt_key_mixed(pairs: &[(String, String)], sorted_hashes: &[String]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Strict parsing (C6): unknown keys error at parse time, missing
+    // required fields error, and a valid document parses (with
+    // `max_provider_bytes` defaulted when omitted).
+
+    fn valid_load_json() -> serde_json::Value {
+        serde_json::json!({
+            "db_path": "/tmp/x.sqlite",
+            "input_files": ["/tmp/a.jsonl"],
+            "input_text_files": [],
+            "dims": 0,
+            "created_at": "",
+            "batch_size": 500,
+            "rejected_dir": ""
+        })
+    }
+
+    #[test]
+    fn load_config_strict_parse() {
+        let cfg: LoadConfig =
+            serde_json::from_value(valid_load_json()).expect("valid config parses");
+        assert_eq!(cfg.batch_size, 500);
+        assert_eq!(cfg.max_provider_bytes, DEFAULT_MAX_PROVIDER_BYTES);
+        assert!(cfg.model.is_none());
+    }
+
+    #[test]
+    fn load_config_rejects_unknown_key() {
+        let mut v = valid_load_json();
+        v["dbpath"] = serde_json::json!("/tmp/x.sqlite");
+        let err = serde_json::from_value::<LoadConfig>(v).unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "got: {err}");
+    }
+
+    #[test]
+    fn load_config_rejects_missing_field() {
+        let mut v = valid_load_json();
+        v.as_object_mut().unwrap().remove("batch_size");
+        let err = serde_json::from_value::<LoadConfig>(v).unwrap_err();
+        assert!(err.to_string().contains("missing field"), "got: {err}");
+    }
 
     #[test]
     fn provider_table_pinned() {
