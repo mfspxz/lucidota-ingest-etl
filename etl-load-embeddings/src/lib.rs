@@ -20,6 +20,9 @@
 //!   FB8-U2 model-file tolerance.
 //! - [`dedup`]: FB8 cross-model dedup (`plan_rank`, winner selection,
 //!   [`DedupReport`]).
+//! - [`per_row_dims`]: WO-FB9-U1 per-row dims rule (the row's own vector
+//!   length, validated against the provider table; model.json `dims` is
+//!   never an input).
 //! - [`checks`]: FB3-U4 scoped post-load checks (H9).
 //! - [`drain`]: FB3-U5 queue drain (writes the `config` column — the ONE
 //!   intentional DB divergence from the Python loader) + tasks verify.
@@ -32,7 +35,7 @@
 //! - [`arrow_rows`]: the embedding row source (CHIMNEY 10/10 D6) —
 //!   one iterator over the JSONL leg and the Arrow IPC leg
 //!   (`.arrow` / `.arrows` inputs); the load loop, dedup pre-pass,
-//!   `first_row_model`, and the mixed audit all read through it.
+//!   `distinct_row_models`, and the mixed audit all read through it.
 //! - [`state`]: per-source watermarks living IN the destination DB
 //!   (CHIMNEY 10/10 D4) — the `chimney_state` table, incremental
 //!   planning (unchanged files skipped by content hash), the
@@ -67,6 +70,7 @@ pub mod drain;
 pub mod history;
 pub mod load;
 pub mod manifest;
+pub mod per_row_dims;
 pub mod provenance;
 pub mod receipt;
 pub mod state;
@@ -83,6 +87,7 @@ pub use drain::*;
 pub use history::*;
 pub use load::*;
 pub use manifest::*;
+pub use per_row_dims::*;
 pub use provenance::*;
 pub use receipt::*;
 pub use state::*;

@@ -466,6 +466,12 @@ pub struct LoadStats {
     pub orphan: u64,
     pub dupe: u64,
     pub bad_dims: u64,
+    /// WO-FB9-U1: rows whose vector length disagrees with their own
+    /// model's expected dims (or with their own explicit `"dims"` field).
+    /// Distinct from `bad_dims` (malformed / missing vector / missing
+    /// chunk_id). Each is written to the rejected file with the
+    /// (model, expected, actual) triple named; never deduped.
+    pub rejected_dims_mismatch: u64,
     pub already_present: u64,
     pub dupe_vector_mismatch: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

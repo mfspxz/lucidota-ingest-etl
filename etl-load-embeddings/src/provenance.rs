@@ -49,6 +49,32 @@
 //!     disagrees with the rows) REJECTS the file — fail-closed; the operator
 //!     resolves the inconsistency. The rows are primary for identity, but a
 //!     disagreeing sidecar means the run's provenance is inconsistent.
+//!
+//! WO-FB9-U3 CORRECTION (recorded, never edited into history): the
+//! WO's label for the gemini heads (the "stale ... partial" wording
+//! in WO-FB9 §U3) is WRONG. The gemini supervisor owned shards 0/1/2 (ledger seq 14924): the gate
+//! stopped NEW gemini output, it did not erase the 989 gemini rows
+//! already written (794 + 98 + 97). The gemini heads of out0/out1
+//! are legitimate first segments of mixed files, handled by the
+//! multi-range manifest (manifest.rs) and the per-row dims rule
+//! (per_row_dims.rs) — not stale data.
+//!
+//! WO-FB9-U4 UNSOUNDNESS (recorded): fb-embed's model.json
+//! derivation is UNSOUND for mixed files — it derives dims from the
+//! FIRST output line's embedding length (main.rs:620-624) and the
+//! model from the CLI arg, so a mixed file's model.json names the
+//! head model and the head dims for the WHOLE file. Evidence,
+//! embed6_fb_out0.jsonl + model0.json: model `mistral-embed` +
+//! dims `3072` — doubly wrong (mistral is 1024d; the file's bulk
+//! IS mistral but its head is gemini @3072d). CHECK-20 (00:47 CST)
+//! confirms: model0/model1 claim dims 3072 but spot-check is 1024d
+//! except line 1. A model.json is NEVER a dims source (dims come
+//! from the row's own vector length vs the provider table) and
+//! NEVER a whole-file model source (the pre-flight determines
+//! mixed-ness from a bounded distinct-model scan and records
+//! `MixedFileNotApplicable` for mixed files, skipping the
+//! cross-check entirely). DO NOT rewrite fb-embed for this; the
+//! wiring above is the fix.
 
 use crate::config::{lookup_provider_by_model, sha256_file};
 use crate::manifest::BoundaryManifest;
@@ -155,6 +181,13 @@ pub struct ProvenanceReport {
     pub file_rejections: Vec<FileRejection>,
     pub rows_loaded: u64,
     pub rows_rejected: u64,
+    /// WO-FB9-U4: the sidecar model-file verdict for this file, if the
+    /// pre-flight evaluated one. A mixed file records
+    /// `MixedFileNotApplicable` here — "model file present but not
+    /// applicable: file is mixed-model" — and the cross-check is
+    /// skipped entirely for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_file_verdict: Option<ModelFileVerdict>,
 }
 
 /// The forward rule, verbatim (FB8-U4), for module docs and receipts.
@@ -730,7 +763,7 @@ mod tests {
             )]
             .into_iter()
             .collect(),
-            fallback_single_model: Default::default(),
+            fallback_files: Default::default(),
         };
         let out = write_file(
             &dir,

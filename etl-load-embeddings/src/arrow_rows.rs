@@ -2,7 +2,7 @@
 //! Arrow leg (CHIMNEY 10/10 Wave D, backlog D6).
 //!
 //! The loader reads embedding rows from input files in four places —
-//! the provenance preflight (`sample_row_keys`), `first_row_model`,
+//! the provenance preflight (`sample_row_keys`), `distinct_row_models`,
 //! the dedup pre-pass, and the per-line load loop — and every one of
 //! them used to parse JSONL lines. [`embedding_rows`] is the single
 //! choke point now: `.jsonl` inputs keep the existing capped-lines

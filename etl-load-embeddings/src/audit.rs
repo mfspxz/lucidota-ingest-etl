@@ -138,6 +138,14 @@ impl MixedLoadAuditData {
 /// query embeddings grouped by (model, config) restricted to that shard's
 /// chunk set, and compare against the manifest's expected split.
 /// Runs through the narrow [`AuditDb`] trait — no raw DB session.
+///
+/// COUNTING RULE (WO-FB9, fixed 2026-11-19): both sides count DISTINCT
+/// chunk_ids per model. The file may repeat a chunk_id (intra-file dupes)
+/// and the DB holds one row per (chunk, model, config), so line spans can
+/// never match DB rows when dupes exist; and the chunked IN queries would
+/// double-count a repeated id straddling a 500-line boundary. `expected`
+/// is therefore built from distinct chunk_ids per manifest range, and the
+/// DB queries run over the deduped id set.
 pub fn audit_mixed_load(
     db: &dyn AuditDb,
     shard_input_files: &[PathBuf],
@@ -152,10 +160,29 @@ pub fn audit_mixed_load(
             .ok_or_else(|| LoadError::Manifest("shard path has no basename".into()))?
             .to_string();
 
-        // Load chunk_id set for this shard from its input jsonl (streaming).
-        let chunk_ids = read_chunk_ids(shard_path)?;
+        // Load (line_no, chunk_id) pairs for this shard from its input
+        // jsonl (streaming). Line numbers are PHYSICAL (0-based, every
+        // line counted including empties) so they align with the
+        // manifest's ranges.
+        let lined_ids = read_chunk_ids(shard_path)?;
+        // DISTINCT chunk_ids (sorted+deduped) for the DB queries: the
+        // file may repeat a chunk_id (intra-file dupes — out1's .tmp
+        // has 96), and a repeated id straddling a 500-line chunk
+        // boundary would otherwise be counted TWICE by the chunked IN
+        // queries (measured: +34 on out1). The DB holds one row per
+        // (chunk, model, config); the audit counts rows, so its input
+        // must be a set.
+        let mut distinct: Vec<String> =
+            lined_ids.iter().map(|(_, id)| id.clone()).collect();
+        distinct.sort();
+        distinct.dedup();
 
-        // Expected split from manifest ranges for this file.
+        // Expected split from manifest ranges for this file — DISTINCT
+        // chunk_ids per model, NOT line spans: a duplicated chunk_id
+        // occupies two lines but loads ONE row, so span counts can
+        // never match the DB when intra-file dupes exist (measured:
+        // out1 .tmp expects 13,552 model-3 lines but only 13,456
+        // distinct model-3 chunks load).
         let fb = manifest.files.get(&basename).ok_or_else(|| {
             LoadError::Manifest(format!("manifest missing file {}", basename))
         })?;
@@ -164,9 +191,23 @@ pub fn audit_mixed_load(
         // AUDIT ZERO-COUNT RULE: seed both models at 0.
         expected.insert("nvidia/nemotron-3.5-embed-1b".to_string(), 0);
         expected.insert("nvidia/nemotron-3-embed-1b".to_string(), 0);
-        for r in &fb.ranges {
-            let span = r.line_end.saturating_sub(r.line_start) as i64;
-            *expected.entry(r.model.clone()).or_insert(0) += span;
+        {
+            let mut sets: HashMap<String, BTreeSet<String>> = HashMap::new();
+            for (line_no, cid) in &lined_ids {
+                let model = fb
+                    .model_for_line(*line_no)
+                    .map(|r| r.model.clone())
+                    .ok_or_else(|| {
+                        LoadError::Manifest(format!(
+                            "line {} outside manifest ranges in {}",
+                            line_no, basename
+                        ))
+                    })?;
+                sets.entry(model).or_default().insert(cid.clone());
+            }
+            for (m, s) in sets {
+                *expected.entry(m).or_insert(0) += s.len() as i64;
+            }
         }
 
         // Actual split from DB, restricted to this shard's chunk set.
@@ -174,8 +215,8 @@ pub fn audit_mixed_load(
         actual.insert("nvidia/nemotron-3.5-embed-1b".to_string(), 0);
         actual.insert("nvidia/nemotron-3-embed-1b".to_string(), 0);
 
-        if !chunk_ids.is_empty() {
-            let rows = db.embedding_rows_for_chunks(&chunk_ids)?;
+        if !distinct.is_empty() {
+            let rows = db.embedding_rows_for_chunks(&distinct)?;
             // Aggregate per model here (the chunked queries return raw rows).
             let mut counts: HashMap<String, i64> = HashMap::new();
             for (_cid, model, _config) in &rows {
@@ -196,7 +237,7 @@ pub fn audit_mixed_load(
             // Shape checks: dimensions == 2048 and length(vector) == 8192 on
             // every row (chunked inside the adapter). The column is
             // `dimensions`, not `dims`.
-            for (dims, vlen) in db.embedding_shapes_for_chunks(&chunk_ids)? {
+            for (dims, vlen) in db.embedding_shapes_for_chunks(&distinct)? {
                 if dims != 2048 {
                     return Err(LoadError::Audit(format!(
                         "shape: dimensions {} != 2048 in shard {}",
@@ -228,15 +269,20 @@ pub fn audit_mixed_load(
     Ok(out)
 }
 
-/// Stream chunk_ids from an embedding input file (one `{"chunk_id"}`
-/// per row). Reads through the row source (D6), so `.arrow` /
-/// `.arrows` shard inputs work here too — the mixed audit runs on
-/// manifest loads, and a hand-written manifest may name an Arrow
-/// file. Rows are capped at the default bounded-read limit (C2):
-/// the audit has no config, so the constant applies. An unparseable
-/// row is a manifest error (as before: the audit is not the place
-/// that grades rows — the load loop counts `bad_dims`).
-fn read_chunk_ids(path: &Path) -> Result<Vec<String>, LoadError> {
+/// Stream (physical line number, chunk_id) pairs from an embedding
+/// input file (one `{"chunk_id"}` per row). Reads through the row
+/// source (D6), so `.arrow` / `.arrows` shard inputs work here too —
+/// the mixed audit runs on manifest loads, and a hand-written
+/// manifest may name an Arrow file. Rows are capped at the default
+/// bounded-read limit (C2): the audit has no config, so the constant
+/// applies. Line numbers are 0-based PHYSICAL lines — every line
+/// counts, including empty ones (the row source counts them) — so
+/// callers can align chunk_ids with manifest ranges. The list is NOT
+/// deduped: callers that count rows must dedupe first (see
+/// `audit_mixed_load`). An unparseable row is a manifest error (as
+/// before: the audit is not the place that grades rows — the load
+/// loop counts `bad_dims`).
+fn read_chunk_ids(path: &Path) -> Result<Vec<(u64, String)>, LoadError> {
     let mut ids = Vec::new();
     for row in crate::arrow_rows::embedding_rows(path, DEFAULT_MAX_PROVIDER_BYTES)? {
         let row = row?;
@@ -248,7 +294,7 @@ fn read_chunk_ids(path: &Path) -> Result<Vec<String>, LoadError> {
             ))
         })?;
         if let Some(id) = v.get("chunk_id").and_then(|x| x.as_str()) {
-            ids.push(id.to_string());
+            ids.push((row.line_no, id.to_string()));
         }
     }
     Ok(ids)
@@ -829,6 +875,75 @@ mod tests {
         reconciled.insert("mistral-embed|cfg".to_string(), 1);
         assert!(assert_per_model_matches(&db, &ids, &reconciled).is_err());
     }
+    #[test]
+    fn mixed_load_audit_passes_with_intra_file_dupes() {
+        // WO-FB9 live-proof finding (out1 .tmp, 96 dupes): the audit
+        // failed on a file with intra-file dupes — two defects: (1)
+        // `expected` counted LINE spans while `actual` counts DISTINCT
+        // chunk rows; (2) a repeated chunk_id straddling a 500-line
+        // IN-chunk boundary was counted twice. Fixture: 502 lines,
+        // N=2 (lines 0-1 are 3.5, the rest 3), chunk c2 repeated at
+        // line 2 and line 501 (straddles the 500 boundary).
+        let dir = std::env::temp_dir().join(format!(
+            "mixed_audit_dupes_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard = dir.join("embed6_out9.jsonl.tmp");
+        let mut lines = Vec::new();
+        for i in 0..502 {
+            let (cid, model) = if i < 2 {
+                (format!("c{i}"), "nvidia/nemotron-3.5-embed-1b")
+            } else if i == 501 {
+                ("c2".to_string(), "nvidia/nemotron-3-embed-1b")
+            } else {
+                (format!("c{i}"), "nvidia/nemotron-3-embed-1b")
+            };
+            lines.push(format!(
+                "{{\"chunk_id\":\"{cid}\",\"embedding\":[0.0],\"model\":\"{model}\"}}"
+            ));
+        }
+        std::fs::write(&shard, lines.join("\n")).unwrap();
+        let (manifest, _) = crate::manifest::derive_boundary_manifest(
+            &[(shard.clone(), 2)],
+            &[],
+            None,
+            DEFAULT_MAX_PROVIDER_BYTES,
+        )
+        .unwrap();
+        let db_path = unique_db_path("mixed_dupes");
+        let conn = Connection::open(&db_path).unwrap();
+        setup_schema(&conn);
+        let blob = vec![0u8; 8192];
+        for i in 0..2 {
+            conn.execute(
+                "INSERT INTO embeddings (chunk_id, model, config, dimensions, vector) VALUES (?1, ?2, ?3, 2048, ?4)",
+                rusqlite::params![format!("c{i}"), "nvidia/nemotron-3.5-embed-1b", "nemotron-3.5-embed-1b/passage/float32", blob],
+            )
+            .unwrap();
+        }
+        for i in 2..501 {
+            conn.execute(
+                "INSERT INTO embeddings (chunk_id, model, config, dimensions, vector) VALUES (?1, ?2, ?3, 2048, ?4)",
+                rusqlite::params![format!("c{i}"), "nvidia/nemotron-3-embed-1b", "nemotron-3-embed-1b/passage/float32", blob],
+            )
+            .unwrap();
+        }
+        let db = SqliteLoadDb::borrowed(&conn);
+        let data = audit_mixed_load(&db, &[shard], &manifest).unwrap();
+        assert_eq!(data.len(), 1);
+        assert!(
+            data[0].matches,
+            "expected {:?} == actual {:?}",
+            data[0].expected, data[0].actual
+        );
+        assert_eq!(data[0].expected["nvidia/nemotron-3.5-embed-1b"], 2);
+        assert_eq!(data[0].expected["nvidia/nemotron-3-embed-1b"], 499);
+        assert_eq!(data[0].actual, data[0].expected);
+        drop(conn);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(test)]
@@ -855,6 +970,5 @@ mod suggestion_tests {
             let shown = e.to_string();
             assert!(shown.contains("Fix: "), "{shown}");
             assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
-        }
-    }
+        }    }
 }

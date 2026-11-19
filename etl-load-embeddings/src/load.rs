@@ -65,10 +65,13 @@ use crate::config::{
 };
 use crate::db::{SqliteLoadDb, SqliteLoadDbMut};
 use crate::dedup::{
-    decide_row, plan_rank, select_winners, ChunkWinners, DedupDecision, DedupReport, ExistingRow,
-    PlanRank,
+    compute_file_pairs, decide_row, plan_rank, select_winners, ChunkWinners, DedupDecision,
+    DedupReport, ExistingRow, JointScope, PlanRank,
 };
 use crate::drain::{drain_queue_multi, drain_reason, DrainReport};
+use crate::per_row_dims::{
+    dims_for_row, explicit_dims_mismatch, DimsError, RejectedRow,
+};
 use crate::manifest::{
     classify_embed6_file, derive_boundary_manifest, resolve_row_model, BoundaryManifest,
     Embed6Kind, RowResolution, FROZEN_N,
@@ -174,6 +177,11 @@ pub struct LoadReport {
     /// keeps pre-E9 reports deserializable.
     #[serde(default)]
     pub drift_proposals: Vec<PathBuf>,
+    /// WO-FB9-U1: dims-mismatch rejections (capped at
+    /// REJECTED_REPORT_CAP; the rejected FILE is the full record).
+    /// Counted in `stats.rejected_dims_mismatch`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_dims_mismatch_rows: Vec<RejectedRow>,
 }
 
 impl LoadReport {
@@ -212,6 +220,7 @@ impl LoadReport {
             "drift": self.drift,
             "history": self.history,
             "drift_proposals": self.drift_proposals,
+            "rejected_dims_mismatch_rows": self.rejected_dims_mismatch_rows,
         });
         let mut h = Sha256::new();
         h.update(v.to_string().as_bytes());
@@ -221,8 +230,7 @@ impl LoadReport {
     /// Recompute the seal: true only if nothing changed since sealing.
     pub fn verify(&self) -> bool {
         self.canonical_hash() == self.report_id
-    }
-}
+    }}
 
 // ---------------------------------------------------------------------------
 // Commit-counting test seam (FB3-U2 verbatim)
@@ -369,28 +377,39 @@ fn resolve_line_model(
 }
 
 /// The first row model found in a file (scan at most 100 non-empty lines).
-/// Used by the pre-flight model-file cross-check. Lines are capped at
-/// `limit` bytes (C2): a single oversized provider-output line fails
-/// cleanly instead of OOMing.
-fn first_row_model(path: &Path, limit: u64) -> Result<Option<String>, LoadError> {
-    // Row-source read (D6): the first 100 rows, either leg. Empty
-    // lines never surface from the row source (JSONL) and do not
-    // exist on the Arrow leg, so the scan counts rows exactly as the
-    // old line loop counted non-empty lines.
-    let mut scanned = 0;
+/// Bounded distinct-model scan (WO-FB9-U4). Streams the file once and
+/// returns the set of distinct per-row `"model"` values found, whether
+/// the scan reached EOF, and how many lines it read. Stops as soon as a
+/// SECOND distinct model appears — that alone proves the file is mixed,
+/// so a mixed file costs only its head rows; a single-model file costs
+/// a full scan (the only way to PROVE single-model). Model-less rows
+/// contribute nothing. Reads through the row source (D6), so `.arrow` /
+/// `.arrows` inputs work here too; lines are capped at `limit` bytes
+/// (C2): a single oversized provider-output line fails cleanly instead
+/// of OOMing. `lines_read` counts physical lines consumed (the row
+/// source's `line_no` + 1 for the last row seen); unparseable rows
+/// contribute nothing (their `value` is `None`). Replaces
+/// `distinct_row_models` (FB9-U4): the pre-flight verdict is computed from
+/// the file's DISTINCT model set, not the first row.
+fn distinct_row_models(
+    path: &Path,
+    limit: u64,
+) -> Result<(BTreeSet<String>, bool, u64), LoadError> {
+    let mut models: BTreeSet<String> = BTreeSet::new();
+    let mut lines_read: u64 = 0;
     for row in embedding_rows(path, limit)? {
         let row = row?;
-        scanned += 1;
-        if scanned > 100 {
-            break;
-        }
+        lines_read = row.line_no + 1;
         if let Some(v) = row.value {
             if let Some(m) = v.get("model").and_then(|x| x.as_str()) {
-                return Ok(Some(m.to_string()));
+                models.insert(m.to_string());
+                if models.len() >= 2 {
+                    return Ok((models, false, lines_read));
+                }
             }
         }
     }
-    Ok(None)
+    Ok((models, true, lines_read))
 }
 
 // ---------------------------------------------------------------------------
@@ -457,10 +476,19 @@ fn snapshot_existing(
 struct PrePass {
     /// chunk_id -> models arriving for it this run (loadable rows only).
     incoming: BTreeMap<String, BTreeSet<String>>,
+    /// chunk_id -> (file basename, model) arrivals in load order
+    /// (loadable rows only). Drives the WO-FB9-U2 file-pair counts.
+    arrivals: BTreeMap<String, Vec<(String, String)>>,
     /// Pre-existing rows for the incoming chunk_ids.
     existing: HashMap<String, Vec<ExistingRow>>,
     /// Winner selection per chunk.
     winners: HashMap<String, ChunkWinners>,
+    /// WO-FB9-U2: per unordered file-pair overlapping-chunk_id counts
+    /// dropped by plan order (computed from `arrivals` + `winners`).
+    file_pairs: HashMap<(String, String), u64>,
+    /// WO-FB9-U2: snapshot size (pre-existing rows for the incoming
+    /// chunk_ids).
+    snapshot_rows: u64,
 }
 
 /// Streaming dedup pre-pass: collect (chunk_id, resolved model) per loadable
@@ -490,6 +518,7 @@ fn dedup_pre_pass(
     contract: &etl_schema::Contract,
 ) -> Result<PrePass, LoadError> {
     let mut incoming: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut arrivals: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for ctx in file_ctxs {
         // Row-source read (D6): JSONL leg or Arrow leg, same rows.
         // Bounded (C2): per-line / per-message cap on provider output.
@@ -525,15 +554,29 @@ fn dedup_pre_pass(
                 Some(e) => e,
                 None => continue,
             };
-            // Rows whose embedding cannot extract (non-array,
-            // non-numeric, null, or non-finite components) never load
-            // — the load loop counts them bad_dims.
-            let vec_ok = match v.get("embedding") {
-                Some(vec_val) => extract_vec(vec_val).is_ok(),
-                None => false,
+            // Bad-dims rows never load — they must not affect winner
+            // selection either (same validation as the load loop).
+            let vec_len = match v.get("embedding") {
+                Some(vec_val) => match extract_vec(vec_val) {
+                    Ok(vec) => Some(vec.len()),
+                    Err(()) => None,
+                },
+                None => None,
             };
+            };
+            let vec_ok = matches!(vec_len, Some(n) if n == entry.dims);
             if !vec_ok {
                 continue;
+            }
+            // Explicit "dims" field (WO-FB9-U1(d)): a row whose claimed
+            // dims disagree with its vector length is rejected by the
+            // load loop — it must not affect winner selection either.
+            if let Some(n) = vec_len {
+                if explicit_dims_mismatch(n, v.get("dims").and_then(|x| x.as_u64()))
+                    .is_some()
+                {
+                    continue;
+                }
             }
             // Bad-dims and contract-invalid rows never load either
             // (same gate as the load loop — the dims check is the
@@ -554,7 +597,11 @@ fn dedup_pre_pass(
             {
                 continue;
             }
-            incoming.entry(cid).or_default().insert(model);
+            incoming.entry(cid.clone()).or_default().insert(model.clone());
+            arrivals
+                .entry(cid)
+                .or_default()
+                .push((ctx.basename.clone(), model));
         }
     }
     let chunk_ids: BTreeSet<String> = incoming.keys().cloned().collect();
@@ -571,10 +618,15 @@ fn dedup_pre_pass(
     // (tests/differential_dedup.rs, D6's proof pattern) — this call
     // is the production enforcement of the same invariant.
     verify_winners_with_duckdb(&incoming, &existing, &winners)?;
+    let file_pairs = compute_file_pairs(&arrivals, &winners);
+    let snapshot_rows: u64 = existing.values().map(|v| v.len() as u64).sum();
     Ok(PrePass {
         incoming,
+        arrivals,
         existing,
         winners,
+        file_pairs,
+        snapshot_rows,
     })
 }
 
@@ -1074,9 +1126,34 @@ fn load_embeddings_inner(
                 return Err(e.into());
             }
         };
-        // Sidecar model-file cross-check (fb files only, when the first row
-        // model is known). A mismatch REJECTS the file (fail-closed).
-        if let Some(rows_model) = first_row_model(path, max_bytes)? {
+        // Sidecar model-file cross-check (fb files only). WO-FB9-U4:
+        // the verdict is computed from the file's DISTINCT per-row
+        // model set, NOT from the first row — a mixed file NEVER gets
+        // a PresentMismatch whole-file rejection for disagreeing with
+        // its model file (that was the §13(b) over-strictness).
+        //
+        // ORDERING CONSTRAINT (recorded): the pre-flight runs BEFORE
+        // the dedup-select pre-pass, so the distinct-model set cannot
+        // ride the pass (which already streams every row); the bounded
+        // scan is the mechanism — it stops as soon as a second distinct
+        // model appears, and scans the whole file only to PROVE a file
+        // is single-model.
+        let mut file_verdict: Option<ModelFileVerdict> = None;
+        let (distinct_models, _scanned_full, _lines_scanned) =
+            distinct_row_models(path, max_bytes)?;
+        if distinct_models.len() >= 2 {
+            // Mixed file: the model-file cross-check is SKIPPED; per-row
+            // resolution governs. Recorded verbatim per FB8-U2: "model
+            // file present but not applicable: file is mixed-model".
+            // (No check_model_files call here — for a mixed file the
+            // model files are irrelevant, and two disagreeing model
+            // files are NOT a corruption signal for it.)
+            let verdict = ModelFileVerdict::MixedFileNotApplicable {
+                path: path.to_path_buf(),
+            };
+            model_file_verdicts.push((basename.clone(), verdict.clone()));
+            file_verdict = Some(verdict);
+        } else if let Some(rows_model) = distinct_models.iter().next().cloned() {
             if let Some(verdict) = check_model_files(path, &rows_model, max_bytes)
                 .map_err(|e| LoadError::Provenance(e.to_string()))?
             {
@@ -1121,7 +1198,8 @@ fn load_embeddings_inner(
                         basename, file_model, rm
                     )));
                 }
-                model_file_verdicts.push((basename.clone(), verdict));
+                model_file_verdicts.push((basename.clone(), verdict.clone()));
+                file_verdict = Some(verdict);
             }
         }
         let weakening_note = if provenance == OutModelProvenance::RowField {
@@ -1135,6 +1213,7 @@ fn load_embeddings_inner(
             weakening_note,
             rejected_model: Vec::new(),
             file_rejections: Vec::new(),
+            model_file_verdict: file_verdict,
             rows_loaded: 0,
             rows_rejected: 0,
         });
@@ -1281,6 +1360,9 @@ fn load_embeddings_inner(
     // Rejected rows per (file, model) for the FB7 audit recomputation.
     let mut rejected_per_file_model: HashMap<(String, String), u64> = HashMap::new();
     let mut rejected_rows_per_file: HashMap<String, Vec<String>> = HashMap::new();
+    // WO-FB9-U1: dims-mismatch rejections (capped in-memory list; the
+    // rejected FILE is the full record).
+    let mut rejected_dims_rows: Vec<RejectedRow> = Vec::new();
     let mut inserted_per_pair: HashMap<(String, String), u64> = HashMap::new();
     let mut replaced_out_counts: HashMap<(String, String), u64> = HashMap::new();
     let mut loaded_chunk_ids: BTreeSet<String> = BTreeSet::new();
@@ -1449,41 +1531,71 @@ fn load_embeddings_inner(
             let config = entry.config.clone();
             let dims = entry.dims;
 
-            // dims assert (per resolved model, from the table): the
-            // embedding contract's vector check, parameterized with
-            // the resolved model's dims (D2). The JSON array length
-            // equals the extracted vec's length (extraction
-            // succeeded above), so this is the same check the old
-            // `vec.len() != dims` assert was — now named, via the
-            // contract. E9: this MUST be the mode-aware gate, not
-            // `validate_with_params` — under warn/absorb the shape
-            // gate above already accepted this row's drift, and a
-            // strict re-validation here would re-reject it and fail
-            // the run. The drift is recorded once, at the shape gate
-            // (no recording here — recording twice would double
-            // `records_checked`); a dims mismatch is never
-            // drift-accepted, so it still lands in `bad_dims` as
-            // before. Any other violation is unreachable in practice
-            // (the shape gate already passed this row under the same
-            // mode) and fails the run closed rather than loading a
-            // bad row.
-            let params =
-                etl_schema::ValidationParams::with_vector_dimensions(dims);
-            if let etl_schema::GateOutcome::Rejected { violation, .. } =
-                embedding_contract.validate_gated_with_params(&v, &params)
-            {
-                match violation {
-                    etl_schema::ContractViolation::VectorDimensionMismatch { .. } => {
-                        stats.bad_dims += 1;
-                        continue;
-                    }
-                    other => {
-                        return Err(LoadError::Contract(format!(
-                            "contract violation ({} v{}): {}",
-                            embedding_contract.name, embedding_contract.version, other
-                        )));
-                    }
+            // WO-FB9-U1 per-row dims rule: dims = the row's own vector
+            // length, validated against the provider-table expected dims
+            // for its model. A mismatch is REJECTED (never truncated,
+            // padded, or loaded under a header's dims) with the
+            // (model, expected, actual) triple named into the rejected
+            // file, counted under `rejected_dims_mismatch` (distinct
+            // from bad_dims), never deduped. An explicit "dims" field,
+            // if present, is a claim the row must satisfy (never a
+            // source trusted over the vector).
+
+            // (Merge note, FB9-onto-chimney-10x: this replaces the
+            // contract re-validation gate (D2/E9) for the dims check —
+            // the shape gate above already validated the row under the
+            // same mode, so the only violation the re-validation could
+            // newly surface was VectorDimensionMismatch, which this
+            // check covers with the precise triple + rejected-file
+            // record.)
+            let explicit_dims = v.get("dims").and_then(|x| x.as_u64());
+            let dims_rejection: Option<(usize, usize)> =
+                match explicit_dims_mismatch(vec.len(), explicit_dims) {
+                    Some(pair) => Some(pair),
+                    None => match dims_for_row(&model, vec.len()) {
+                        Ok(_) => None,
+                        Err(DimsError::Mismatch {
+                            expected, actual, ..
+                        }) => Some((expected, actual)),
+                        // Unreachable: the table lookup above succeeded.
+                        Err(DimsError::UnknownModel(_)) => None,
+                    },
+                };
+            if let Some((expected, actual)) = dims_rejection {
+                let reason = format!(
+                    "dims mismatch for model {}: expected {}, actual {}",
+                    model, expected, actual
+                );
+                stats.rejected_dims_mismatch += 1;
+                if rejected_dims_rows.len() < REJECTED_REPORT_CAP {
+                    rejected_dims_rows.push(RejectedRow {
+                        chunk_id: cid.clone(),
+                        line: this_line as usize,
+                        model: model.clone(),
+                        expected,
+                        actual,
+                    });
                 }
+                reject_row(
+                    cfg,
+                    &rejected_row_contract,
+                    &mut rejected_writers,
+                    &mut rejected_files,
+                    &mut provenance_reports[file_idx],
+                    &mut rejected_per_file_model,
+                    &mut rejected_rows_per_file,
+                    &ctx.basename,
+                    this_line,
+                    &cid,
+                    row_model.map(|s| s.to_string()),
+                    manifest
+                        .as_ref()
+                        .and_then(|m| m.model_for_line(&ctx.basename, this_line))
+                        .map(|r| r.model.clone()),
+                    &reason,
+                    &line,
+                )?;
+                continue;
             }
 
             // chunk join
@@ -1722,6 +1834,23 @@ fn load_embeddings_inner(
     }
 
     dedup_report.finalize();
+    // WO-FB9-U2: file-pair drop counts + joint scope, computed by the
+    // dedup pre-pass (which streams every input file once and snapshots
+    // the pre-existing rows). Set here so the report carries them
+    // whether or not any row dropped.
+    dedup_report.file_pairs = prepass.file_pairs.clone();
+    dedup_report.joint_scope = JointScope {
+        files: cfg
+            .input_files
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| p.display().to_string())
+            })
+            .collect(),
+        snapshot_rows: prepass.snapshot_rows,
+    };
     // final_per_model: count rows per model in the DB after the load.
     {
         let mut stmt = conn.prepare("SELECT model, COUNT(*) FROM embeddings GROUP BY model")?;
@@ -1996,6 +2125,7 @@ fn load_embeddings_inner(
         drift: run_drift,
         history: history_summary,
         drift_proposals,
+        rejected_dims_mismatch_rows: rejected_dims_rows,
     };
     report.report_id = report.canonical_hash();
     Ok(report)
@@ -2266,11 +2396,10 @@ mod tests {
     const COHERE: &str = "embed-english-v3.0";
 
     #[test]
-    fn dims_assert_bad_dims_not_inserted() {
-        // D2: the dims check is now the embedding contract's vector
-        // check parameterized with the resolved model's dims — a
-        // 4-wide row against mistral's 1024 fails validation and
-        // counts bad_dims, exactly as the old assert did.
+    fn dims_mismatch_rejected_with_triple() {
+        // WO-FB9-U1: a dims mismatch is a REJECTION with the
+        // (model, expected, actual) triple named — counted under
+        // `rejected_dims_mismatch`, NOT bad_dims; nothing inserted.
         let dir = tmpdir("dims");
         let db = dir.join("db.sqlite");
         let mut conn = setup_db(&db);
@@ -2280,12 +2409,85 @@ mod tests {
         let mut cfg = base_cfg(&db, MISTRAL);
         cfg.input_files = vec![path];
         let report = load_embeddings(&cfg, &mut conn).unwrap();
-        assert_eq!(report.stats.bad_dims, 1);
+        assert_eq!(report.stats.rejected_dims_mismatch, 1);
+        assert_eq!(report.stats.bad_dims, 0);
         assert_eq!(report.stats.inserted, 0);
+        assert_eq!(report.rejected_dims_mismatch_rows.len(), 1);
+        let r = &report.rejected_dims_mismatch_rows[0];
+        assert_eq!(r.chunk_id, "c1");
+        assert_eq!(r.model, "mistral-embed");
+        assert_eq!(r.expected, 1024);
+        assert_eq!(r.actual, 4);
+        // The rejected file holds the row + the triple in the reason.
+        let rej = std::fs::read_to_string(&report.rejected_files[0]).unwrap();
+        assert!(rej.contains("\"chunk_id\":\"c1\""));
+        assert!(rej.contains("expected 1024, actual 4"));
         let count: i64 = conn
             .query_row("select count(*) from embeddings", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dims_mismatch_both_directions() {
+        // Short vector under a 3072d model AND long vector under a
+        // 1024d model: both rejected, both triples recorded. Mixed
+        // mode (no configured model) so the gemini row is not
+        // rejected for model disagreement first.
+        let dir = tmpdir("dims2");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "g1", "hello");
+        insert_chunk(&conn, "m1", "world");
+        let path = dir.join("in.jsonl");
+        write_jsonl(
+            &path,
+            &[
+                row_json("g1", Some(GEMINI), 1024, 1.0),
+                row_json("m1", Some(MISTRAL), 3072, 1.0),
+            ],
+        );
+        let mut cfg = LoadConfig::mixed();
+        cfg.db_path = db.clone();
+        cfg.created_at = "2026-11-19T00:00:00+00:00".to_string();
+        cfg.input_files = vec![path];
+        cfg.resolve_defaults();
+        let report = load_embeddings(&cfg, &mut conn).unwrap();
+        assert_eq!(report.stats.rejected_dims_mismatch, 2);
+        assert_eq!(report.stats.inserted, 0);
+        assert_eq!(report.rejected_dims_mismatch_rows.len(), 2);
+        let triples: Vec<(String, usize, usize)> = report
+            .rejected_dims_mismatch_rows
+            .iter()
+            .map(|r| (r.model.clone(), r.expected, r.actual))
+            .collect();
+        assert!(triples.contains(&("gemini-embedding-001".to_string(), 3072, 1024)));
+        assert!(triples.contains(&("mistral-embed".to_string(), 1024, 3072)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_dims_field_disagreement_rejects() {
+        // WO-FB9-U1(d): an explicit "dims" field that disagrees with
+        // the vector length rejects (expected = claimed, actual = len).
+        let dir = tmpdir("dims3");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "hello");
+        let path = dir.join("in.jsonl");
+        let line = format!(
+            "{{\"chunk_id\":\"c1\",\"embedding\":{},\"model\":\"mistral-embed\",\"dims\":2048}}",
+            vec_json(1024, 1.0, 0.0)
+        );
+        write_jsonl(&path, &[line]);
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path];
+        let report = load_embeddings(&cfg, &mut conn).unwrap();
+        assert_eq!(report.stats.rejected_dims_mismatch, 1);
+        assert_eq!(report.stats.inserted, 0);
+        let r = &report.rejected_dims_mismatch_rows[0];
+        assert_eq!((r.expected, r.actual), (2048, 1024));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3003,7 +3205,7 @@ mod tests {
             )]
             .into_iter()
             .collect(),
-            fallback_single_model: Default::default(),
+            fallback_files: Default::default(),
         };
         std::fs::write(
             &manifest_path,
@@ -3041,7 +3243,7 @@ mod tests {
         // C2: a 2 KiB provider-output line with a 1 KiB cap must fail
         // with a named bounded-read error, not OOM and not a panic.
         // With a configured model the preflight sample is skipped, so
-        // the cap trips in first_row_model (LoadError::BoundedRead).
+        // the cap trips in distinct_row_models (LoadError::BoundedRead).
         let dir = tmpdir("oversize");
         let db = dir.join("db.sqlite");
         let mut conn = setup_db(&db);
@@ -3188,7 +3390,7 @@ mod tests {
     /// JSONL leg, the Arrow IPC-file leg (`.arrow`), and the Arrow
     /// IPC-stream leg (`.arrows`) produce identical DB state and
     /// identical stats. RowField mode (no configured model), so the
-    /// Arrow preflight sampler + `first_row_model` run for real.
+    /// Arrow preflight sampler + `distinct_row_models` run for real.
     /// Timings are printed (run with --nocapture), not asserted.
     #[test]
     fn arrow_leg_matches_jsonl_leg_end_to_end() {
