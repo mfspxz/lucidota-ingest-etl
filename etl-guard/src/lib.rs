@@ -1,7 +1,7 @@
 //! etl-guard: the guard stage (integration programme phases 12–13).
 //!
 //! Composes the wired phase-12/13 units (WO-130–136, WO-140–145) through
-//! `organelle-core-adapter` on the `etl-host` Host, with explicit,
+//! `organelle-core-adapter` on the ETL host, with explicit,
 //! tested mapper functions for the units' Text/Bytes/Batch shapes (see
 //! `mappers` and INTEGRATION-NOTE.md §3).
 //!

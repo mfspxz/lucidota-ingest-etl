@@ -1,5 +1,5 @@
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
-use organelle_contracts::{stable_id, Batch, Stage};
+use organelle_contracts::{Batch, Stage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -212,6 +212,7 @@ impl Organelle for SyntheticCorpusGenerator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use organelle_contracts::stable_id;
 
     fn run(seed: &str) -> (SyntheticCorpus, Batch) {
         let o = SyntheticCorpusGenerator;

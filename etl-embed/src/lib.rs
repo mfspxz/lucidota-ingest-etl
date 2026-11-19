@@ -1,7 +1,7 @@
 //! etl-embed: the embed stage (integration programme phase 9).
 //!
 //! Composes the wired phase-9 units (WO-100–107) through
-//! `organelle-core-adapter` on the `etl-host` Host, with explicit,
+//! `organelle-core-adapter` on the ETL host, with explicit,
 //! tested mapper functions and an injectable provider (see `provider`).
 //!
 //! Flow per chunk:

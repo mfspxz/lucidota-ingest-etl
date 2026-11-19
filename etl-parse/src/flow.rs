@@ -13,7 +13,7 @@
 //! No CWD requirement: every phase-4/5 unit is pure (no filesystem or
 //! DB access — verified by the grep sweep in INTEGRATION-NOTE.md §5),
 //! so the flow never changes the process working directory and needs no
-//! `CwdGuard`. The run dir exists only because `etl_host::build_host`
+//! `CwdGuard`. The run dir exists only because `organelle_core_adapter::build_host`
 //! needs a write root; the flow itself writes nothing.
 //!
 //! Quarantine paths (all terminal for the doc/chunk, D5):
@@ -622,7 +622,7 @@ mod tests {
     }
 
     fn test_host(run_dir: &PathBuf) -> Arc<Host> {
-        etl_host::build_host(run_dir).expect("build host")
+        organelle_core_adapter::build_host(run_dir).expect("build host")
     }
 
     fn test_config(run_dir: &PathBuf, run_id: &str) -> ParseConfig {
@@ -644,7 +644,7 @@ mod tests {
         let run = run_parse(
             &host,
             &test_config(&run_dir, "run-parse-1"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &[doc],
         )
         .expect("flow runs");
@@ -701,7 +701,7 @@ mod tests {
         let run = run_parse(
             &host,
             &test_config(&run_dir, "run-parse-quar"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &[plain, pdf, deep, blob, good],
         )
         .expect("flow runs");
@@ -745,7 +745,7 @@ mod tests {
         let run = run_parse(
             &host,
             &test_config(&run_dir, "run-parse-html"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &[doc],
         )
         .expect("flow runs");
@@ -768,7 +768,7 @@ mod tests {
         let run = run_parse(
             &host,
             &test_config(&run_dir, "run-parse-long"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &[doc],
         )
         .expect("flow runs");
@@ -803,7 +803,7 @@ mod tests {
             let run = run_parse(
                 &host,
                 &test_config(&run_dir, "run-deterministic"),
-                &etl_host::flow_context(),
+                &organelle_core_adapter::flow_context(),
                 &[doc],
             )
             .expect("flow runs");
@@ -822,7 +822,7 @@ mod tests {
         let run_dir = unique_temp_dir("golden");
         let host = test_host(&run_dir);
         let a4 = adapted_phase4();
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         let golden_doc = ParsedDoc {
             source_id: "golden-001".into(),
             format: "markdown".into(),
@@ -859,7 +859,7 @@ mod tests {
         let run_dir = unique_temp_dir("emptyq");
         let host = test_host(&run_dir);
         let a5 = adapted_phase5();
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         let empty = Chunk {
             chunk_id: "c-empty".into(),
             source_id: "s1".into(),

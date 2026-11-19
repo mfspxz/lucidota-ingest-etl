@@ -1,5 +1,5 @@
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
-use organelle_contracts::{Batch, Stage, stable_id};
+use organelle_contracts::{Batch, Stage};
 use serde::{Deserialize, Serialize};
 
 /// Internal representation of the Publication Manifest (krx-etl RunManifest model).

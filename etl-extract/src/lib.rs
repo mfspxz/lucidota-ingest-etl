@@ -9,7 +9,7 @@
 //! phase-8 units (WO-090–095: bitemporal semantics, supersession,
 //! source authority, triple provenance, provenance verification,
 //! graph consistency) through `organelle-core-adapter` on the
-//! `etl-host` Host, with explicit, tested mapper functions for the
+//! ETL host, with explicit, tested mapper functions for the
 //! units' shape divergences (see `mappers` and INTEGRATION-NOTE.md
 //! §3).
 //!

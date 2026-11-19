@@ -1,7 +1,6 @@
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
 use organelle_contracts::{stable_id, Batch, Stage};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 /// A record with a half-open validity interval [valid_from, valid_to).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +249,7 @@ impl Organelle for TemporalTests {
 mod tests {
     use super::*;
     use organelle_contracts::Stage;
+    use serde_json::Value;
 
     fn batch() -> Batch {
         Batch {

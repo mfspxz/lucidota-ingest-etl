@@ -46,7 +46,6 @@ use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, T
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
 
 /// One dupe example (Python: {'chunk_id': cid, 'file': path.name}, max 5).
 #[derive(Debug, Clone, Serialize, Deserialize)]

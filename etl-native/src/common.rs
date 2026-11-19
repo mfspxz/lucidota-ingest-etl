@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 /// Capability gating every write op in this crate. Same value as
-/// `etl_host::CAP_ETL_WRITE`; the flow context holds it, the read
+/// `organelle_core_adapter::CAP_ETL_WRITE`; the flow context holds it, the read
 /// context does not.
 pub const CAP_ETL_WRITE: &str = "etl.write";
 
@@ -201,7 +201,7 @@ pub fn check_file_name(name: &str, what: &str) -> Result<(), OrganelleError> {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use etl_host::{build_host, flow_context, read_context};
+    use organelle_core_adapter::{build_host, flow_context, read_context};
     use organelle_host::{CallContext, Host};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};

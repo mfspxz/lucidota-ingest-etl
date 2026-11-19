@@ -1,5 +1,5 @@
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
-use organelle_contracts::{stable_id, EvidenceAnchor, State, Triple};
+use organelle_contracts::{stable_id, Triple};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -202,7 +202,7 @@ impl Organelle for SourceAuthority {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use organelle_contracts::EvidenceAnchor;
+    use organelle_contracts::{EvidenceAnchor, State};
 
     fn anchor(source_id: &str) -> EvidenceAnchor {
         EvidenceAnchor {

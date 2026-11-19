@@ -5,7 +5,8 @@ edition = "2021"
 description = "The dream ETL pipeline: deterministic typed stages (Extract/Transform/Load) with sealed, hash-chained provenance receipts and fail-closed checks."
 
 [dependencies]
-ingest-core = { path = "../ingest-core" }
+blake2 = { workspace = true }
+digest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }

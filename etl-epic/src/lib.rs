@@ -3,7 +3,7 @@
 //! Composes the wired epic units (WO-171–179 — there is no WO-170 unit:
 //! the mapping and the assembly both start at WO-171; the "WO-170–179"
 //! range label in INTEGRATION-NOTE.md §1 is off by one at the low end)
-//! through `organelle-core-adapter` on the `etl-host` Host, with
+//! through `organelle-core-adapter` on the ETL host, with
 //! explicit, tested mapper functions for the units' Text/Triple/Batch
 //! shapes (see `mappers` and INTEGRATION-NOTE.md §3).
 //!

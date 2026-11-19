@@ -59,7 +59,7 @@ use crate::audit::{
 };
 use crate::checks::{perform_checks, PostLoadChecks};
 use crate::config::{
-    lookup_provider_by_model, now_iso, provider_table_map, sha256_file, LoadConfig, LoadError,
+    now_iso, provider_table_map, sha256_file, LoadConfig, LoadError,
     LoadStats, ProviderEntry,
 };
 use crate::dedup::{

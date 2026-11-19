@@ -74,7 +74,7 @@ fn org_err(unit: &'static str, e: OrganelleError) -> GuardError {
 #[derive(Debug, Clone)]
 pub struct GuardConfig {
     /// Run directory. CWD MUST equal this (WO-140's DB paths are
-    /// process-relative). Created by `etl_host`.
+    /// process-relative). Created by `organelle_core_adapter::build_host`.
     pub run_dir: PathBuf,
     pub run_id: String,
     /// Run timestamp (unix seconds), used as `sealed_at`.
@@ -770,7 +770,7 @@ mod tests {
     }
 
     fn test_host(run_dir: &PathBuf) -> Arc<Host> {
-        let host = etl_host::build_host(run_dir).expect("build host");
+        let host = organelle_core_adapter::build_host(run_dir).expect("build host");
         register_checkpoints(&host, run_dir).expect("register sc");
         host
     }
@@ -783,7 +783,7 @@ mod tests {
         let config = test_config(&run_dir, batch);
         let host = test_host(&run_dir);
         let _guard = CwdGuard::enter(&run_dir);
-        let run = run_guard(&host, &config, &etl_host::flow_context()).expect("guard runs");
+        let run = run_guard(&host, &config, &organelle_core_adapter::flow_context()).expect("guard runs");
         // 13 checks: 12 units + the WO-135 signed checkpoint (real).
         assert_eq!(run.checks.len(), 13);
         assert!(run.failed().is_empty(), "no check failed: {:?}", run.failed());
@@ -836,9 +836,9 @@ mod tests {
         let config = test_config(&run_dir, batch);
         // Host WITHOUT sc registered: the checkpoint step must fail
         // the run (hard error), never silently skip the checkpoint.
-        let host = etl_host::build_host(&run_dir).expect("build host");
+        let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
         let _guard = CwdGuard::enter(&run_dir);
-        let err = run_guard(&host, &config, &etl_host::flow_context()).unwrap_err();
+        let err = run_guard(&host, &config, &organelle_core_adapter::flow_context()).unwrap_err();
         assert!(
             matches!(err, GuardError::HostCall { op: "sign", .. }),
             "expected HostCall(sign) hard error, got {err}"
@@ -863,7 +863,7 @@ mod tests {
         config.counts.failed = 0;
         let host = test_host(&run_dir);
         let _guard = CwdGuard::enter(&run_dir);
-        let run = run_guard(&host, &config, &etl_host::flow_context()).expect("guard runs");
+        let run = run_guard(&host, &config, &organelle_core_adapter::flow_context()).expect("guard runs");
         assert_eq!(run.verdict, GuardVerdict::Fail);
         let failed_wos: Vec<&str> = run.failed().iter().map(|c| c.wo).collect();
         assert!(failed_wos.contains(&"WO-132"), "{failed_wos:?}");
@@ -883,7 +883,7 @@ mod tests {
         let config = test_config(&run_dir, batch);
         let host = test_host(&run_dir);
         // No CwdGuard: CWD is the cargo test working dir, not run_dir.
-        let err = run_guard(&host, &config, &etl_host::flow_context()).unwrap_err();
+        let err = run_guard(&host, &config, &organelle_core_adapter::flow_context()).unwrap_err();
         assert!(matches!(err, GuardError::CwdMismatch { .. }), "got {err}");
         let _ = std::fs::remove_dir_all(&run_dir);
     }
@@ -897,7 +897,7 @@ mod tests {
         let config = test_config(&run_dir, batch);
         let host = test_host(&run_dir);
         let _guard = CwdGuard::enter(&run_dir);
-        let err = run_guard(&host, &config, &etl_host::flow_context()).unwrap_err();
+        let err = run_guard(&host, &config, &organelle_core_adapter::flow_context()).unwrap_err();
         assert!(matches!(err, GuardError::LiveDbMissing(_)), "got {err}");
         // And no empty live DB was created by the refusal path.
         assert!(!live_db_path(&run_dir, &config.batch).exists());
@@ -912,16 +912,16 @@ mod tests {
         stage_live_db(&run_dir, &batch);
         let _guard = CwdGuard::enter(&run_dir);
         let adapters = adapted_phase13();
-        let host = etl_host::build_host(&run_dir).expect("build host");
+        let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
         let batch_v = serde_json::to_value(&batch).unwrap();
         let denied = call_unit(
             &adapters.db_backup,
-            &etl_host::read_context(),
+            &organelle_core_adapter::read_context(),
             host.as_ref(),
             batch_v.clone(),
         );
         assert!(denied.is_err(), "WO-140 without etl.write must deny");
-        let ok = call_unit(&adapters.db_backup, &etl_host::flow_context(), host.as_ref(), batch_v);
+        let ok = call_unit(&adapters.db_backup, &organelle_core_adapter::flow_context(), host.as_ref(), batch_v);
         assert!(ok.is_ok(), "WO-140 with etl.write executes: {ok:?}");
         assert!(backup_db_path(&run_dir, &batch).exists());
         drop(_guard);

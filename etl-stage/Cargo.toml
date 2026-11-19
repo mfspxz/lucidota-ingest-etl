@@ -6,7 +6,7 @@ edition = "2021"
 # Phase D stage: the staging stage (phases 10-11) — search index +
 # FTS/graph state — composing the wired phase-10/11 units (plus
 # phase-9 u7 for post-write consistency) through organelle-core-adapter
-# on the etl-host Host, with explicit mapper functions and real SQLite
+# on the ETL host, with explicit mapper functions and real SQLite
 # writes against the WORKING DB copy ONLY (never the canonical DB; see
 # db.rs for the fail-closed path guard). Batch validation ADOPTS the
 # krx-etl checks library (WO-111); the run receipt adopts the krx-etl
@@ -20,7 +20,6 @@ organelle-host = { path = "../../organelles/crates/organelle-host" }
 organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
 organelle-core-adapter = { path = "../organelle-core-adapter" }
 organelle-contracts = { path = "../organelle-contracts" }
-etl-host = { path = "../etl-host" }
 assembly-phase9 = { package = "assembly-phase-9", path = "../assemblies/etl-wire-phase-9" }
 assembly-phase10 = { package = "assembly-phase-10", path = "../assemblies/etl-wire-phase-10" }
 assembly-phase11 = { package = "assembly-phase-11", path = "../assemblies/etl-wire-phase-11" }

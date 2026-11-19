@@ -65,7 +65,7 @@ fn org_err(unit: &'static str, e: OrganelleError) -> CustodyError {
 #[derive(Debug, Clone)]
 pub struct CustodyConfig {
     /// Run directory. CWD MUST equal this (u2's `cas/` + u4's
-    /// `dedup_store.db` are process-relative). Created by `etl_host`.
+    /// `dedup_store.db` are process-relative). Created by `organelle_core_adapter::build_host`.
     pub run_dir: PathBuf,
     /// u1 scan root (absolute).
     pub source_root: PathBuf,
@@ -485,8 +485,8 @@ mod tests {
     }
 
     fn test_host(run_dir: &PathBuf) -> Arc<Host> {
-        let host = etl_host::build_host(run_dir).expect("build host");
-        etl_host::register_etl_organelles(&host, cas_root(run_dir).to_str().unwrap())
+        let host = organelle_core_adapter::build_host(run_dir).expect("build host");
+        organelle_core_adapter::register_etl_organelles(&host, cas_root(run_dir).to_str().unwrap())
             .expect("register");
         host
     }
@@ -520,7 +520,7 @@ mod tests {
         let config = test_config(&run_dir, &src, "run-flow-1");
         let host = test_host(&run_dir);
         let _guard = CwdGuard::enter(&run_dir);
-        let run = run_custody(&host, &config, &etl_host::flow_context()).expect("flow runs");
+        let run = run_custody(&host, &config, &organelle_core_adapter::flow_context()).expect("flow runs");
         assert_eq!(run.discovered, 3);
         assert_eq!(run.outcomes.len(), 3);
         assert!(run.quarantined.is_empty());
@@ -548,7 +548,7 @@ mod tests {
         let src = fixture_corpus(&run_dir);
         let host = test_host(&run_dir);
         let _guard = CwdGuard::enter(&run_dir);
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         let run1 = run_custody(&host, &test_config(&run_dir, &src, "run-double-1"), &ctx)
             .expect("first run");
         assert!(run1.outcomes.iter().all(|o| !o.already_present));
@@ -576,7 +576,7 @@ mod tests {
         let config = test_config(&run_dir, &src, "run-cwd-1");
         let host = test_host(&run_dir);
         // No CwdGuard: CWD is the cargo test working dir, not run_dir.
-        let err = run_custody(&host, &config, &etl_host::flow_context()).unwrap_err();
+        let err = run_custody(&host, &config, &organelle_core_adapter::flow_context()).unwrap_err();
         assert!(
             matches!(err, CustodyError::CwdMismatch { .. }),
             "expected CwdMismatch, got {err}"
@@ -597,7 +597,7 @@ mod tests {
             size_bytes: 0,
         }];
         let (outcomes, quarantined, _) =
-            process_sources(&host, &config, &adapters, &etl_host::flow_context(), &sources)
+            process_sources(&host, &config, &adapters, &organelle_core_adapter::flow_context(), &sources)
                 .expect("process runs");
         assert!(outcomes.is_empty());
         assert_eq!(quarantined.len(), 1);
@@ -614,7 +614,7 @@ mod tests {
         // u4 needs a host ref for the call; a NullHost-equivalent is
         // fine (adapted units never call the host). Use a real host
         // for protocol uniformity.
-        let host = etl_host::build_host(&run_dir).expect("build host");
+        let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
         let doc = serde_json::json!({
             "source_id": "sid",
             "uri": "file:///x",
@@ -622,9 +622,9 @@ mod tests {
             "landed_path": "/x",
             "discovered_at": 0
         });
-        let denied = call_unit(&adapters.dedup, &etl_host::read_context(), host.as_ref(), doc.clone());
+        let denied = call_unit(&adapters.dedup, &organelle_core_adapter::read_context(), host.as_ref(), doc.clone());
         assert!(denied.is_err(), "u4 without etl.write must deny");
-        let ok = call_unit(&adapters.dedup, &etl_host::flow_context(), host.as_ref(), doc);
+        let ok = call_unit(&adapters.dedup, &organelle_core_adapter::flow_context(), host.as_ref(), doc);
         assert!(ok.is_ok(), "u4 with etl.write executes: {ok:?}");
         drop(_guard);
         let _ = std::fs::remove_dir_all(&run_dir);

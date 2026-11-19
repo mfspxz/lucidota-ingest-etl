@@ -1,7 +1,6 @@
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
 use organelle_contracts::SourceDoc;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use rusqlite::{params, Connection};
 
 /// DuplicateDetection: WO-043 (wiring): re-implement the accepted WO-043 DuplicateDetection as a typed organelle with input %global:SourceDoc and output %global:SourceDoc.
@@ -9,13 +8,6 @@ use rusqlite::{params, Connection};
 /// [EXTEND] EXTEND krx-dedup algorithm (blake2b in krx's domain; ETL ids stay SHA-256): reuse the algorithm, SQLite-backed store is the ETL's own.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DuplicateDetection;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct DedupState {
-    source_id: String,
-    uri: String,
-    content_hash: String,
-}
 
 impl Organelle for DuplicateDetection {
     fn name(&self) -> &str {
@@ -64,7 +56,7 @@ impl Organelle for DuplicateDetection {
         // 4. Same filename different content: uri exists, content_hash differs.
         // 5. Renamed source identical content: uri differs, content_hash matches.
 
-        let mut is_duplicate = false;
+        let mut _is_duplicate = false;
 
         // Check content hash (covers 1, 3, 5)
         let content_exists: bool = conn.query_row(
@@ -88,7 +80,7 @@ impl Organelle for DuplicateDetection {
         ).unwrap_or(false);
 
         if content_exists || source_exists || uri_exists {
-            is_duplicate = true;
+            _is_duplicate = true;
         }
 
         // Update store with current doc

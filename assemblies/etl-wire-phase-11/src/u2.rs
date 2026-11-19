@@ -41,7 +41,7 @@ impl Organelle for DeadLetterHandling {
         }
 
         let input_batch_val = &inputs[0].data;
-        let mut batch: Batch = serde_json::from_value(input_batch_val.clone())
+        let batch: Batch = serde_json::from_value(input_batch_val.clone())
             .map_err(|e| OrganelleError::ExecutionFailed(format!("Failed to deserialize Batch: {}", e)))?;
 
         // WO-121 Logic: If a batch is marked as Quarantined, it is treated as a dead letter.

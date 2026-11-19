@@ -1,7 +1,7 @@
 //! etl-harness: the harness stage (integration programme phases 14–15).
 //!
 //! Composes the wired phase-14/15 units (WO-150–159, WO-160–166)
-//! through `organelle-core-adapter` on the `etl-host` Host, with
+//! through `organelle-core-adapter` on the ETL host, with
 //! explicit, tested mapper functions for the units' Batch/Text shapes
 //! (see `mappers` and INTEGRATION-NOTE.md §3).
 //!

@@ -5,7 +5,7 @@
 //! taxonomy, golden tests) and phase-5 units (WO-060–066: chunking
 //! spec, chunk ids, offsets, overlap, cross-chunk context,
 //! reconciliation, quality ledger) through `organelle-core-adapter`
-//! on the `etl-host` Host, with explicit, tested mapper functions for
+//! on the ETL host, with explicit, tested mapper functions for
 //! the units' shape divergences (see `mappers` and
 //! INTEGRATION-NOTE.md §3).
 //!

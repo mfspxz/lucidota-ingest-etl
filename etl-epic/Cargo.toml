@@ -6,7 +6,7 @@ edition = "2021"
 # The epic stage (integration programme epic units WO-171-179 —
 # historical reconstruction: audit, export, dedup, health, release)
 # composing the wired epic units through organelle-core-adapter on the
-# etl-host Host, with explicit mapper functions for the units'
+# ETL host, with explicit mapper functions for the units'
 # Text/Triple/Batch shapes. Includes the krx-dedup algorithm adopted as
 # a pattern (WO-173: seen-set + JSONL append + fail-closed load) in
 # dedup.rs. See INTEGRATION-NOTE.md §3/§5/§6.
@@ -17,7 +17,6 @@ organelle-host = { path = "../../organelles/crates/organelle-host" }
 organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
 organelle-core-adapter = { path = "../organelle-core-adapter" }
 organelle-contracts = { path = "../organelle-contracts" }
-etl-host = { path = "../etl-host" }
 assembly-epic = { package = "assembly-epic", path = "../assemblies/etl-wire-epic" }
 serde = { workspace = true }
 serde_json = { workspace = true }

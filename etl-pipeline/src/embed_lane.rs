@@ -57,7 +57,7 @@ use etl_exchange::{
 use etl_embed::cf_provider::{CfEmbedModel, CfProxyProvider, CfProxyProviderPair};
 use organelle_contracts::Chunk;
 use organelle_host::{CallContext, Host};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -498,9 +498,7 @@ impl EmbedProvider for PlanEmbedProvider {
                     }
                     return Ok(out);
                 }
-                Err(ProviderError::QuotaExhausted {
-                    status, detail, ..
-                }) => {
+                Err(ProviderError::QuotaExhausted { detail, .. }) => {
                     let mut state = self.state.lock().map_err(|_| ProviderError::Permanent {
                         detail: "plan provider state poisoned".into(),
                     })?;
@@ -715,6 +713,7 @@ pub fn run_embed_lane(
 mod tests {
     use super::*;
     use etl_embed::EmbedResponse;
+    use std::collections::HashMap;
     use std::collections::VecDeque;
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
@@ -726,7 +725,7 @@ mod tests {
     }
 
     fn test_host(run_dir: &Path) -> Arc<Host> {
-        etl_host::build_host(run_dir).expect("build host")
+        organelle_core_adapter::build_host(run_dir).expect("build host")
     }
 
     fn test_config(run_id: &str) -> EmbedConfig {
@@ -938,7 +937,7 @@ mod tests {
     fn quota_switches_to_next_provider_and_seals() {
         let base = unique_temp_dir("switch");
         let host = test_host(&base.join("run"));
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         let (gemini, gemini_calls) = ScriptedProvider::new(
             "gemini",
             "gemini-embedding-001",
@@ -1008,7 +1007,7 @@ mod tests {
     fn mixed_model_run_records_two_provenance_triples() {
         let base = unique_temp_dir("mixed");
         let host = test_host(&base.join("run"));
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         // Gemini serves the first batch, then quotas; Mistral serves the
         // rest. batch_size 2 over 6 chunks = 3 batches.
         let (gemini, _) = ScriptedProvider::new(
@@ -1067,7 +1066,7 @@ mod tests {
     fn plan_exhaustion_seals_with_failed_chunks() {
         let base = unique_temp_dir("exhaust");
         let host = test_host(&base.join("run"));
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         let (gemini, _) = ScriptedProvider::new(
             "gemini",
             "gemini-embedding-001",
@@ -1126,7 +1125,7 @@ mod tests {
     fn done_set_filter_skips_embedded_chunks() {
         let base = unique_temp_dir("doneset");
         let host = test_host(&base.join("run"));
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         let (mistral, mistral_calls) = ScriptedProvider::new(
             "mistral",
             "mistral-embed",
@@ -1166,7 +1165,7 @@ mod tests {
     fn skip_file_prefilter_counts_resume_as_skipped() {
         let base = unique_temp_dir("skipfilter");
         let host = test_host(&base.join("run"));
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         // Skip file: c1 embedded (skip), c2 rejected (re-submit), c3
         // embedded (skip).
         let skip_path = base.join("fb-run-fb-mistral-done.jsonl");
@@ -1220,7 +1219,7 @@ mod tests {
     fn crash_seam_aborts_without_sealing() {
         let base = unique_temp_dir("crash");
         let host = test_host(&base.join("run"));
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         let (mistral, mistral_calls) = ScriptedProvider::new(
             "mistral",
             "mistral-embed",
@@ -1262,7 +1261,7 @@ mod tests {
     fn empty_input_seals_empty() {
         let base = unique_temp_dir("empty");
         let host = test_host(&base.join("run"));
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         let (mistral, mistral_calls) = ScriptedProvider::new(
             "mistral",
             "mistral-embed",

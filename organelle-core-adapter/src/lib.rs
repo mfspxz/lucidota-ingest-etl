@@ -21,6 +21,17 @@ use organelle_manifest::{
 };
 use serde_json::Value;
 
+pub mod host;
+
+// The ETL host configuration (folded in from the `etl-host` crate,
+// chimney-10x lane A3): the configured `organelle_host::Host` the
+// pipeline stages share. Re-exported at the root so the stage crates
+// keep one-token call sites (`organelle_core_adapter::build_host`).
+pub use host::{
+    build_host, flow_context, read_context, register_etl_organelles, CAP_CAS_WRITE, CAP_ETL_WRITE,
+    CAP_KE_WRITE, EGRESS_HOSTS,
+};
+
 /// The only op an adapted unit exposes. organelle-core units have one
 /// entry point (`execute`); the adapter does not invent more.
 pub const OP_EXECUTE: &str = "execute";

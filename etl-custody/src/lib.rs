@@ -1,7 +1,7 @@
 //! etl-custody: the custody stage (integration programme phases 1–3).
 //!
 //! Composes the wired phase-3 units (WO-040–045) through
-//! `organelle-core-adapter` on the `etl-host` Host, with explicit,
+//! `organelle-core-adapter` on the ETL host, with explicit,
 //! tested mapper functions for the three JSON schemas that share the
 //! name "SourceDoc" (see `mappers` and INTEGRATION-NOTE.md §3).
 //!

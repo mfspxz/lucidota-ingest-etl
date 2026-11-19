@@ -4,7 +4,7 @@
 //! out (output hash, recomputed by the pipeline — never claimed by the
 //! stage), row counts, check results, and timing. `receipt_id` is the
 //! blake2b-256 of the canonical receipt payload, so any edit breaks
-//! `verify()`. Same conventions as `ingest_core::receipt`.
+//! `verify()`. Same conventions as `crate::hash`.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -82,7 +82,7 @@ impl StageReceipt {
             "started_at": self.started_at.to_rfc3339(),
             "finished_at": self.finished_at.to_rfc3339(),
         });
-        ingest_core::receipt::content_hash(v.to_string().as_bytes())
+        crate::hash::content_hash(v.to_string().as_bytes())
     }
 
     /// Recompute the receipt id from the sealed fields. False means the

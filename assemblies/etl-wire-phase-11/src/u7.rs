@@ -1,7 +1,7 @@
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
 use organelle_contracts::{stable_id, Batch, Stage};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 /// A single structured log record emitted by the structured-logging organelle.
 /// Every record is a queryable JSON object: op, ids, outcome, duration.
@@ -146,6 +146,7 @@ impl Organelle for StructuredLogging {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn sample_batch() -> Batch {
         Batch {

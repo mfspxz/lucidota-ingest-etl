@@ -234,7 +234,7 @@ mod tests {
         let a = adapted_phase9();
         let run_dir = std::env::temp_dir()
             .join(format!("etl_embed_u3_{}", std::process::id()));
-        let host = etl_host::build_host(&run_dir).unwrap();
+        let host = organelle_core_adapter::build_host(&run_dir).unwrap();
         let input = serde_json::json!({
             "chunk_id": "c1",
             "vector_id": "v1",
@@ -243,7 +243,7 @@ mod tests {
         });
         let err = call_unit(
             &a.validation,
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             host.as_ref(),
             input,
         )

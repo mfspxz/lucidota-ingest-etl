@@ -22,4 +22,4 @@ unicode-normalization = { workspace = true }
 rusqlite = { version = "0.38", features = ["bundled", "backup"] }
 
 [dev-dependencies]
-etl-host = { path = "../etl-host" }
+organelle-core-adapter = { path = "../organelle-core-adapter" }

@@ -369,7 +369,7 @@ mod tests {
         let c = adapted_consistency();
         let run_dir =
             std::env::temp_dir().join(format!("etl_stage_u7_{}", std::process::id()));
-        let host = etl_host::build_host(&run_dir).unwrap();
+        let host = organelle_core_adapter::build_host(&run_dir).unwrap();
         let emb = organelle_contracts::Embedding {
             chunk_id: "c1".into(),
             vector_id: "v1".into(),
@@ -384,7 +384,7 @@ mod tests {
                 "vector_chunk_ids": ["c1"],
             }
         });
-        let err = call_unit(&c, &etl_host::flow_context(), host.as_ref(), payload).unwrap_err();
+        let err = call_unit(&c, &organelle_core_adapter::flow_context(), host.as_ref(), payload).unwrap_err();
         assert!(format!("{err:?}").contains("c2"), "{err:?}");
         let _ = std::fs::remove_dir_all(&run_dir);
     }

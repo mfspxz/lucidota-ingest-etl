@@ -33,7 +33,7 @@ impl Record {
         // serde_json::Map is a BTreeMap (preserve_order off): keys sort,
         // so to_string is canonical for a given Value.
         let canonical = serde_json::to_string(&payload).unwrap_or_default();
-        let id = ingest_core::receipt::content_hash(canonical.as_bytes());
+        let id = crate::hash::content_hash(canonical.as_bytes());
         Record { id, payload }
     }
 }
@@ -60,7 +60,7 @@ pub struct Metrics {
 /// stage that mutates a payload without touching the id is still caught.
 pub fn hash_records(records: &[Record]) -> String {
     let canonical = serde_json::to_string(records).unwrap_or_default();
-    ingest_core::receipt::content_hash(canonical.as_bytes())
+    crate::hash::content_hash(canonical.as_bytes())
 }
 
 #[derive(Debug, Error)]

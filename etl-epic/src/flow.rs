@@ -532,7 +532,7 @@ mod tests {
         let dir = std::env::temp_dir()
             .join(format!("etl_epic_host_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        etl_host::build_host(&dir).expect("build host")
+        organelle_core_adapter::build_host(&dir).expect("build host")
     }
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
@@ -644,7 +644,7 @@ mod tests {
         let run_dir = unique_temp_dir("flow");
         let config = test_config(&run_dir);
         let host = test_host("flow");
-        let run = run_epic(&host, &config, &etl_host::flow_context()).expect("epic runs");
+        let run = run_epic(&host, &config, &organelle_core_adapter::flow_context()).expect("epic runs");
         assert_eq!(run.steps.len(), 9);
         assert_eq!(run.verdict, EpicVerdict::Incomplete);
         assert!(run.receipt.verify(), "run receipt verifies");
@@ -685,7 +685,7 @@ mod tests {
         let mut config = test_config(&run_dir);
         config.artifacts[1].content = r#"{"build_id": "b-OLD", "config_fingerprint": "fp-1"}"#.into();
         let host = test_host("stale");
-        let run = run_epic(&host, &config, &etl_host::flow_context()).expect("epic runs");
+        let run = run_epic(&host, &config, &organelle_core_adapter::flow_context()).expect("epic runs");
         assert_eq!(run.verdict, EpicVerdict::Blocked);
         assert!(!run.manifest_verified);
         let manifest = run.steps.iter().find(|s| s.wo == "WO-177").unwrap();
@@ -702,10 +702,10 @@ mod tests {
         let run_dir = unique_temp_dir("rerun");
         let config = test_config(&run_dir);
         let host = test_host("rerun");
-        let run1 = run_epic(&host, &config, &etl_host::flow_context()).expect("run 1");
+        let run1 = run_epic(&host, &config, &organelle_core_adapter::flow_context()).expect("run 1");
         assert_eq!(run1.triples_out.len(), 4);
         assert_eq!(run1.already_seen, 0);
-        let run2 = run_epic(&host, &config, &etl_host::flow_context()).expect("run 2");
+        let run2 = run_epic(&host, &config, &organelle_core_adapter::flow_context()).expect("run 2");
         // All 5 post-filter triples were already seen in run 1.
         assert_eq!(run2.already_seen, 5);
         assert_eq!(run2.duplicates_merged, 0);
@@ -724,7 +724,7 @@ mod tests {
         .unwrap();
         let config = test_config(&run_dir);
         let host = test_host("corrupt");
-        let err = run_epic(&host, &config, &etl_host::flow_context()).unwrap_err();
+        let err = run_epic(&host, &config, &organelle_core_adapter::flow_context()).unwrap_err();
         assert!(matches!(err, EpicError::Dedup(_)), "got {err}");
         let _ = std::fs::remove_dir_all(&run_dir);
     }
@@ -736,7 +736,7 @@ mod tests {
         let run_dir = unique_temp_dir("nocaps");
         let config = test_config(&run_dir);
         let host = test_host("nocaps");
-        let run = run_epic(&host, &config, &etl_host::read_context()).expect("epic runs");
+        let run = run_epic(&host, &config, &organelle_core_adapter::read_context()).expect("epic runs");
         assert_eq!(run.steps.len(), 9);
         let _ = std::fs::remove_dir_all(&run_dir);
     }

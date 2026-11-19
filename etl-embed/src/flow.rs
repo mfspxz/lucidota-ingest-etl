@@ -548,7 +548,7 @@ mod tests {
     }
 
     fn test_host(run_dir: &std::path::Path) -> Arc<Host> {
-        etl_host::build_host(run_dir).expect("build host")
+        organelle_core_adapter::build_host(run_dir).expect("build host")
     }
 
     fn test_config(run_id: &str) -> EmbedConfig {
@@ -696,7 +696,7 @@ mod tests {
         let run = run_embed(
             &host,
             &test_config("run-e2e-1"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &FakeProvider::new(8),
             &chunks,
         )
@@ -731,7 +731,7 @@ mod tests {
         let run = run_embed(
             &host,
             &cfg,
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &FailingProvider { status: Some(503) },
             &chunks,
         )
@@ -757,7 +757,7 @@ mod tests {
         let run = run_embed(
             &host,
             &test_config("run-flaky-1"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &provider,
             &chunks,
         )
@@ -780,7 +780,7 @@ mod tests {
         let run = run_embed(
             &host,
             &test_config("run-reject-1"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &provider,
             &chunks,
         )
@@ -806,7 +806,7 @@ mod tests {
         let run = run_embed(
             &host,
             &test_config("run-poison-1"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &provider,
             &chunks,
         )
@@ -832,7 +832,7 @@ mod tests {
         let err = run_embed(
             &host,
             &test_config("run-dupe-1"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &FakeProvider::new(4),
             &chunks,
         )
@@ -851,7 +851,7 @@ mod tests {
         let err = run_embed(
             &host,
             &test_config("run-broken-1"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &BrokenProvider,
             &chunks,
         )
@@ -868,7 +868,7 @@ mod tests {
         let run = run_embed(
             &host,
             &test_config("run-empty-1"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &FakeProvider::new(4),
             &[],
         )
@@ -922,7 +922,7 @@ mod tests {
         let run = run_embed(
             &host,
             &cfg,
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &provider,
             &chunks,
         )
@@ -957,7 +957,7 @@ mod tests {
         let run = run_embed(
             &host,
             &test_config("run-prov-1"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &FakeProvider::new(8),
             &chunks,
         )

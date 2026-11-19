@@ -1,7 +1,6 @@
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
 use organelle_contracts::Embedding;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 /// A single FTS5 row keyed by chunk_id, carrying the chunk text for BM25.
 #[derive(Debug, Clone, Serialize, Deserialize)]

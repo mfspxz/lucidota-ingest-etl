@@ -2,7 +2,7 @@
 //!
 //! Composes the wired phase-10/11 units (WO-110–118, WO-120–128) plus
 //! phase-9 u7 (WO-106, post-write consistency) through
-//! `organelle-core-adapter` on the `etl-host` Host, with explicit,
+//! `organelle-core-adapter` on the ETL host, with explicit,
 //! tested mapper functions and real SQLite writes against the WORKING
 //! DB copy ONLY (see `db` for the fail-closed canonical-DB guard).
 //!

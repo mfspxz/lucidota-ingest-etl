@@ -22,7 +22,7 @@
 //!   (exit 2). The canonical DB is DENYLISTED (exit 2, refusing).
 
 use etl_load_embeddings::{
-    is_canonical_db, load_embeddings, ConfigError, LoadConfig, LoadError,
+    is_canonical_db, load_embeddings, LoadConfig, LoadError,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;

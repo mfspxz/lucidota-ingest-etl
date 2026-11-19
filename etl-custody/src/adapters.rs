@@ -17,8 +17,9 @@
 //! * u6 SourceDeletion — ReadOnly (emits a Batch; deletes nothing —
 //!   the batch is an invalidation record, not a filesystem delete).
 //!
-//! Codons match phase-a-proof (sd/rl/rv/dd/ii/sl) so the two harnesses
-//! agree on unit identity.
+//! Codons match the Phase A proof
+//! (`organelle-core-adapter/tests/phase_a_proof.rs`: sd/rl/rv/dd/ii/sl)
+//! so the two harnesses agree on unit identity.
 
 use organelle_core::{MutationClass as CoreMutation, Organelle as CoreOrganelle};
 use organelle_core_adapter::{CoreAdapter, OP_EXECUTE};
@@ -60,7 +61,7 @@ pub fn adapted_phase3() -> AdaptedPhase3 {
             Box::new(assembly::u2::RawLanding),
             "rl",
             CoreMutation::Write,
-            Some(etl_host::CAP_ETL_WRITE),
+            Some(organelle_core_adapter::CAP_ETL_WRITE),
         ),
         verification: adapt(
             Box::new(assembly::u3::RawVerification),
@@ -72,7 +73,7 @@ pub fn adapted_phase3() -> AdaptedPhase3 {
             Box::new(assembly::u4::DuplicateDetection),
             "dd",
             CoreMutation::Write,
-            Some(etl_host::CAP_ETL_WRITE),
+            Some(organelle_core_adapter::CAP_ETL_WRITE),
         ),
         idempotency: adapt(
             Box::new(assembly::u5::IdempotentIngestion),
@@ -131,7 +132,7 @@ mod tests {
         assert_eq!(m.authority.mutation_class, ManifestMutation::Write);
         assert_eq!(
             m.authority.required_capability.as_deref(),
-            Some(etl_host::CAP_ETL_WRITE)
+            Some(organelle_core_adapter::CAP_ETL_WRITE)
         );
         // And the UNIT still declares ReadOnly — the lie is in the
         // unit, the truth is in the adapter. If the unit is ever
@@ -151,7 +152,7 @@ mod tests {
         assert_eq!(m.authority.mutation_class, ManifestMutation::Write);
         assert_eq!(
             m.authority.required_capability.as_deref(),
-            Some(etl_host::CAP_ETL_WRITE)
+            Some(organelle_core_adapter::CAP_ETL_WRITE)
         );
     }
 

@@ -6,7 +6,7 @@ edition = "2021"
 # Phase D stage: the extract stage (phases 6-8) — extraction (WO-070-077)
 # + entity resolution (WO-080-087) + bitemporal graph (WO-090-095) —
 # composing the wired phase-6, phase-7 and phase-8 units through
-# organelle-core-adapter on the etl-host Host, with explicit mapper
+# organelle-core-adapter on the ETL host, with explicit mapper
 # functions for the units' shape divergences (u6 phase 6 emits triples
 # in HashMap order; u3 phase 7 and u3 phase 8 smuggle reports in extra
 # JSON fields; u5 phase 7 takes a {candidates} wrapper; u5 phase 8
@@ -19,7 +19,6 @@ organelle-host = { path = "../../organelles/crates/organelle-host" }
 organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
 organelle-core-adapter = { path = "../organelle-core-adapter" }
 organelle-contracts = { path = "../organelle-contracts" }
-etl-host = { path = "../etl-host" }
 assembly-phase-6 = { package = "assembly-phase-6", path = "../assemblies/etl-wire-phase-6" }
 assembly-phase-7 = { package = "assembly-phase-7", path = "../assemblies/etl-wire-phase-7" }
 assembly-phase-8 = { package = "assembly-phase-8", path = "../assemblies/etl-wire-phase-8" }

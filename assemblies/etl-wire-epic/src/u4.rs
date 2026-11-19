@@ -1,5 +1,5 @@
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
-use organelle_contracts::{Triple, State};
+use organelle_contracts::Triple;
 use serde::{Deserialize, Serialize};
 
 /// EvidenceBackedAgentExtraction: WO-174 (wiring): re-implement the accepted WO-174 EvidenceBackedAgentExtraction as a typed organelle with input %global:Triple and output %global:Triple. Evidence-backed agent extraction: agent-extracted facts become triples only with evidence anchors; the shard-number actor weakness (WO-174) is flagged, not fixed here. [PORT] PORT hypertimeline agent-facts: verify against the model at integration.

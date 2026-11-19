@@ -42,7 +42,7 @@ impl RunManifest {
             "receipt_ids": receipt_ids,
             "sealed_at": self.sealed_at.to_rfc3339(),
         });
-        ingest_core::receipt::content_hash(v.to_string().as_bytes())
+        crate::hash::content_hash(v.to_string().as_bytes())
     }
 
     /// Full verification: manifest hash, every receipt hash, every chain

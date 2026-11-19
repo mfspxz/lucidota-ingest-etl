@@ -47,15 +47,15 @@ impl Organelle for Backpressure {
         let depth = batch.batch_id.len(); 
         let threshold = 16;
         
-        let mut state = AimdState {
+        let mut _state = AimdState {
             current_window: 10.0,
             last_depth: 0,
         };
 
         if depth < threshold {
-            state.current_window += 1.0;
+            _state.current_window += 1.0;
         } else {
-            state.current_window *= 0.5;
+            _state.current_window *= 0.5;
         }
 
         // The backpressure organelle acts as a pass-through for the Batch 

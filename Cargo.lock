@@ -797,7 +797,6 @@ version = "0.1.0"
 dependencies = [
  "assembly-phase-1",
  "assembly-phase-3",
- "etl-host",
  "organelle-contracts",
  "organelle-core",
  "organelle-core-adapter",
@@ -814,7 +813,6 @@ name = "etl-embed"
 version = "0.1.0"
 dependencies = [
  "assembly-phase-9",
- "etl-host",
  "organelle-contracts",
  "organelle-core",
  "organelle-core-adapter",
@@ -831,7 +829,6 @@ name = "etl-epic"
 version = "0.1.0"
 dependencies = [
  "assembly-epic",
- "etl-host",
  "organelle-contracts",
  "organelle-core",
  "organelle-core-adapter",
@@ -861,7 +858,6 @@ dependencies = [
  "assembly-phase-6",
  "assembly-phase-7",
  "assembly-phase-8",
- "etl-host",
  "organelle-contracts",
  "organelle-core",
  "organelle-core-adapter",
@@ -879,7 +875,6 @@ version = "0.1.0"
 dependencies = [
  "assembly-phase-12",
  "assembly-phase-13",
- "etl-host",
  "etl-native",
  "organelle-contracts",
  "organelle-core",
@@ -899,7 +894,6 @@ version = "0.1.0"
 dependencies = [
  "assembly-phase-14",
  "assembly-phase-15",
- "etl-host",
  "organelle-contracts",
  "organelle-core",
  "organelle-core-adapter",
@@ -909,17 +903,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "etl-host"
-version = "0.1.0"
-dependencies = [
- "krx-organelles",
- "organelle-host",
- "organelle-manifest",
- "ref-file-cas",
- "serde_json",
 ]
 
 [[package]]
@@ -940,8 +923,8 @@ name = "etl-native"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "etl-host",
  "organelle-contracts",
+ "organelle-core-adapter",
  "organelle-host",
  "organelle-manifest",
  "pl",
@@ -958,7 +941,6 @@ version = "0.1.0"
 dependencies = [
  "assembly-phase-4",
  "assembly-phase-5",
- "etl-host",
  "organelle-contracts",
  "organelle-core",
  "organelle-core-adapter",
@@ -979,10 +961,10 @@ dependencies = [
  "etl-exchange",
  "etl-extract",
  "etl-guard",
- "etl-host",
  "etl-parse",
  "etl-stage",
  "organelle-contracts",
+ "organelle-core-adapter",
  "organelle-host",
  "rusqlite",
  "serde",
@@ -998,7 +980,6 @@ dependencies = [
  "assembly-phase-10",
  "assembly-phase-11",
  "assembly-phase-9",
- "etl-host",
  "krx-etl",
  "organelle-contracts",
  "organelle-core",
@@ -1558,7 +1539,6 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "digest 0.10.7",
- "ingest-core",
  "ingest-etl",
  "serde",
  "serde_json",
@@ -1568,19 +1548,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "ingest-core"
-version = "0.1.0"
-dependencies = [
- "blake2",
- "digest 0.10.7",
-]
-
-[[package]]
 name = "ingest-etl"
 version = "0.1.0"
 dependencies = [
+ "blake2",
  "chrono",
- "ingest-core",
+ "digest 0.10.7",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2026,10 +1999,15 @@ dependencies = [
 name = "organelle-core-adapter"
 version = "0.1.0"
 dependencies = [
+ "assembly-phase-3",
+ "krx-organelles",
+ "organelle-contracts",
  "organelle-core",
  "organelle-host",
  "organelle-manifest",
+ "ref-file-cas",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -2082,20 +2060,6 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
-
-[[package]]
-name = "phase-a-proof"
-version = "0.1.0"
-dependencies = [
- "assembly-phase-3",
- "organelle-contracts",
- "organelle-core",
- "organelle-core-adapter",
- "organelle-host",
- "organelle-manifest",
- "serde_json",
- "sha2 0.10.9",
-]
 
 [[package]]
 name = "phf"

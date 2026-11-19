@@ -327,8 +327,8 @@ fn drain(plan: &FallbackPlan, step: usize) {
 fn g1_6_mixed_model_full_pipeline_double_ingest() {
     let run_dir = unique_temp_dir("g16");
     let src = gate_corpus(&run_dir);
-    let host = etl_host::build_host(&run_dir).expect("build host");
-    let ctx = etl_host::flow_context();
+    let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
+    let ctx = organelle_core_adapter::flow_context();
     let _guard = CwdGuard::enter(&run_dir);
     let state_dir = run_dir.join("exchange-state");
 
@@ -565,8 +565,8 @@ fn stub_received(scratch: &Path) -> Vec<String> {
 #[test]
 fn g1_7_crash_resume_via_skip_file() {
     let base = unique_temp_dir("g17");
-    let host = etl_host::build_host(&base.join("run")).expect("build host");
-    let ctx = etl_host::flow_context();
+    let host = organelle_core_adapter::build_host(&base.join("run")).expect("build host");
+    let ctx = organelle_core_adapter::flow_context();
     let stub = base.join("stub-fb-embed.py");
     std::fs::write(&stub, STUB_FB_EMBED).unwrap();
     #[cfg(unix)]

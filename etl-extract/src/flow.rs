@@ -674,7 +674,7 @@ mod tests {
     }
 
     fn test_host(run_dir: &PathBuf) -> Arc<Host> {
-        etl_host::build_host(run_dir).expect("build host")
+        organelle_core_adapter::build_host(run_dir).expect("build host")
     }
 
     fn test_config(run_dir: &PathBuf, run_id: &str) -> ExtractConfig {
@@ -712,7 +712,7 @@ mod tests {
         let run = run_extract(
             &host,
             &test_config(&run_dir, "run-extract-1"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &chunks,
         )
         .expect("flow runs");
@@ -776,7 +776,7 @@ mod tests {
             let run = run_extract(
                 &host,
                 &test_config(&run_dir, "run-deterministic"),
-                &etl_host::flow_context(),
+                &organelle_core_adapter::flow_context(),
                 &chunks,
             )
             .expect("flow runs");
@@ -794,7 +794,7 @@ mod tests {
         let run_dir = unique_temp_dir("multiword");
         let host = test_host(&run_dir);
         let a7 = adapted_phase7();
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         let extraction = Extraction {
             extraction_id: "e1".into(),
             chunk_id: "c1".into(),
@@ -897,7 +897,7 @@ mod tests {
         let run_dir = unique_temp_dir("split");
         let host = test_host(&run_dir);
         let a7 = adapted_phase7();
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         let merged = Entity {
             entity_id: "ent-merged".into(),
             canonical_name: "Zack".into(),
@@ -938,7 +938,7 @@ mod tests {
         let run_dir = unique_temp_dir("isa");
         let host = test_host(&run_dir);
         let a8 = adapted_phase8();
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         let bare = Triple {
             subject: "ent-1".into(),
             verb: "is_a".into(),
@@ -1011,7 +1011,7 @@ mod tests {
         let run_dir = unique_temp_dir("u3pass");
         let host = test_host(&run_dir);
         let a6 = adapted_phase6();
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         let extraction = Extraction {
             extraction_id: "e1".into(),
             chunk_id: "c1".into(),

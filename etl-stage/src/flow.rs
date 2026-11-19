@@ -635,7 +635,7 @@ mod tests {
     }
 
     fn test_host(run_dir: &PathBuf) -> Arc<Host> {
-        etl_host::build_host(run_dir).expect("build host")
+        organelle_core_adapter::build_host(run_dir).expect("build host")
     }
 
     fn test_config(db_path: PathBuf, run_id: &str) -> StageConfig {
@@ -683,7 +683,7 @@ mod tests {
         let run = run_stage(
             &host,
             &test_config(db_path.clone(), "run-stage-1"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &items,
         )
         .expect("flow runs");
@@ -735,7 +735,7 @@ mod tests {
         let db = create_test_db(&db_path, false).unwrap();
         drop(db);
         let host = test_host(&dir);
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         let items = sample_items(3);
         let run1 = run_stage(&host, &test_config(db_path.clone(), "run-dbl-1"), &ctx, &items)
             .expect("first run");
@@ -758,7 +758,7 @@ mod tests {
         let db = create_test_db(&db_path, false).unwrap();
         drop(db);
         let host = test_host(&dir);
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         let items = sample_items(3);
         run_stage(&host, &test_config(db_path.clone(), "run-chg-1"), &ctx, &items)
             .expect("first run");
@@ -785,7 +785,7 @@ mod tests {
         let items = sample_items(3);
         let mut cfg = test_config(db_path.clone(), "run-lim-1");
         cfg.max_items = 2;
-        let err = run_stage(&host, &cfg, &etl_host::flow_context(), &items).unwrap_err();
+        let err = run_stage(&host, &cfg, &organelle_core_adapter::flow_context(), &items).unwrap_err();
         assert!(matches!(err, StageError::OverLimit { .. }), "{err}");
         assert_eq!(row_count(&db_path, "embeddings"), 0);
         let _ = std::fs::remove_dir_all(&dir);
@@ -803,7 +803,7 @@ mod tests {
         let err = run_stage(
             &host,
             &test_config(db_path.clone(), "run-dupe-1"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &items,
         )
         .unwrap_err();
@@ -823,7 +823,7 @@ mod tests {
         let mut cfg = test_config(db_path.clone(), "run-dry-1");
         cfg.dry_run = true;
         cfg.wal_mode = false;
-        let run = run_stage(&host, &cfg, &etl_host::flow_context(), &items)
+        let run = run_stage(&host, &cfg, &organelle_core_adapter::flow_context(), &items)
             .expect("dry run completes");
         assert!(run.dry_run);
         assert_eq!(run.outcomes.len(), 3);
@@ -846,7 +846,7 @@ mod tests {
         let err = run_stage(
             &host,
             &test_config(canon, "run-canon-1"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &items,
         )
         .unwrap_err();
@@ -865,7 +865,7 @@ mod tests {
         let run = run_stage(
             &host,
             &test_config(dir.join("does-not-exist.sqlite"), "run-empty-1"),
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &[],
         )
         .expect("empty run completes");
@@ -892,7 +892,7 @@ mod tests {
         ];
         let (out, plan) = plan_invalidation(
             &host,
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             &batch,
             &["s1".to_string()],
             &artifacts,
@@ -921,7 +921,7 @@ mod tests {
             vector_ids: vec!["v1".into()],
             index_keys: vec!["i1".into()],
         }];
-        let (out, plan) = plan_deletion(&host, &etl_host::flow_context(), &batch, &events)
+        let (out, plan) = plan_deletion(&host, &organelle_core_adapter::flow_context(), &batch, &events)
             .expect("plan builds");
         assert_eq!(plan["source_id"], "s1");
         assert_eq!(plan["chunk_ids"], serde_json::json!(["c1", "c2"]));
@@ -1029,7 +1029,7 @@ mod tests {
         let mut cfg = test_config(db_path.clone(), "run-work-dry-1");
         cfg.dry_run = true;
         cfg.wal_mode = false;
-        let run = run_stage(&host, &cfg, &etl_host::flow_context(), &items)
+        let run = run_stage(&host, &cfg, &organelle_core_adapter::flow_context(), &items)
             .expect("dry run against working copy completes");
         assert!(run.dry_run);
         assert_eq!(run.outcomes.len(), 3);

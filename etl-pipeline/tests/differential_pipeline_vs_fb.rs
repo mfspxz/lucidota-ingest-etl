@@ -376,8 +376,8 @@ fn stub_variant_mistral_both_legs_agree() {
     drain(&plan, 0); // NVIDIA
     drain(&plan, 1); // Gemini
     drain(&plan, 3); // Cohere
-    let host = etl_host::build_host(&base.join("run")).expect("build host");
-    let ctx = etl_host::flow_context();
+    let host = organelle_core_adapter::build_host(&base.join("run")).expect("build host");
+    let ctx = organelle_core_adapter::flow_context();
     let lane = EmbedLaneConfig {
         plan,
         factory: Arc::new(FbEmbedProviderFactory {
@@ -587,8 +587,8 @@ fn live_differential(id: EmbedProviderId) {
             drain(&plan, i);
         }
     }
-    let host = etl_host::build_host(&base.join("run")).expect("build host");
-    let ctx = etl_host::flow_context();
+    let host = organelle_core_adapter::build_host(&base.join("run")).expect("build host");
+    let ctx = organelle_core_adapter::flow_context();
     let lane = EmbedLaneConfig {
         plan,
         factory: Arc::new(FbEmbedProviderFactory {

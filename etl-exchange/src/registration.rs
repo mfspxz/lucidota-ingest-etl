@@ -17,7 +17,6 @@
 
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistrationReceipt {
@@ -111,6 +110,7 @@ impl Organelle for ProviderRegistration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn test_provider_registration_execution() {

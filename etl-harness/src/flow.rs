@@ -615,7 +615,7 @@ mod tests {
         let dir = std::env::temp_dir()
             .join(format!("etl_harness_host_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        etl_host::build_host(&dir).expect("build host")
+        organelle_core_adapter::build_host(&dir).expect("build host")
     }
 
     /// The unit's own temporal fixture (phase-14 u7 tests): all five
@@ -691,7 +691,7 @@ mod tests {
     fn harness_run_end_to_end_incomplete_no_gating_failures() {
         let host = test_host("harness_run_end_to_end_incomplete_no_gating_failures");
         let config = test_config();
-        let run = run_harness(&host, &config, &etl_host::flow_context()).expect("harness runs");
+        let run = run_harness(&host, &config, &organelle_core_adapter::flow_context()).expect("harness runs");
         // 17 suites: corpus + 9 phase-14 + 7 phase-15.
         assert_eq!(run.suites.len(), 17);
         assert!(run.gating_failures().is_empty(), "gating failures: {:?}", run.gating_failures());
@@ -726,7 +726,7 @@ mod tests {
         let host = test_host("failed_release_manifest_blocks_release");
         let mut config = test_config();
         config.release_manifest.actual_counts = serde_json::json!({"chunks": 3, "triples": 8});
-        let run = run_harness(&host, &config, &etl_host::flow_context()).expect("harness runs");
+        let run = run_harness(&host, &config, &organelle_core_adapter::flow_context()).expect("harness runs");
         assert_eq!(run.verdict, HarnessVerdict::Blocked);
         let rv = run.release_verdict.as_ref().expect("release verdict");
         assert!(!rv.verified);
@@ -743,7 +743,7 @@ mod tests {
         let mut config = test_config();
         // Collapse r1's interval: valid_from == valid_to.
         config.temporal_records[0].valid_to = config.temporal_records[0].valid_from;
-        let run = run_harness(&host, &config, &etl_host::flow_context()).expect("harness runs");
+        let run = run_harness(&host, &config, &organelle_core_adapter::flow_context()).expect("harness runs");
         assert_eq!(run.verdict, HarnessVerdict::Blocked);
         let temporal = run.suites.iter().find(|s| s.wo == "WO-156").unwrap();
         assert_eq!(temporal.status, SuiteStatus::Failed);
@@ -754,8 +754,8 @@ mod tests {
     fn corpus_is_deterministic_for_a_seed() {
         let host = test_host("corpus_is_deterministic_for_a_seed");
         let config = test_config();
-        let run1 = run_harness(&host, &config, &etl_host::flow_context()).expect("run 1");
-        let run2 = run_harness(&host, &config, &etl_host::flow_context()).expect("run 2");
+        let run1 = run_harness(&host, &config, &organelle_core_adapter::flow_context()).expect("run 1");
+        let run2 = run_harness(&host, &config, &organelle_core_adapter::flow_context()).expect("run 2");
         assert_eq!(run1.corpus_batch, run2.corpus_batch);
         assert_eq!(run1.receipt.receipts.len(), run2.receipt.receipts.len());
     }
@@ -766,7 +766,7 @@ mod tests {
         // works under the read-only context.
         let host = test_host("harness_needs_no_capabilities");
         let config = test_config();
-        let run = run_harness(&host, &config, &etl_host::read_context()).expect("harness runs");
+        let run = run_harness(&host, &config, &organelle_core_adapter::read_context()).expect("harness runs");
         assert_eq!(run.suites.len(), 17);
     }
 }

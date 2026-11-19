@@ -1,7 +1,6 @@
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
-use organelle_contracts::{Triple, State, EvidenceAnchor};
+use organelle_contracts::{Triple, State};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 
 /// Provenance classification for a timestamp.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -25,23 +24,6 @@ pub struct TimestampMetadata {
 /// and its source; estimated timestamps stay estimated.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimestampProvenance;
-
-impl TimestampProvenance {
-    /// Hand-rolled date parser to determine if a string is a "stated" date.
-    /// This is a simplified implementation of the logic required for WO-172.
-    fn parse_provenance(val: &str) -> TimestampProvenanceType {
-        // If it looks like a standard ISO date or specific format, it's stated.
-        // Otherwise, if it contains keywords like "approx" or "circa", it's estimated.
-        let lower = val.to_lowercase();
-        if lower.contains("approx") || lower.contains("circa") || lower.contains("est") {
-            TimestampProvenanceType::Estimated
-        } else if lower.chars().any(|c| c.is_digit(10)) {
-            TimestampProvenanceType::Stated
-        } else {
-            TimestampProvenanceType::Inferred
-        }
-    }
-}
 
 impl Organelle for TimestampProvenance {
     fn name(&self) -> &str { "timestamp-provenance" }

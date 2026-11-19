@@ -8,4 +8,14 @@ description = "Adapts organelle-core units to the organelle-host protocol (integ
 organelle-core = { path = "../../organelle/core" }
 organelle-host = { path = "../../organelles/crates/organelle-host" }
 organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
+ref-file-cas = { path = "../../organelles/crates/ref-file-cas" }
+krx-organelles = { path = "../../krampus-express/krx-organelles" }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+# Phase A proof (integration programme §5), folded in from the
+# phase-a-proof crate (chimney-10x lane A3): the assembly + contracts
+# the tests/phase_a_proof.rs harness exercises.
+assembly = { package = "assembly-phase-3", path = "../assemblies/etl-wire-phase-3" }
+organelle-contracts = { path = "../organelle-contracts" }
+sha2 = { workspace = true }

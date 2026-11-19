@@ -1,5 +1,5 @@
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
-use organelle_contracts::{Batch, Stage, stable_id};
+use organelle_contracts::{Batch, stable_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -148,6 +148,7 @@ impl Organelle for ExtensionCompatibilityChecks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use organelle_contracts::Stage;
 
     fn sample_batch() -> Batch {
         Batch {

@@ -73,7 +73,7 @@ pub enum PipelineError {
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
     /// Run directory. CWD MUST equal this (custody + guard relative
-    /// paths). Created by `etl_host`.
+    /// paths). Created by `organelle_core_adapter::build_host`.
     pub run_dir: PathBuf,
     /// u1 scan root (absolute).
     pub source_root: PathBuf,
@@ -166,7 +166,7 @@ pub fn run_pipeline(
     // landing) and `sc` (guard checkpoints). Register-if-absent.
     let cas_dir = etl_custody::flow::cas_root(&config.run_dir);
     ensure_registered(host, "fc", |h| {
-        etl_host::register_etl_organelles(h, cas_dir.to_str().unwrap_or_default())
+        organelle_core_adapter::register_etl_organelles(h, cas_dir.to_str().unwrap_or_default())
             .map(|_| ())
     })?;
     ensure_registered(host, "sc", |h| {
@@ -718,10 +718,10 @@ mod tests {
         let run_dir = unique_temp_dir("e2e");
         let src = fixture_corpus(&run_dir);
         let config = test_config(&run_dir, &src, "pipe-e2e-1");
-        let host = etl_host::build_host(&run_dir).expect("build host");
+        let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
         let provider = FakeProvider::new(8);
         let _guard = CwdGuard::enter(&run_dir);
-        let run = run_pipeline(&host, &config, &etl_host::flow_context(), &provider)
+        let run = run_pipeline(&host, &config, &organelle_core_adapter::flow_context(), &provider)
             .expect("pipeline runs");
         assert_eq!(run.custody.discovered, 2);
         assert!(run.accounting_holds(), "pipeline accounting holds");
@@ -741,9 +741,9 @@ mod tests {
     fn double_run_skips_already_staged_chunks() {
         let run_dir = unique_temp_dir("double");
         let src = fixture_corpus(&run_dir);
-        let host = etl_host::build_host(&run_dir).expect("build host");
+        let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
         let provider = FakeProvider::new(8);
-        let ctx = etl_host::flow_context();
+        let ctx = organelle_core_adapter::flow_context();
         let _guard = CwdGuard::enter(&run_dir);
         let run1 = run_pipeline(&host, &test_config(&run_dir, &src, "pipe-dbl-1"), &ctx, &provider)
             .expect("first run");
@@ -768,10 +768,10 @@ mod tests {
         let src = fixture_corpus(&run_dir);
         let mut config = test_config(&run_dir, &src, "pipe-crash-1");
         config.fail_after_stage = Some("parse".to_string());
-        let host = etl_host::build_host(&run_dir).expect("build host");
+        let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
         let provider = FakeProvider::new(8);
         let _guard = CwdGuard::enter(&run_dir);
-        let err = run_pipeline(&host, &config, &etl_host::flow_context(), &provider)
+        let err = run_pipeline(&host, &config, &organelle_core_adapter::flow_context(), &provider)
             .unwrap_err();
         assert!(
             matches!(err, PipelineError::InjectedCrash(ref s) if s == "parse"),

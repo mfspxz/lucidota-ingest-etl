@@ -1,5 +1,5 @@
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
-use organelle_contracts::{Extraction, EvidenceAnchor};
+use organelle_contracts::Extraction;
 use serde::{Deserialize, Serialize};
 
 /// EvidenceAnchoring: WO-073 (wiring): re-implement the accepted WO-073 EvidenceAnchoring as a typed organelle with input %global:Extraction and output %global:Extraction. Evidence anchoring: every extracted entity and triple carries EvidenceAnchors (source_id, chunk_id, byte span) pointing at the exact source text. [PORT] PORT hypertimeline assertion model: verify against the epic data model at integration.
@@ -49,7 +49,7 @@ impl Organelle for EvidenceAnchoring {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use organelle_contracts::{EntityMention, Triple, State};
+    use organelle_contracts::{EntityMention, EvidenceAnchor, Triple, State};
 
     #[test]
     fn membrane_smoke() {

@@ -1,7 +1,6 @@
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
 use organelle_contracts::{stable_id, EvidenceAnchor, State, Triple};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// CanonicalSourceEventIdentity: WO-171 (wiring): re-implement the accepted WO-171 CanonicalSourceEventIdentity as a typed organelle with input %global:Text and output %global:Triple. Canonical source-event identity: event text becomes a Triple with a stable sha256 identity (D1); same event = same id across exports. [PORT] PORT hypertimeline model: verify against the model at integration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +90,7 @@ impl Organelle for CanonicalSourceEventIdentity {
 mod tests {
     use super::*;
     use organelle_contracts::Triple;
+    use sha2::{Digest, Sha256};
 
     fn text_input(s: &str) -> TypedValue {
         TypedValue::new(TypeRef::new(Layer::Global, "Text"), serde_json::json!(s))

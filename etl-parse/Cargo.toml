@@ -6,7 +6,7 @@ edition = "2021"
 # Phase D stage: the parse stage (phases 4-5) — content extraction +
 # normalization (WO-050-055) + chunking (WO-060-066) — composing the
 # wired phase-4 and phase-5 units through organelle-core-adapter on the
-# etl-host Host, with explicit mapper functions for the units' shape
+# ETL host, with explicit mapper functions for the units' shape
 # divergences (u1 parses the URI, not the content; u2 overwrites the
 # format; u5 phase 5 returns a report, not a Chunk). See
 # INTEGRATION-NOTE.md §3 and this crate's mappers.rs.
@@ -17,7 +17,6 @@ organelle-host = { path = "../../organelles/crates/organelle-host" }
 organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
 organelle-core-adapter = { path = "../organelle-core-adapter" }
 organelle-contracts = { path = "../organelle-contracts" }
-etl-host = { path = "../etl-host" }
 assembly-phase-4 = { package = "assembly-phase-4", path = "../assemblies/etl-wire-phase-4" }
 assembly-phase-5 = { package = "assembly-phase-5", path = "../assemblies/etl-wire-phase-5" }
 serde = { workspace = true }

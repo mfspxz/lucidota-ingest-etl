@@ -1,5 +1,5 @@
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
-use organelle_contracts::{Batch, stable_id};
+use organelle_contracts::Batch;
 use serde::{Deserialize, Serialize};
 
 /// ProductionDocumentation: WO-165 (wiring): re-implement the accepted WO-165 ProductionDocumentation as a typed organelle with input %global:Batch and output %global:Batch. Production documentation: the release batch carries its docs (runbook, schema, decisions); docs are generated from the batch, never stale prose. [NEW] NEW: wire in (docs).
@@ -39,7 +39,7 @@ impl Organelle for ProductionDocumentation {
             decisions: vec![format!("Batch {} validated at stage {:?}", batch.batch_id, batch.stage)],
         };
 
-        let docs_json = serde_json::to_value(&docs)
+        let _ = serde_json::to_value(&docs)
             .map_err(|e| OrganelleError::ExecutionFailed(e.to_string()))?;
 
         // The goal states the release batch carries its docs. 

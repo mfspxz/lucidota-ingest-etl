@@ -15,7 +15,7 @@ edition = "2021"
 [dependencies]
 organelle-host = { path = "../../organelles/crates/organelle-host" }
 organelle-contracts = { path = "../organelle-contracts" }
-etl-host = { path = "../etl-host" }
+organelle-core-adapter = { path = "../organelle-core-adapter" }
 etl-custody = { path = "../etl-custody" }
 etl-parse = { path = "../etl-parse" }
 etl-extract = { path = "../etl-extract" }

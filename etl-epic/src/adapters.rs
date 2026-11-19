@@ -187,7 +187,7 @@ mod tests {
             let dir = std::env::temp_dir()
                 .join(format!("etl_epic_drop_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
-            etl_host::build_host(&dir).expect("build host")
+            organelle_core_adapter::build_host(&dir).expect("build host")
         };
         let no_evidence = Triple {
             subject: "Agent".into(),
@@ -200,7 +200,7 @@ mod tests {
         };
         let out = call_unit(
             &a.evidence_filter,
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             host.as_ref(),
             serde_json::to_value(&no_evidence).unwrap(),
         )
@@ -217,7 +217,7 @@ mod tests {
         };
         let out = call_unit(
             &a.evidence_filter,
-            &etl_host::flow_context(),
+            &organelle_core_adapter::flow_context(),
             host.as_ref(),
             serde_json::to_value(&with_evidence).unwrap(),
         )

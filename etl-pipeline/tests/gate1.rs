@@ -34,7 +34,7 @@ use rusqlite::Connection;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -282,10 +282,10 @@ fn g1_2_synthetic_corpus_end_to_end() {
     let run_dir = unique_temp_dir("g12");
     let src = gate_corpus(&run_dir);
     let config = gate_config(&run_dir, &src, "gate1-g12");
-    let host = etl_host::build_host(&run_dir).expect("build host");
+    let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
     let provider = FakeProvider::new(8);
     let _guard = CwdGuard::enter(&run_dir);
-    let run = run_pipeline(&host, &config, &etl_host::flow_context(), &provider)
+    let run = run_pipeline(&host, &config, &organelle_core_adapter::flow_context(), &provider)
         .expect("pipeline runs");
     // Accounting identity (pipeline + every stage).
     assert!(run.accounting_holds(), "pipeline accounting holds");
@@ -369,8 +369,8 @@ fn g1_2_synthetic_corpus_end_to_end() {
 fn g1_3_double_ingest_is_idempotent() {
     let run_dir = unique_temp_dir("g13");
     let src = gate_corpus(&run_dir);
-    let host = etl_host::build_host(&run_dir).expect("build host");
-    let ctx = etl_host::flow_context();
+    let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
+    let ctx = organelle_core_adapter::flow_context();
     let provider = CountingProvider::new(8);
     let _guard = CwdGuard::enter(&run_dir);
     let run1 = run_pipeline(&host, &gate_config(&run_dir, &src, "gate1-g13-1"), &ctx, &provider)
@@ -414,8 +414,8 @@ fn g1_3_double_ingest_is_idempotent() {
 fn g1_4_crash_restart_recovers_cleanly() {
     let run_dir = unique_temp_dir("g14");
     let src = gate_corpus(&run_dir);
-    let host = etl_host::build_host(&run_dir).expect("build host");
-    let ctx = etl_host::flow_context();
+    let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
+    let ctx = organelle_core_adapter::flow_context();
     let provider = FakeProvider::new(8);
     let _guard = CwdGuard::enter(&run_dir);
     // Crash after stage (DB rows written, guard never ran).
@@ -482,10 +482,10 @@ fn g1_5_migration_on_working_db_copy() {
     let src = gate_corpus(&run_dir);
     let mut config = gate_config(&run_dir, &src, "gate1-g15");
     config.db_path = db_copy.clone();
-    let host = etl_host::build_host(&run_dir).expect("build host");
+    let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
     let provider = FakeProvider::new(8);
     let _guard = CwdGuard::enter(&run_dir);
-    let run = run_pipeline(&host, &config, &etl_host::flow_context(), &provider)
+    let run = run_pipeline(&host, &config, &organelle_core_adapter::flow_context(), &provider)
         .expect("pipeline runs against the working copy");
     assert!(run.accounting_holds());
     // Row counts preserved: pre-existing rows + exactly the new ones.
@@ -538,7 +538,7 @@ fn g1_5_migration_on_working_db_copy() {
             wal_mode: false,
             dry_run: true,
         },
-        &etl_host::flow_context(),
+        &organelle_core_adapter::flow_context(),
         &dry_items,
     )
     .expect("dry run");
@@ -556,13 +556,13 @@ fn g1_5_migration_on_working_db_copy() {
 fn g1_6_provenance_chains_complete() {
     let run_dir = unique_temp_dir("g16");
     let src = gate_corpus(&run_dir);
-    let host = etl_host::build_host(&run_dir).expect("build host");
+    let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
     let provider = FakeProvider::new(8);
     let _guard = CwdGuard::enter(&run_dir);
     let run = run_pipeline(
         &host,
         &gate_config(&run_dir, &src, "gate1-g16"),
-        &etl_host::flow_context(),
+        &organelle_core_adapter::flow_context(),
         &provider,
     )
     .expect("pipeline runs");
@@ -617,13 +617,13 @@ fn g1_6_provenance_chains_complete() {
 fn g1_7_fts_vector_graph_consistent() {
     let run_dir = unique_temp_dir("g17");
     let src = gate_corpus(&run_dir);
-    let host = etl_host::build_host(&run_dir).expect("build host");
+    let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
     let provider = FakeProvider::new(8);
     let _guard = CwdGuard::enter(&run_dir);
     let run = run_pipeline(
         &host,
         &gate_config(&run_dir, &src, "gate1-g17"),
-        &etl_host::flow_context(),
+        &organelle_core_adapter::flow_context(),
         &provider,
     )
     .expect("pipeline runs");
@@ -669,8 +669,8 @@ fn g1_7_fts_vector_graph_consistent() {
 fn g1_8_partial_embedding_failure_recovers() {
     let run_dir = unique_temp_dir("g18");
     let src = gate_corpus(&run_dir);
-    let host = etl_host::build_host(&run_dir).expect("build host");
-    let ctx = etl_host::flow_context();
+    let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
+    let ctx = organelle_core_adapter::flow_context();
     let _guard = CwdGuard::enter(&run_dir);
     // Flaky provider: first attempt of each batch fails, retry succeeds.
     let flaky = FlakyProvider::new(8);
@@ -688,8 +688,8 @@ fn g1_8_partial_embedding_failure_recovers() {
     // good provider embeds + stages everything.
     let run_dir = unique_temp_dir("g18b");
     let src = gate_corpus(&run_dir);
-    let host = etl_host::build_host(&run_dir).expect("build host");
-    let ctx = etl_host::flow_context();
+    let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
+    let ctx = organelle_core_adapter::flow_context();
     let _guard = CwdGuard::enter(&run_dir);
     let mut config = gate_config(&run_dir, &src, "gate1-g18-outage");
     config.embed_max_attempts = 1;
@@ -717,13 +717,13 @@ fn g1_8_partial_embedding_failure_recovers() {
 fn g1_9_terminal_state_reconciles() {
     let run_dir = unique_temp_dir("g19");
     let src = gate_corpus(&run_dir);
-    let host = etl_host::build_host(&run_dir).expect("build host");
+    let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
     let provider = FakeProvider::new(8);
     let _guard = CwdGuard::enter(&run_dir);
     let run = run_pipeline(
         &host,
         &gate_config(&run_dir, &src, "gate1-g19"),
-        &etl_host::flow_context(),
+        &organelle_core_adapter::flow_context(),
         &provider,
     )
     .expect("pipeline runs");

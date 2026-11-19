@@ -5,7 +5,7 @@ edition = "2021"
 
 # The guard stage (integration programme phases 12-13) — receipts +
 # validation + checkpoints — composing the wired phase-12/13 units
-# through organelle-core-adapter on the etl-host Host, with explicit
+# through organelle-core-adapter on the ETL host, with explicit
 # mapper functions for the units' Text/Bytes/Batch shapes.
 # WO-135 (SignedCheckpoints) is composed from etl-native (Phase C
 # rebuild: real Merkle tree + Ed25519 via pl wsign), registered on the
@@ -18,7 +18,6 @@ organelle-host = { path = "../../organelles/crates/organelle-host" }
 organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
 organelle-core-adapter = { path = "../organelle-core-adapter" }
 organelle-contracts = { path = "../organelle-contracts" }
-etl-host = { path = "../etl-host" }
 etl-native = { path = "../etl-native" }
 assembly-phase-12 = { package = "assembly-phase-12", path = "../assemblies/etl-wire-phase-12" }
 assembly-phase-13 = { package = "assembly-phase-13", path = "../assemblies/etl-wire-phase-13" }

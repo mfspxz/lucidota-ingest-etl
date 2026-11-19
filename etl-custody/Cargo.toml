@@ -5,7 +5,7 @@ edition = "2021"
 
 # Phase D keystone: the custody stage (phases 1-3) — discovery, landing,
 # verification, dedup, idempotency, deletion — composing the wired
-# phase-3 units through organelle-core-adapter on the etl-host Host,
+# phase-3 units through organelle-core-adapter on the ETL host,
 # with explicit mapper functions for the three divergent SourceDoc
 # schemas. See INTEGRATION-NOTE.md §3.
 
@@ -15,7 +15,6 @@ organelle-host = { path = "../../organelles/crates/organelle-host" }
 organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
 organelle-core-adapter = { path = "../organelle-core-adapter" }
 organelle-contracts = { path = "../organelle-contracts" }
-etl-host = { path = "../etl-host" }
 assembly = { package = "assembly-phase-3", path = "../assemblies/etl-wire-phase-3" }
 serde = { workspace = true }
 serde_json = { workspace = true }

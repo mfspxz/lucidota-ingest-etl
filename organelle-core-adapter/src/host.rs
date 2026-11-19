@@ -1,7 +1,12 @@
-//! etl-host: the configured organelle-host `Host` for the ETL pipeline.
+//! The configured organelle-host `Host` for the ETL pipeline.
+//!
+//! Folded in from the `etl-host` crate (chimney-10x lane A3): that
+//! crate held exactly this configuration (38 prod lines) used by all
+//! ten stage crates, so it lives here now, next to the adapter whose
+//! units run on it. Re-exported at the crate root.
 //!
 //! Thin configuration over the concrete `organelle_host::Host` (which
-//! already exists — this crate does NOT build a HostRef from scratch):
+//! already exists — this module does NOT build a HostRef from scratch):
 //!
 //! * write roots: the run directory only (fail-closed; the host refuses
 //!   writes outside it, and refuses to set a root that does not exist);

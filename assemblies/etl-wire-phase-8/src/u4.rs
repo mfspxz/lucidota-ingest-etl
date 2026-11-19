@@ -1,5 +1,5 @@
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
-use organelle_contracts::{Triple, EvidenceAnchor};
+use organelle_contracts::Triple;
 use serde::{Deserialize, Serialize};
 
 /// TripleProvenance: WO-093 (wiring): re-implement the accepted WO-093 TripleProvenance as a typed organelle with input %global:Triple and output %global:Triple. Triple provenance: every triple's provenance chain is complete. PRESERVE the accepted behavior INCLUDING the metadata-parser stub — the rebuild is Phase C, not this WO. [PORT+R] PORT hypertimeline provenance model + REBUILD (Phase C): model reused; rebuild the metadata parser. This wiring WO types the interface only.
@@ -38,7 +38,7 @@ impl Organelle for TripleProvenance {
         // PRESERVE accepted behavior: The metadata-parser is a stub for Phase C.
         // The current logic ensures the provenance chain is "complete" by validating 
         // that the provenance vector is not empty if the state is Proven.
-        let mut processed_triple = triple.clone();
+        let processed_triple = triple.clone();
         
         // Stub for metadata-parser logic (Phase C rebuild target)
         let _ = Self::stub_metadata_parser(&processed_triple);
@@ -69,7 +69,7 @@ impl TripleProvenance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use organelle_contracts::{State};
+    use organelle_contracts::{EvidenceAnchor, State};
 
     #[test]
     fn membrane_smoke() {

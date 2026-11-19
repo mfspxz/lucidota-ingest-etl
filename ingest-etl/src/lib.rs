@@ -7,7 +7,7 @@
 //!   Each stage is a deterministic function of its input records.
 //! - **Sealed per-stage receipts** (`receipt::StageReceipt`): input hash,
 //!   output hash, row counts, check results, timestamps. Content-addressed
-//!   (blake2b-256, same as `ingest_core::receipt`).
+//!   (blake2b-256, same as `hash::content_hash`).
 //! - **Hash-chained lineage**: the pipeline threads each stage's output hash
 //!   into the next stage's input hash. Lineage is structural — a stage cannot
 //!   claim inputs it was never given.
@@ -21,6 +21,7 @@
 //! always recomputed from the records the stage actually returned.
 
 pub mod checks;
+pub mod hash;
 pub mod ingest_stages;
 pub mod manifest;
 pub mod pipeline;

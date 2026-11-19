@@ -59,7 +59,7 @@ impl Organelle for ExtractorVersioning {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use organelle_contracts::{Extraction, EntityMention, Triple, State, EvidenceAnchor};
+    use organelle_contracts::Extraction;
 
     #[test]
     fn membrane_smoke() {

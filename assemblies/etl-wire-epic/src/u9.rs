@@ -1,7 +1,6 @@
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
 use organelle_contracts::{stable_id, Batch, Stage};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 /// One benchmark question with its known source evidence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
