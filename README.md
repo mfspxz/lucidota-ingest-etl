@@ -29,7 +29,7 @@ stage-to-stage, top-level `RunManifest` with `verify()`.
 ```bash
 cargo build --release
 ./target/release/ingest --corpus <name> --root <path> --out <dir> \
-  [--no-embed] [--model auto] [--max-file-bytes N] [--run-id ID]
+  [--no-embed] [--model auto] [--max-file-bytes N] [--run-id ID] [--seed N]
 ```
 
 Outputs in `<out>/`: `files.jsonl`, `chunks.jsonl`, `entities.jsonl`,
@@ -38,8 +38,77 @@ Outputs in `<out>/`: `files.jsonl`, `chunks.jsonl`, `entities.jsonl`,
 ## Determinism proof
 
 `files/chunks/entities/edges.jsonl` + `run-params.json` are byte-identical
-across repeated runs and across debug/release builds (verified). Receipts
-(`manifest.json`) carry wall-clock timestamps and differ per run by design.
+across repeated runs and across debug/release builds. Receipts
+(`manifest.json`) carry wall-clock timestamps and differ per run by design,
+as does `run-summary.json` (`wall_clock_ms` is elapsed time).
+
+Re-verified 2026-11-19 (CHIMNEY 10/10 D1; log:
+`docs/determinism-verification-2026-11-19.log`): two `chimney ingest
+--no-embed` runs over the standard 2-file fixture produced the same
+run-id (`ingest-readme-verify-f8af7fd49618877c`) and byte-identical
+data files — `files.jsonl`
+`648ab7caf88693e5f6098f4e937c686ae0ffc568fb1c8ddc0f9a457cc2fb0837`,
+`chunks.jsonl`
+`41917fcc6157d9aea7f0cadf70478e77dc4de131b4f1bd7bdff9bf3d78ae6950`,
+`entities.jsonl` / `edges.jsonl` empty
+(`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`),
+`run-params.json`
+`2075d4771f915c53b6a0c00c9ad88994642557e09130c85e47b0f1a5715ef9c4`
+— while `manifest.json` and `run-summary.json` differed as designed.
+The same claim is pinned by a test, not just re-verified:
+`ingest/tests/deterministic_run_id.rs` runs the binary twice and
+byte-compares the data files.
+
+### Deterministic run-ids (D1)
+
+With no `--run-id`, the run-id is derived from the run inputs, not
+the wall clock:
+
+```text
+ingest-{corpus}-{sha256(canonical corpus path
+  + sorted input file list (the real walk rules) + per-file
+  mtime + size + config hash)[..16]}
+```
+
+Same inputs → same run-id; an explicit `--run-id` overrides.
+`--seed N` (default 0) is the fixed knob for any future
+nondeterminism — no RNG exists on the run path today, so the seed
+currently binds only the run-id and the genesis hash, and is
+recorded in `run-params.json` with the derivation. Formula:
+`ingest::derive_run_id` (`ingest/src/lib.rs`); `chimney plan`
+predicts the same run-id for the same inputs. Known limitation:
+identity is mtime+size, not content hash — a rewrite preserving
+both keeps the run-id (content addressing still lives in
+`content_id`/`chunk_id`).
+
+Wall-clock audit (D1): the only wall-clock inputs left on the run
+path are evidence, never identity — manifest `sealed_at` and stage
+started/finished timestamps, the monitor's run-start anchor
+(freshness ages), and `wall_clock_ms`. None feeds the run-id, the
+genesis hash, any content id, or any output bytes.
+
+### `chimney determinism-proof` (D1)
+
+The G1.3 double-ingest proof as a re-runnable binary command
+(promoted from `etl-pipeline/tests/gate1.rs`, not reimplemented):
+ingest a corpus twice into the same state DB with a counting
+deterministic fake provider; the second run must make ZERO
+provider calls and produce byte-identical structural dumps.
+Offline and keyless (no network, no credentials), so CI can run
+it. Exit 0 PASS / 1 FAIL / 2 usage.
+
+```bash
+chimney determinism-proof --synthetic --work ./proof-work   # 29-file G1.3 gate corpus
+chimney determinism-proof --root ./corpus --work ./proof-work
+```
+
+2026-11-19 run on the synthetic fixture: run 1 made 2 provider
+calls (25 embeddings), run 2 made 0, dumps byte-identical
+(`sha256=0aa86c892810199796238499dbd5a97f8f39b76d67ad660ed4f0cf0c25db4f12`
+in that work dir — dump hashes embed absolute paths, so they are
+comparable within one work dir, not across them). The command
+fails honestly: `--mutate-between a01.md` (synthetic only) makes
+run 2 embed the changed chunk and the proof FAILs with exit 1.
 
 ## Corpora ingested (2026-10-11)
 

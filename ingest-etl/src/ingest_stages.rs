@@ -719,7 +719,18 @@ pub fn validate_chunking_output(record: &Record) -> Result<(), BoundaryViolation
 // Stages
 // ---------------------------------------------------------------------------
 
-fn collect_files(
+/// Sorted file walk shared by the run path and by run-id derivation
+/// (CHIMNEY 10/10 D1): `WalkStage`, `chimney plan`, and
+/// `ingest::derive_run_id` all walk through THIS function, so the
+/// run-id can never drift from the files the run actually sees.
+/// Entries sort by lexicographic byte order on the lossy path
+/// string; `EXCLUDE_DIRS` + `extra_exclude` dir names are skipped.
+/// A symlink to a directory reports `is_dir() == true` and IS
+/// descended into; the walk stays deterministic because the sort
+/// order and the exclusion rules are fixed. Public since D1;
+/// formerly private with a hand-mirror in `chimney plan` (removed
+/// — the mirror could drift).
+pub fn collect_files(
     root: &Path,
     out: &mut Vec<PathBuf>,
     extra_exclude: &[String],

@@ -3,8 +3,29 @@
 //! Usage:
 //!   ingest --corpus <name> --root <path> --out <dir> [--no-embed]
 //!          [--embed-bin <path>] [--model <nvidia-model|auto>]
-//!          [--max-file-bytes N] [--run-id ID]
+//!          [--max-file-bytes N] [--run-id ID] [--seed N]
 //!          [--exclude-dir <a,b>] [--embeddings-file <path>]
+//!
+//! Deterministic run-ids (CHIMNEY 10/10 D1): with no `--run-id`,
+//! the run-id is derived from the run inputs — canonical corpus
+//! path + sorted input file list (the REAL walk rules, via
+//! `ingest_etl::ingest_stages::collect_files`) + per-file mtime +
+//! size + config hash (chunk params, max-file-bytes, embed mode,
+//! model, exclusions, embeddings-file identity, seed). Same inputs
+//! → same run-id; an explicit `--run-id` overrides. `--seed`
+//! (default 0) is the fixed knob for any future nondeterminism:
+//! no RNG exists on the run path today, so the seed currently
+//! only binds the run-id/genesis — it exists so a future
+//! nondeterministic stage has a deterministic input to take.
+//!
+//! Wall-clock audit (D1): the ONLY wall-clock inputs left on the
+//! run path are EVIDENCE, never identity — manifest `sealed_at`
+//! and stage started/finished timestamps (`ingest-etl` manifest +
+//! pipeline), the monitor's run-start anchor (freshness ages),
+//! and `wall_clock_ms` in run-summary.json (elapsed time). None
+//! of them feeds the run-id, the genesis hash, any content id,
+//! or any output bytes. Receipts therefore still differ per run
+//! by design; data files are byte-identical.
 //!
 //! Embed binary resolution (when embedding is on): --embed-bin, else
 //! NV_EMBED_BIN, else `nv-embed` on PATH, else `nv-embed` next to this
@@ -97,9 +118,19 @@ pub struct Args {
     #[arg(long, default_value_t = MAX_FILE_BYTES)]
     pub max_file_bytes: u64,
 
-    /// Run id (default: ingest-<corpus>-<UTC timestamp>).
+    /// Run id. Default: derived deterministically from the run
+    /// inputs (see [`derive_run_id`]) — same inputs → same run-id.
+    /// An explicit value overrides.
     #[arg(long)]
     pub run_id: Option<String>,
+
+    /// Seed for any nondeterminism on the run path. No RNG exists
+    /// on the run path today, so the seed currently binds only the
+    /// run-id and the genesis hash (and is recorded in
+    /// run-params.json); it exists so a future nondeterministic
+    /// stage has a fixed, recorded knob to take. Default 0.
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
 
     /// Extra directories to exclude from the walk, comma-separated.
     #[arg(long)]
@@ -108,6 +139,134 @@ pub struct Args {
     /// Pre-computed embeddings file to attach instead of embedding.
     #[arg(long)]
     pub embeddings_file: Option<PathBuf>,
+}
+
+/// Inputs to the deterministic run-id derivation (CHIMNEY 10/10
+/// D1). Every field is either a run input or a config knob that
+/// changes the run's outputs; nothing here reads the wall clock.
+pub struct RunIdInputs<'a> {
+    pub corpus: &'a str,
+    pub root: &'a Path,
+    pub extra_exclude: &'a [String],
+    pub max_file_bytes: u64,
+    pub no_embed: bool,
+    pub model: &'a str,
+    pub embeddings_file: Option<&'a Path>,
+    pub seed: u64,
+}
+
+/// Derive the default run-id deterministically from the run inputs.
+///
+/// Formula (v1, pinned by unit tests + the CLI tests in
+/// `ingest/tests/deterministic_run_id.rs`):
+///
+/// ```text
+/// run-id = "ingest-{corpus}-{sha256(canonical_lines)[..16]}"
+/// ```
+///
+/// where `canonical_lines` is the NUL-separated concatenation of,
+/// in order:
+/// 1. `"chimney-run-id/1"` (domain separator / version)
+/// 2. the corpus name
+/// 3. the canonicalized corpus root (`fs::canonicalize`)
+/// 4. one line per walked file, in `collect_files` order
+///    (lexicographic byte order on the relative path):
+///    `rel_path \0 mtime_secs \0 mtime_nanos \0 size_bytes`
+///    — the walk is the REAL one (`WalkStage`'s), including files
+///    the run will record as skipped (too large / non-UTF-8): they
+///    are run inputs, so they are run identity
+/// 5. the config: `CHUNK_SIZE/CHUNK_OVERLAP`, `max_file_bytes`,
+///    `no_embed`, `model`, the sorted extra-exclude dir names,
+///    the `seed`, and the embeddings file's identity (canonical
+///    path + mtime + size, or `<none>`)
+///
+/// Same inputs → same run-id, across processes, machines (same
+/// canonical path), and debug/release builds. An explicit
+/// `--run-id` bypasses this entirely.
+///
+/// Known limitation, stated not hidden: identity is mtime+size,
+/// not content hash — a rewrite that preserves both mtime and
+/// size (same length, `touch -r` the old mtime) keeps the run-id
+/// while changing the bytes. Content addressing still lives where
+/// it belongs (content_id/chunk_id are content hashes); the
+/// run-id identifies the RUN (inputs as observed), not the bytes.
+/// Hashing every file's content here would double the run's read
+/// cost for no pipeline benefit — the walk already reads them.
+///
+/// Errors fail closed (`Err` with the IO cause): a run-id that
+/// cannot be derived from its inputs must not silently fall back
+/// to a timestamp — that would reintroduce the wall-clock default
+/// this function exists to remove.
+pub fn derive_run_id(inputs: &RunIdInputs) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let canonical_root = fs::canonicalize(inputs.root)?;
+    let mut files = Vec::new();
+    ingest_etl::ingest_stages::collect_files(
+        &canonical_root,
+        &mut files,
+        inputs.extra_exclude,
+    )?;
+    let mut h = Sha256::new();
+    h.update(b"chimney-run-id/1");
+    h.update(b"\x00");
+    h.update(inputs.corpus.as_bytes());
+    h.update(b"\x00");
+    h.update(canonical_root.to_string_lossy().as_bytes());
+    h.update(b"\x00");
+    for f in &files {
+        let rel = f.strip_prefix(&canonical_root).unwrap_or(f);
+        let meta = fs::metadata(f)?;
+        let mtime = meta.modified()?;
+        let since_epoch = mtime
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        h.update(rel.to_string_lossy().as_bytes());
+        h.update(b"\x00");
+        h.update(since_epoch.as_secs().to_string().as_bytes());
+        h.update(b"\x00");
+        h.update(since_epoch.subsec_nanos().to_string().as_bytes());
+        h.update(b"\x00");
+        h.update(meta.len().to_string().as_bytes());
+        h.update(b"\x00");
+    }
+    h.update(
+        format!(
+            "{CHUNK_SIZE}/{CHUNK_OVERLAP}/{}/{}",
+            inputs.max_file_bytes,
+            if inputs.no_embed { "no-embed" } else { "embed" }
+        )
+        .as_bytes(),
+    );
+    h.update(b"\x00");
+    h.update(inputs.model.as_bytes());
+    h.update(b"\x00");
+    let mut exclude_sorted: Vec<&str> =
+        inputs.extra_exclude.iter().map(|s| s.as_str()).collect();
+    exclude_sorted.sort_unstable();
+    h.update(exclude_sorted.join(",").as_bytes());
+    h.update(b"\x00");
+    h.update(inputs.seed.to_string().as_bytes());
+    h.update(b"\x00");
+    match inputs.embeddings_file {
+        Some(p) => {
+            let canon = fs::canonicalize(p)?;
+            let meta = fs::metadata(&canon)?;
+            let mtime = meta.modified()?;
+            let since_epoch = mtime
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            h.update(canon.to_string_lossy().as_bytes());
+            h.update(b"\x00");
+            h.update(since_epoch.as_secs().to_string().as_bytes());
+            h.update(b"\x00");
+            h.update(since_epoch.subsec_nanos().to_string().as_bytes());
+            h.update(b"\x00");
+            h.update(meta.len().to_string().as_bytes());
+        }
+        None => h.update(b"<none>"),
+    }
+    let digest = format!("{:x}", h.finalize());
+    Ok(format!("ingest-{}-{}", inputs.corpus, &digest[..16]))
 }
 
 pub fn run(args: Args) -> ExitCode {
@@ -120,6 +279,7 @@ pub fn run(args: Args) -> ExitCode {
         model,
         max_file_bytes,
         run_id: run_id_arg,
+        seed,
         exclude_dir,
         embeddings_file,
     } = args;
@@ -147,14 +307,9 @@ pub fn run(args: Args) -> ExitCode {
             }
         }
     };
-    let run_id = run_id_arg.unwrap_or_else(|| {
-        format!(
-            "ingest-{}-{}",
-            corpus,
-            chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
-        )
-    });
-
+    // The root check comes BEFORE run-id derivation: the default
+    // run-id is derived from the walked corpus (D1), so a missing
+    // root is a usage error here, not a derivation failure.
     if !root.is_dir() {
         eprintln!(
             "root is not a directory: {}",
@@ -167,6 +322,33 @@ pub fn run(args: Args) -> ExitCode {
         .as_deref()
         .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
         .unwrap_or_default();
+
+    // Default run-id: derived deterministically from the run
+    // inputs (D1) — same inputs → same run-id. Explicit --run-id
+    // overrides. A derivation failure is a usage error (exit 2),
+    // never a silent timestamp fallback.
+    let run_id = match run_id_arg {
+        Some(id) => id,
+        None => match derive_run_id(&RunIdInputs {
+            corpus: &corpus,
+            root: &root,
+            extra_exclude: &extra_exclude,
+            max_file_bytes,
+            no_embed,
+            model: &model,
+            embeddings_file: embeddings_file.as_deref(),
+            seed,
+        }) {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!(
+                    "cannot derive run-id from corpus {}: {e} Fix: check the corpus directory is readable, or pass an explicit --run-id",
+                    etl_scrub::scrub(&root.display().to_string())
+                );
+                return ExitCode::from(2);
+            }
+        },
+    };
 
     let t0 = Instant::now();
 
@@ -212,8 +394,10 @@ pub fn run(args: Args) -> ExitCode {
             out_dir: out.clone(),
         });
 
-    // Genesis: hash of (corpus, root canonical-ish, params) — deterministic
-    // lineage anchor for the first stage.
+    // Genesis: hash of (corpus, root canonical-ish, params, seed) —
+    // deterministic lineage anchor for the first stage. The seed
+    // binds here (D1) so a future seeded stage's lineage differs
+    // per seed even when every other input is identical.
     let genesis = {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
@@ -222,6 +406,8 @@ pub fn run(args: Args) -> ExitCode {
         h.update(root.to_string_lossy().as_bytes());
         h.update(b"\x00");
         h.update(format!("{CHUNK_SIZE}/{CHUNK_OVERLAP}/{max_file_bytes}").as_bytes());
+        h.update(b"\x00");
+        h.update(seed.to_string().as_bytes());
         format!("{:x}", h.finalize())
     };
 
@@ -247,6 +433,7 @@ pub fn run(args: Args) -> ExitCode {
         &extra_exclude,
         no_embed,
         &model,
+        seed,
         t0,
     ) {
         Ok(()) => ExitCode::SUCCESS,
@@ -273,6 +460,7 @@ fn finish(
     extra_exclude: &[String],
     no_embed: bool,
     model: &str,
+    seed: u64,
     t0: Instant,
 ) -> Result<(), IngestError> {
     if !manifest.verify() {
@@ -311,6 +499,15 @@ fn finish(
         v["extra_exclude_reason"] = json!(
             "corpus-specific vendored/third-party dirs excluded from walk; \
              diogenes 01_REPOS = llama.cpp + claudecode + needle clones (not Zackary's work)"
+        );
+        // D1: the seed and the run-id derivation are determinism
+        // parameters, so they are recorded with the rest. The
+        // run-id itself is already in run-summary.json / the
+        // manifest / the digest; what run-params adds is HOW it
+        // was chosen.
+        v["seed"] = json!(seed);
+        v["run_id_derivation"] = json!(
+            "default: ingest-{corpus}-{sha256(canonical corpus path + sorted input file list + mtimes + sizes + config hash)[..16]} (chimney-run-id/1); explicit --run-id overrides; see ingest::derive_run_id"
         );
         let v_json = serde_json::to_string_pretty(&v)
             .map_err(|e| IngestError::Json(format!("serialize run-params.json: {e}")))?;
@@ -507,6 +704,7 @@ mod tests {
             &["vendor".to_string()],
             true,
             "auto",
+            0,
             Instant::now(),
         );
         assert!(out.is_ok(), "{out:?}");
@@ -518,6 +716,12 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join("run-params.json")).unwrap())
                 .unwrap();
         assert_eq!(rp["extra_exclude_dirs"], json!(["vendor"]));
+        // D1: seed + run-id derivation are recorded run-params.
+        assert_eq!(rp["seed"], 0);
+        assert!(
+            rp["run_id_derivation"].as_str().unwrap_or("").contains("chimney-run-id/1"),
+            "run-params must record the run-id derivation: {rp}"
+        );
         let summary: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("run-summary.json")).unwrap())
                 .unwrap();
@@ -543,6 +747,7 @@ mod tests {
             &[],
             true,
             "auto",
+            0,
             Instant::now(),
         )
         .unwrap_err();
@@ -568,6 +773,7 @@ mod tests {
             &[],
             true,
             "auto",
+            0,
             Instant::now(),
         )
         .unwrap_err();
@@ -591,12 +797,115 @@ mod tests {
             &[],
             true,
             "auto",
+            0,
             Instant::now(),
         )
         .unwrap_err();
         assert!(matches!(e, IngestError::Json(_)), "{e:?}");
         assert!(e.to_string().contains("parse run-params.json"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- D1: deterministic run-id derivation ----------------------
+
+    fn corpus_dir(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = unique_temp_dir(tag);
+        for (name, body) in files {
+            let p = dir.join(name);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, body).unwrap();
+        }
+        dir
+    }
+
+    fn inputs_for<'a>(
+        corpus: &'a str,
+        root: &'a Path,
+        seed: u64,
+    ) -> RunIdInputs<'a> {
+        RunIdInputs {
+            corpus,
+            root,
+            extra_exclude: &[],
+            max_file_bytes: MAX_FILE_BYTES,
+            no_embed: true,
+            model: "auto",
+            embeddings_file: None,
+            seed,
+        }
+    }
+
+    #[test]
+    fn derive_run_id_is_stable_for_the_same_corpus() {
+        let dir = corpus_dir(
+            "runid-same",
+            &[("a.md", "# A\n\nAlpha.\n"), ("sub/b.md", "# B\n\nBeta.\n")],
+        );
+        let id1 = derive_run_id(&inputs_for("c", &dir, 0)).unwrap();
+        let id2 = derive_run_id(&inputs_for("c", &dir, 0)).unwrap();
+        assert_eq!(id1, id2, "same inputs must derive the same run-id");
+        assert!(id1.starts_with("ingest-c-"), "{id1}");
+        let suffix = id1.strip_prefix("ingest-c-").unwrap();
+        assert_eq!(suffix.len(), 16, "{id1}");
+        assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()), "{id1}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derive_run_id_changes_when_the_corpus_changes() {
+        let dir_a =
+            corpus_dir("runid-diff-a", &[("a.md", "# A\n\nAlpha.\n")]);
+        let dir_b =
+            corpus_dir("runid-diff-b", &[("a.md", "# A\n\nAlpha, but longer.\n")]);
+        let id_a = derive_run_id(&inputs_for("c", &dir_a, 0)).unwrap();
+        let id_b = derive_run_id(&inputs_for("c", &dir_b, 0)).unwrap();
+        assert_ne!(id_a, id_b, "different file sizes must change the run-id");
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn derive_run_id_changes_with_seed_model_and_exclusions() {
+        let dir = corpus_dir("runid-knobs", &[("a.md", "# A\n\nAlpha.\n")]);
+        let base = derive_run_id(&inputs_for("c", &dir, 0)).unwrap();
+        let seeded = derive_run_id(&inputs_for("c", &dir, 7)).unwrap();
+        assert_ne!(base, seeded, "seed must change the run-id");
+        let mut other_model = inputs_for("c", &dir, 0);
+        other_model.model = "nvidia/nemotron-3-embed-1b";
+        assert_ne!(
+            base,
+            derive_run_id(&other_model).unwrap(),
+            "model must change the run-id"
+        );
+        let vendor = vec!["vendor".to_string()];
+        let mut excluded = inputs_for("c", &dir, 0);
+        excluded.extra_exclude = &vendor;
+        assert_ne!(
+            base,
+            derive_run_id(&excluded).unwrap(),
+            "exclusions must change the run-id"
+        );
+        let mut embedded = inputs_for("c", &dir, 0);
+        embedded.no_embed = false;
+        assert_ne!(
+            base,
+            derive_run_id(&embedded).unwrap(),
+            "embed mode must change the run-id"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derive_run_id_fails_closed_on_a_missing_root() {
+        let missing = std::env::temp_dir().join(format!(
+            "ingest_c9_runid-missing_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&missing);
+        let err = derive_run_id(&inputs_for("c", &missing, 0)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
     }
 }
 

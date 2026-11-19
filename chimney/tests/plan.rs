@@ -143,15 +143,88 @@ fn plan_on_standard_e2e_fixture() {
     assert!(stdout.contains("contracts: chunk v1.0.0 (frozen), manifest v1.1.0 (frozen)"), "{stdout}");
     // The run-id that would be used.
     assert!(stdout.contains("run-id: plan-e2e-1"), "{stdout}");
-    // Default run-id formula: ingest-<corpus>-<UTC timestamp>.
+    // Default run-id (D1): derived deterministically from the run
+    // inputs — ingest-<corpus>-<16 hex>, stable across runs.
     let out2 = plan_cmd(&corpus, &out_dir).output().unwrap();
     assert!(out2.status.success());
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let run_id2 = stdout2
+        .lines()
+        .find(|l| l.starts_with("run-id: "))
+        .expect("plan prints a run-id")
+        .trim_start_matches("run-id: ")
+        .trim()
+        .to_string();
     assert!(
-        stdout2.lines().any(|l| l.starts_with("run-id: ingest-e2e-20")
-            && l.trim_end().ends_with('Z')),
-        "default run-id must be ingest-e2e-<UTC timestamp>: {stdout2}"
+        run_id2.starts_with("ingest-e2e-") && run_id2.len() == "ingest-e2e-".len() + 16,
+        "default run-id must be ingest-e2e-<16 hex>: {run_id2}"
     );
+    assert!(
+        run_id2["ingest-e2e-".len()..].chars().all(|c| c.is_ascii_hexdigit()),
+        "run-id suffix must be hex: {run_id2}"
+    );
+    let out3 = plan_cmd(&corpus, &out_dir).output().unwrap();
+    assert!(out3.status.success());
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    let run_id3 = stdout3
+        .lines()
+        .find(|l| l.starts_with("run-id: "))
+        .expect("plan prints a run-id")
+        .trim_start_matches("run-id: ")
+        .trim()
+        .to_string();
+    assert_eq!(run_id2, run_id3, "plan run-id must be stable across runs");
+}
+
+#[test]
+fn plan_run_id_agrees_with_real_ingest_run() {
+    // D1: plan's predicted default run-id must EQUAL the run-id a
+    // real `chimney ingest` run derives over the same inputs
+    // (same corpus, same flags: --no-embed, default model/seed).
+    let base = tmpdir("runid-agree");
+    let corpus = e2e_fixture(&base);
+    let out_dir = base.join("out");
+    let plan_out = plan_cmd(&corpus, &out_dir)
+        .arg("--no-embed")
+        .output()
+        .unwrap();
+    assert!(plan_out.status.success(), "plan failed");
+    let plan_stdout = String::from_utf8_lossy(&plan_out.stdout);
+    let plan_id = plan_stdout
+        .lines()
+        .find(|l| l.starts_with("run-id: "))
+        .expect("plan prints a run-id")
+        .trim_start_matches("run-id: ")
+        .trim()
+        .to_string();
+    let ingest_out = Command::new(chimney())
+        .args([
+            "ingest",
+            "--corpus",
+            "e2e",
+            "--root",
+            corpus.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--no-embed",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ingest_out.status.success(),
+        "ingest failed: {}",
+        String::from_utf8_lossy(&ingest_out.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out_dir.join("run-summary.json")).unwrap(),
+    )
+    .unwrap();
+    let ingest_id = summary["run_id"].as_str().unwrap();
+    assert_eq!(
+        plan_id, ingest_id,
+        "plan's predicted run-id must equal the real run's derived run-id"
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
