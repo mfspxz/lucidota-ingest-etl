@@ -143,7 +143,22 @@ pub fn run(args: Args) -> ExitCode {
         .unwrap_or_default();
 
     let t0 = Instant::now();
+
+    // Five-pillar monitor (C8ing): built at run start with the stage
+    // order this run executes; the pipeline feeds it the rest — input
+    // mtimes from the walk output (freshness), per-stage counts
+    // (volume), quarantine events (quality), the contracts the stages
+    // record (schema), and the receipt-chain check (lineage). Same
+    // shape as etl-pipeline's flow.rs driver, with the feeding done
+    // by the Pipeline's monitor hook (the ingest driver IS
+    // Pipeline::run, not this function). Freshness ages are measured
+    // against the run start, captured here.
+    let mut monitor = etl_monitor::Monitor::new(&run_id, chrono::Utc::now().timestamp());
+    monitor.set_expected_order(&[
+        "walk", "normalize", "chunk", "graph", "embed", "validate", "load",
+    ]);
     let pipeline = Pipeline::new(&run_id)
+        .monitored(monitor)
         .add(WalkStage {
             root: root.clone(),
             corpus: corpus.clone(),
@@ -277,9 +292,13 @@ pub fn run(args: Args) -> ExitCode {
 /// Build the signed run digest (B5) from the sealed manifest and the
 /// load stage's outputs. Operator-supplied strings (run id) and
 /// quarantine reasons are scrubbed here, before sealing (C1).
-/// Monitors ride along when the run was monitored (`manifest.monitors`
-/// — this binary does not attach a monitor, so that is `None` and the
-/// digest says so honestly; see the B5 report note).
+/// Monitors ride along from the sealed manifest (`manifest.monitors`,
+/// attached by the Pipeline's monitor — C8ing wires a real one, so
+/// the digest carries five-pillar verdicts; an unmonitored run would
+/// still render "not recorded" honestly). The monitor's run id is
+/// scrubbed too (same operator-supplied string); its other fields
+/// carry only stage ids, contract refs, counts, and violation
+/// displays (field/type names, never record values).
 fn build_run_digest(
     run_id: &str,
     manifest: &RunManifest,
@@ -306,6 +325,14 @@ fn build_run_digest(
         LandedCount { label: "edges".to_string(), count: count("edges") as u64 },
     ];
     let (rejected_total, rejections, rejects_file) = quarantine_rejections(out);
+    // Scrub the monitor's run id before sealing (C1) — it is the
+    // same operator-supplied string as the digest's run id (the
+    // manifest.json write scrubs the same field, so the two stay
+    // consistent).
+    let mut monitors = manifest.monitors.clone();
+    if let Some(m) = monitors.as_mut() {
+        m.run_id = etl_scrub::scrub(&m.run_id).into_owned();
+    }
     etl_digest::RunDigest::seal(DigestInput {
         run_id: etl_scrub::scrub(run_id).into_owned(),
         manifest_id: manifest.manifest_id.clone(),
@@ -315,7 +342,7 @@ fn build_run_digest(
         rejected_total,
         rejections,
         rejects_file,
-        monitors: manifest.monitors.clone(),
+        monitors,
     })
 }
 

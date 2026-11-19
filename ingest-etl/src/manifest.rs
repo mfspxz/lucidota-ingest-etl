@@ -346,6 +346,184 @@ mod tests {
     }
 
     #[test]
+    fn monitored_contracted_run_reports_schema_ok() {
+        // C8ing: the pipeline feeds the monitor the contracts its
+        // stages record, so a contracted run's schema pillar is OK
+        // with the refs — not the uncontracted WARN of the bare test
+        // stages above.
+        struct Contracted;
+        impl Stage for Contracted {
+            fn id(&self) -> &str {
+                "contracted"
+            }
+            fn kind(&self) -> StageKind {
+                StageKind::Transform
+            }
+            fn contracts(&self) -> Vec<etl_schema::ContractRef> {
+                vec![
+                    etl_schema::ContractRef {
+                        name: "manifest".into(),
+                        version: "1.1.0".into(),
+                    },
+                    etl_schema::ContractRef {
+                        name: "chunk".into(),
+                        version: "1.0.0".into(),
+                    },
+                ]
+            }
+            fn run(&self, input: &[Record]) -> Result<StageOutput, StageError> {
+                Ok(StageOutput {
+                    records: input.to_vec(),
+                    metrics: Metrics::default(),
+                })
+            }
+        }
+        let monitor = crate::Monitor::new("test-run-m4", chrono::Utc::now().timestamp());
+        let m = Pipeline::new("test-run-m4")
+            .monitored(monitor)
+            .add(ExtractAll { n: 2 })
+            .add(Contracted)
+            .add(Collect)
+            .run("genesis")
+            .expect("run seals");
+        let monitors = m.monitors.as_ref().expect("monitors section present");
+        assert_eq!(monitors.pillars.schema.status, etl_monitor::Status::Ok);
+        assert_eq!(
+            monitors.pillars.schema.details["contracts"][0],
+            "chunk@1.0.0"
+        );
+        assert_eq!(
+            monitors.pillars.schema.details["contracts"][1],
+            "manifest@1.1.0"
+        );
+    }
+
+    #[test]
+    fn monitored_run_records_freshness_from_extract_output() {
+        // C8ing: the Extract stage's output records carry rel_path +
+        // mtime_unix (WalkStage); the monitor hook records them as
+        // the run's inputs, so freshness judges real mtimes.
+        struct ExtractFiles;
+        impl Stage for ExtractFiles {
+            fn id(&self) -> &str {
+                "walk"
+            }
+            fn kind(&self) -> StageKind {
+                StageKind::Extract
+            }
+            fn run(&self, _input: &[Record]) -> Result<StageOutput, StageError> {
+                let now = chrono::Utc::now().timestamp();
+                let records = ["a.md", "b.md"]
+                    .iter()
+                    .map(|rel| {
+                        Record::new(serde_json::json!({
+                            "kind": "file", "rel_path": rel, "mtime_unix": now,
+                        }))
+                    })
+                    .collect();
+                Ok(StageOutput {
+                    records,
+                    metrics: Metrics::default(),
+                })
+            }
+        }
+        let monitor = crate::Monitor::new("test-run-m5", chrono::Utc::now().timestamp());
+        let m = Pipeline::new("test-run-m5")
+            .monitored(monitor)
+            .add(ExtractFiles)
+            .add(PassThrough)
+            .add(Collect)
+            .run("genesis")
+            .expect("run seals");
+        let monitors = m.monitors.as_ref().expect("monitors section present");
+        assert_eq!(
+            monitors.pillars.freshness.status,
+            etl_monitor::Status::Ok,
+            "fresh fixture mtimes are fresh"
+        );
+        assert_eq!(monitors.pillars.freshness.details["inputs"], 2);
+        assert_eq!(monitors.pillars.freshness.details["newest_age_days"], 0);
+    }
+
+    #[test]
+    fn monitored_run_surfaces_chunk_quarantine_events() {
+        // C8ing: a genuine ChunkStage contract quarantine (1 of 2
+        // chunks — a wrong-typed inherited frontmatter value, the C5
+        // trigger) reaches the monitor's quality details as a
+        // sub-record event: the reasons map names the violation, and
+        // the doc-level rate stays untouched (a chunk rate over a
+        // doc denominator would be meaningless).
+        use crate::ingest_stages::ChunkStage;
+        use crate::quarantine::drain_quarantine;
+        let _ = drain_quarantine();
+        struct ExtractNormalized;
+        impl Stage for ExtractNormalized {
+            fn id(&self) -> &str {
+                "extract-normalized"
+            }
+            fn kind(&self) -> StageKind {
+                StageKind::Extract
+            }
+            fn run(&self, _input: &[Record]) -> Result<StageOutput, StageError> {
+                let now = chrono::Utc::now().timestamp();
+                // One good file, one whose chunk inherits a
+                // non-string source_created (the C5 quarantine
+                // trigger — see chunk_stage_quarantines_...).
+                let good = Record::new(serde_json::json!({
+                    "kind": "file", "corpus": "test", "rel_path": "ok.md",
+                    "size_bytes": 6, "mtime_unix": now,
+                    "sha256_raw": "aa", "content_id": "cc",
+                    "text_norm": "hello\n", "text_norm_chars": 6,
+                    "source_created": serde_json::Value::Null,
+                    "source_published": serde_json::Value::Null,
+                }));
+                let bad = Record::new(serde_json::json!({
+                    "kind": "file", "corpus": "test", "rel_path": "bad.md",
+                    "size_bytes": 6, "mtime_unix": now,
+                    "sha256_raw": "bb", "content_id": "dd",
+                    "text_norm": "hello\n", "text_norm_chars": 6,
+                    "source_created": 42,
+                    "source_published": serde_json::Value::Null,
+                }));
+                Ok(StageOutput {
+                    records: vec![good, bad],
+                    metrics: Metrics::default(),
+                })
+            }
+        }
+        let monitor = crate::Monitor::new("test-run-m6", chrono::Utc::now().timestamp());
+        let m = Pipeline::new("test-run-m6")
+            .monitored(monitor)
+            .add(ExtractNormalized)
+            .add(ChunkStage {
+                size: 2000,
+                overlap: 200,
+            })
+            .add(Collect)
+            .run("genesis")
+            .expect("run seals");
+        let monitors = m.monitors.as_ref().expect("monitors section present");
+        let q = &monitors.pillars.quality;
+        assert_eq!(q.details["quarantine_events"], 1);
+        assert_eq!(q.details["quarantined_records"], 0);
+        assert!(
+            q.details["reasons"]
+                .as_object()
+                .expect("reasons map")
+                .keys()
+                .any(|r| r.contains("source_created")),
+            "reason must name the violated field: {}",
+            q.details["reasons"]
+        );
+        // Sub-record events surface without failing the doc-level
+        // pillar — and the chunk stage's 2 -> 3 expansion is a 0%
+        // drop, not a volume verdict.
+        assert_eq!(q.status, etl_monitor::Status::Ok);
+        assert_eq!(monitors.pillars.volume.status, etl_monitor::Status::Ok);
+        let _ = drain_quarantine();
+    }
+
+    #[test]
     fn zero_input_monitored_run_flags_volume_fail() {
         let monitor = crate::Monitor::new("test-run-m2", chrono::Utc::now().timestamp());
         let m = Pipeline::new("test-run-m2")
