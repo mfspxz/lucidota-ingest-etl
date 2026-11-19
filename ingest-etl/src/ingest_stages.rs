@@ -938,22 +938,6 @@ pub struct ChunkStage {
     pub overlap: usize,
 }
 
-/// Coerce an inherited frontmatter value to string-or-null for the
-/// filemeta record (C5+C7 merge fix-up): filemeta has no contract and
-/// no quarantine path (C5 is chunk-only), so a wrong-typed inherited
-/// value must not reach C7's boundary gate, which would hard-fail the
-/// run. The violation is still recorded — the chunk built from the
-/// same input carries the raw value and is quarantined by the chunk
-/// contract. Null here means "no usable value", not "the source said
-/// null". The chunk record construction deliberately does NOT coerce.
-fn opt_string_or_null(v: &Value) -> Value {
-    if v.is_string() || v.is_null() {
-        v.clone()
-    } else {
-        Value::Null
-    }
-}
-
 impl Stage for ChunkStage {
     fn id(&self) -> &str {
         "chunk"
@@ -967,17 +951,30 @@ impl Stage for ChunkStage {
     fn contracts(&self) -> Vec<etl_schema::ContractRef> {
         // Parse-or-empty: run() fails closed on a broken shipped
         // contract, so a sealed run can never observe the empty case.
-        etl_schema::chunk_contract()
-            .map(|c| vec![c.reference()])
-            .unwrap_or_default()
+        // D2: this stage gates filemeta too (C5 was chunk-only).
+        let mut refs = Vec::new();
+        if let Ok(c) = etl_schema::chunk_contract() {
+            refs.push(c.reference());
+        }
+        if let Ok(c) = etl_schema::filemeta_contract() {
+            refs.push(c.reference());
+        }
+        refs
     }
     fn run(&self, input: &[Record]) -> Result<StageOutput, StageError> {
-        // The shipped chunk contract is a load-bearing gate: if its YAML
-        // is unusable, fail closed — never emit unvalidated chunks.
+        // The shipped chunk + filemeta contracts are load-bearing
+        // gates: if either YAML is unusable, fail closed — never emit
+        // unvalidated chunks or filemeta.
         let contract = etl_schema::chunk_contract().map_err(|e| {
             StageError::Failed(
                 "chunk".into(),
                 format!("shipped chunk contract unusable: {e}"),
+            )
+        })?;
+        let filemeta_contract = etl_schema::filemeta_contract().map_err(|e| {
+            StageError::Failed(
+                "chunk".into(),
+                format!("shipped filemeta contract unusable: {e}"),
             )
         })?;
         let mut records = Vec::new();
@@ -988,17 +985,37 @@ impl Stage for ChunkStage {
             }
             let text = p["text_norm"].as_str().unwrap_or("");
             let content_id = p["content_id"].as_str().unwrap_or("");
-            // filemeta keeps the full normalized text for coverage validation
-            records.push(Record::new(json!({
+            // filemeta keeps the full normalized text for coverage validation.
+            // D2: the filemeta record carries the RAW inherited values
+            // (no coercion — C5's opt_string_or_null is gone) and is
+            // validated against the filemeta contract BEFORE it leaves
+            // this stage. A violation quarantines the filemeta and the
+            // whole file is skipped: its chunks would carry the same
+            // bad values, and emitting chunks with no filemeta would
+            // leave them uncoverage-checked. The quarantine record
+            // carries corpus + rel_path, so ValidateStage skips
+            // coverage for the file and the audit trail is complete.
+            let filemeta = Record::new(json!({
                 "kind": "filemeta",
                 "corpus": p["corpus"], "rel_path": p["rel_path"],
                 "size_bytes": p["size_bytes"], "mtime_unix": p["mtime_unix"],
                 "sha256_raw": p["sha256_raw"], "content_id": content_id,
                 "text_norm": text, "text_norm_chars": p["text_norm_chars"],
-                "source_created": opt_string_or_null(&p["source_created"]),
-                "source_published": opt_string_or_null(&p["source_published"]),
-                "source_share_url": opt_string_or_null(&p["source_share_url"]),
-            })));
+                "source_created": p["source_created"],
+                "source_published": p["source_published"],
+                "source_share_url": p["source_share_url"],
+            }));
+            if let Err(v) = filemeta_contract.validate(&filemeta.payload) {
+                quarantine_record(QuarantinedRecord::new(
+                    &filemeta.id,
+                    "chunk",
+                    &filemeta_contract,
+                    &v,
+                    filemeta.payload,
+                ));
+                continue;
+            }
+            records.push(filemeta);
             for c in chunk_text(text, self.size, self.overlap) {
                 // rel_path in the preimage: two files with identical bytes
                 // must NOT share chunk_ids (found in diogenes: duplicate
@@ -1146,6 +1163,22 @@ impl Stage for EmbedStage {
     fn kind(&self) -> StageKind {
         StageKind::Transform
     }
+    fn contracts(&self) -> Vec<etl_schema::ContractRef> {
+        // D2: this stage enforces the embedding contract on every
+        // row it joins, so it records it — but only when enabled:
+        // a disabled stage enforces nothing, and the manifest's
+        // contract list is an audit claim, not a wishlist.
+        // Parse-or-empty, same as ChunkStage: run() fails closed on
+        // a broken shipped contract, so a sealed run never sees this
+        // empty.
+        let mut refs = Vec::new();
+        if self.enabled {
+            if let Ok(c) = etl_schema::embedding_contract() {
+                refs.push(c.reference());
+            }
+        }
+        refs
+    }
     fn run(&self, input: &[Record]) -> Result<StageOutput, StageError> {
         if !self.enabled {
             return Ok(StageOutput {
@@ -1228,6 +1261,20 @@ impl Stage for EmbedStage {
             })?
         };
         // Join embeddings back by chunk_id. Fail closed on any miss.
+        // Schema-contract gate (CHIMNEY 10/10 D2): every embedding row
+        // — from the spawned binary AND from the --embeddings-file
+        // resume path (both feed out_text) — is validated against the
+        // shipped embedding contract BEFORE it joins. Shape-only: this
+        // stage has no provider table, so dims are not checked here;
+        // the loader enforces dims per resolved model. A violation
+        // fails the run closed (this stage has no quarantine path —
+        // same as its parse errors).
+        let embedding_contract = etl_schema::embedding_contract().map_err(|e| {
+            StageError::Failed(
+                "embed".into(),
+                format!("shipped embedding contract unusable: {e}"),
+            )
+        })?;
         let mut emb: BTreeMap<String, (Vec<f64>, String, String)> = BTreeMap::new();
         for line in out_text.lines() {
             if line.trim().is_empty() {
@@ -1235,6 +1282,15 @@ impl Stage for EmbedStage {
             }
             let v: Value = serde_json::from_str(line)
                 .map_err(|e| StageError::Failed("embed".into(), format!("parse nv-embed output: {e}")))?;
+            if let Err(violation) = embedding_contract.validate(&v) {
+                return Err(StageError::Failed(
+                    "embed".into(),
+                    format!(
+                        "contract violation ({} v{}): {}",
+                        embedding_contract.name, embedding_contract.version, violation
+                    ),
+                ));
+            }
             let cid = v["chunk_id"].as_str().unwrap_or("").to_string();
             let vec: Vec<f64> = serde_json::from_value(v["embedding"].clone()).map_err(|e| {
                 StageError::Failed("embed".into(), format!("bad embedding vector: {e}"))
@@ -1526,7 +1582,11 @@ pub struct LoadStage {
     pub out_dir: PathBuf,
 }
 
-fn write_chained_jsonl(path: &Path, items: &[(String, Value)]) -> std::io::Result<usize> {
+fn write_chained_jsonl(
+    path: &Path,
+    items: &[(String, Value)],
+    line_contract: &etl_schema::Contract,
+) -> std::io::Result<usize> {
     use std::io::{BufWriter, Write};
     let f = fs::File::create(path)?;
     let mut out = BufWriter::with_capacity(1 << 20, f);
@@ -1538,12 +1598,52 @@ fn write_chained_jsonl(path: &Path, items: &[(String, Value)]) -> std::io::Resul
             "seq": i, "prev_hash": prev, "record_id": rid,
             "payload": payload, "line_hash": line_hash,
         });
+        // Envelope gate (D2): every line validates against the
+        // chained-line contract before it is written. Well-formed by
+        // construction — this is defense-in-depth, and it fails the
+        // run closed (typed io error) instead of writing a bad line.
+        if let Err(v) = line_contract.validate(&line) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "contract violation ({} v{}): {}",
+                    line_contract.name, line_contract.version, v
+                ),
+            ));
+        }
         out.write_all(serde_json::to_string(&line).unwrap_or_default().as_bytes())?;
         out.write_all(b"\n")?;
         prev = line_hash;
     }
     out.flush()?;
     Ok(items.len())
+}
+
+/// The contracts LoadStage enforces + records (D2): one per dataset
+/// this stage writes (file, filemeta, chunk, entity, edge,
+/// quarantine, chained-line, run-params), plus the manifest version
+/// the sealed manifest will conform to. Parse-or-empty per contract —
+/// run() fails closed on a broken one, so a sealed run never sees a
+/// gap. The run-params map is built from the same list in run();
+/// the fixture test asserts the two agree.
+fn load_stage_contracts() -> Vec<etl_schema::Contract> {
+    let mut contracts = Vec::new();
+    for f in [
+        etl_schema::file_contract,
+        etl_schema::filemeta_contract,
+        etl_schema::chunk_contract,
+        etl_schema::entity_contract,
+        etl_schema::edge_contract,
+        etl_schema::quarantine_contract,
+        etl_schema::chained_line_contract,
+        etl_schema::run_params_contract,
+        etl_schema::manifest_contract,
+    ] {
+        if let Ok(c) = f() {
+            contracts.push(c);
+        }
+    }
+    contracts
 }
 
 impl Stage for LoadStage {
@@ -1554,37 +1654,48 @@ impl Stage for LoadStage {
         StageKind::Load
     }
     fn contracts(&self) -> Vec<etl_schema::ContractRef> {
-        // This stage records the run's contract versions into
-        // run-params.json (chunk: enforced at the chunk gate; manifest:
-        // the shape this run's sealed manifest conforms to). Parse-or-
-        // empty, same as ChunkStage: run() fails closed on a broken
-        // shipped contract, so a sealed run never sees this empty.
-        let mut refs = Vec::new();
-        if let Ok(c) = etl_schema::chunk_contract() {
-            refs.push(c.reference());
-        }
-        if let Ok(c) = etl_schema::manifest_contract() {
-            refs.push(c.reference());
-        }
-        refs
+        // This stage enforces every ingest-run dataset contract it
+        // writes (D2) and records the manifest version the sealed
+        // manifest will conform to. Parse-or-empty, same as
+        // ChunkStage: run() fails closed on a broken shipped
+        // contract, so a sealed run never sees this empty.
+        load_stage_contracts()
+            .iter()
+            .map(|c| c.reference())
+            .collect()
     }
     fn run(&self, input: &[Record]) -> Result<StageOutput, StageError> {
-        // The contract versions recorded in run-params.json come from
-        // the shipped YAMLs, not from hardcoded strings — a broken
-        // shipped contract fails the run closed, never a silent gap in
-        // the audit trail.
-        let chunk_contract = etl_schema::chunk_contract().map_err(|e| {
-            StageError::Failed(
-                "load".into(),
-                format!("shipped chunk contract unusable: {e}"),
-            )
-        })?;
-        let manifest_contract = etl_schema::manifest_contract().map_err(|e| {
-            StageError::Failed(
-                "load".into(),
-                format!("shipped manifest contract unusable: {e}"),
-            )
-        })?;
+        // The contracts this stage enforces come from the shipped
+        // YAMLs, not from hardcoded strings — a broken shipped
+        // contract fails the run closed, never a silent gap in the
+        // audit trail.
+        let load_contract = |name: &str,
+                             f: fn() -> Result<
+            etl_schema::Contract,
+            etl_schema::ContractError,
+        >|
+         -> Result<etl_schema::Contract, StageError> {
+            f().map_err(|e| {
+                StageError::Failed(
+                    "load".into(),
+                    format!("shipped {name} contract unusable: {e}"),
+                )
+            })
+        };
+        let file_contract = load_contract("file", etl_schema::file_contract)?;
+        let filemeta_contract =
+            load_contract("filemeta", etl_schema::filemeta_contract)?;
+        let chunk_contract = load_contract("chunk", etl_schema::chunk_contract)?;
+        let entity_contract = load_contract("entity", etl_schema::entity_contract)?;
+        let edge_contract = load_contract("edge", etl_schema::edge_contract)?;
+        let quarantine_contract =
+            load_contract("quarantine", etl_schema::quarantine_contract)?;
+        let chained_line_contract =
+            load_contract("chained-line", etl_schema::chained_line_contract)?;
+        let run_params_contract =
+            load_contract("run-params", etl_schema::run_params_contract)?;
+        let manifest_contract =
+            load_contract("manifest", etl_schema::manifest_contract)?;
         fs::create_dir_all(&self.out_dir)
             .map_err(|e| StageError::Failed("load".into(), format!("mkdir out: {e}")))?;
         let mut files: Vec<(String, Value)> = vec![];
@@ -1602,6 +1713,31 @@ impl Stage for LoadStage {
             };
             if !dedupe_key.is_empty() && !seen.insert(dedupe_key) {
                 continue;
+            }
+            // Payload gate (D2): every record validates against its
+            // dataset's contract BEFORE it is written. Fail-closed:
+            // this stage has no quarantine path (it drains the
+            // quarantine), so a violation aborts the run with the
+            // typed reason. Upstream gates should have caught
+            // everything; this is the last line.
+            let gate: Option<&etl_schema::Contract> = match kind {
+                "file" => Some(&file_contract),
+                "filemeta" => Some(&filemeta_contract),
+                "chunk" => Some(&chunk_contract),
+                "entity" => Some(&entity_contract),
+                "edge" => Some(&edge_contract),
+                _ => None,
+            };
+            if let Some(c) = gate {
+                if let Err(v) = c.validate(&r.payload) {
+                    return Err(StageError::Failed(
+                        "load".into(),
+                        format!(
+                            "contract violation ({} v{}): {} (record {})",
+                            c.name, c.version, v, r.id
+                        ),
+                    ));
+                }
             }
             let item = (r.id.clone(), r.payload.clone());
             match kind {
@@ -1633,7 +1769,7 @@ impl Stage for LoadStage {
         edges.sort_by(|a, b| a.0.cmp(&b.0));
 
         let w = |name: &str, items: &[(String, Value)]| {
-            write_chained_jsonl(&self.out_dir.join(name), items)
+            write_chained_jsonl(&self.out_dir.join(name), items, &chained_line_contract)
                 .map_err(|e| StageError::Failed("load".into(), format!("write {name}: {e}")))
         };
         w("files.jsonl", &files)?;
@@ -1655,19 +1791,47 @@ impl Stage for LoadStage {
                 )
             })
             .collect();
+        // Quarantine payloads validate too (D2): they are built from
+        // the QuarantinedRecord struct, so this is defense-in-depth —
+        // a drifted struct must fail the run, not write a bad file.
+        for (_, payload) in &qitems {
+            if let Err(v) = quarantine_contract.validate(payload) {
+                return Err(StageError::Failed(
+                    "load".into(),
+                    format!(
+                        "contract violation ({} v{}): {}",
+                        quarantine_contract.name, quarantine_contract.version, v
+                    ),
+                ));
+            }
+        }
         w("quarantine.jsonl", &qitems)?;
 
         // run-params.json: every determinism parameter, recorded.
+        // The contracts map is built from the loaded contracts, not
+        // hardcoded — a new enforced contract appears here by
+        // construction, and a drifted version cannot sneak in.
+        let mut contracts_map = serde_json::Map::new();
+        for c in [
+            &file_contract,
+            &filemeta_contract,
+            &chunk_contract,
+            &entity_contract,
+            &edge_contract,
+            &quarantine_contract,
+            &chained_line_contract,
+            &run_params_contract,
+            &manifest_contract,
+        ] {
+            contracts_map.insert(c.name.clone(), json!(c.version.clone()));
+        }
         let params = json!({
             "chunk_size_chars": CHUNK_SIZE,
             "chunk_overlap_chars": CHUNK_OVERLAP,
             "chunk_boundary": "paragraph (blank-line split), greedy; overlong paragraphs hard-split",
             "max_file_bytes": MAX_FILE_BYTES,
             "exclude_dirs": EXCLUDE_DIRS,
-            "contracts": {
-                "chunk": chunk_contract.version,
-                "manifest": manifest_contract.version,
-            },
+            "contracts": contracts_map,
             "quarantined_records": quarantined.len(),
             "quarantine_file": "quarantine.jsonl",
             "normalize": "unicode NFC; CRLF/CR->LF; trailing whitespace stripped per line; 3+ blank lines -> 1; single trailing LF",
@@ -1683,6 +1847,18 @@ impl Stage for LoadStage {
             "frontmatter": "--- fenced flat key: value; created/published/share_url preserved as source timestamps",
             "secret_scrub": "etl-scrub at normalize (before content_id): API keys, bearer/basic tokens, JWTs, URL passwords, key=value secrets, PEM private keys, high-entropy tokens redacted to [REDACTED]; sha256 hex digests, UUIDs, and URLs without passwords preserved; sha256_raw still hashes pre-scrub raw bytes",
         });
+        // Gate (D2): run-params validates against its own contract
+        // before it is written — the file that records the contracts
+        // is itself contracted.
+        if let Err(v) = run_params_contract.validate(&params) {
+            return Err(StageError::Failed(
+                "load".into(),
+                format!(
+                    "contract violation ({} v{}): {}",
+                    run_params_contract.name, run_params_contract.version, v
+                ),
+            ));
+        }
         let params_json = serde_json::to_string_pretty(&params)
             .map_err(|e| StageError::Failed("load".into(), format!("serialize run-params: {e}")))?;
         fs::write(self.out_dir.join("run-params.json"), params_json)
@@ -2290,8 +2466,13 @@ printf '{"model":"stub","dims":3}\n' > "$3"
     fn chunk_stage_quarantines_contract_violating_chunks() {
         let _ = drain_quarantine();
         // A non-string frontmatter value smuggled through normalize:
-        // the chunk inherits source_created=42, which the chunk
-        // contract (string, nullable) rejects.
+        // the filemeta inherits source_created=42, which the filemeta
+        // contract (string, nullable) rejects. D2: filemeta has a
+        // contract and a quarantine path, so the filemeta quarantines
+        // and the whole file is skipped — its chunks would carry the
+        // same bad value, and chunks with no filemeta would dodge the
+        // coverage check. (C5 coerced the filemeta value to null and
+        // quarantined the chunk instead; the coercion is gone.)
         let input = vec![normalized_file_record("bad.md", "hello\n", json!(42))];
         let out = ChunkStage {
             size: 2000,
@@ -2299,18 +2480,12 @@ printf '{"model":"stub","dims":3}\n' > "$3"
         }
         .run(&input)
         .expect("chunk runs");
-        // filemeta emitted, chunk quarantined — never panicked, never
-        // silently dropped.
-        assert_eq!(out.records.len(), 1);
-        assert_eq!(out.records[0].payload["kind"], "filemeta");
-        // C5+C7 merge: the filemeta inherits the bad value coerced to
-        // null (it has no quarantine path); the violation is recorded
-        // on the quarantined chunk below, not lost.
-        assert!(out.records[0].payload["source_created"].is_null());
+        // Nothing emitted — never panicked, never silently dropped.
+        assert_eq!(out.records.len(), 0);
         let q = drain_quarantine();
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].stage, "chunk");
-        assert_eq!(q[0].contract, "chunk");
+        assert_eq!(q[0].contract, "filemeta");
         assert_eq!(q[0].contract_version, "1.0.0");
         assert_eq!(q[0].violation_kind, "wrong_type");
         assert!(
@@ -2319,6 +2494,7 @@ printf '{"model":"stub","dims":3}\n' > "$3"
             q[0].reason
         );
         assert_eq!(q[0].payload["rel_path"], "bad.md");
+        assert_eq!(q[0].payload["source_created"], json!(42));
     }
 
     #[test]
@@ -2394,8 +2570,31 @@ printf '{"model":"stub","dims":3}\n' > "$3"
         let params: Value =
             serde_json::from_str(&fs::read_to_string(dir.join("run-params.json")).unwrap())
                 .unwrap();
-        assert_eq!(params["contracts"]["chunk"], json!("1.0.0"));
-        assert_eq!(params["contracts"]["manifest"], json!("1.1.0"));
+        assert_eq!(params["contracts"]["chunk"], json!("1.1.0"));
+        assert_eq!(params["contracts"]["manifest"], json!("1.2.0"));
+        // D2: the map records every contract LoadStage enforces, and
+        // agrees with the stage's contracts() refs (drift guard).
+        let refs: std::collections::BTreeSet<String> = LoadStage {
+            out_dir: dir.clone(),
+        }
+        .contracts()
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+        let keys: std::collections::BTreeSet<String> = params["contracts"]
+            .as_object()
+            .expect("contracts is an object")
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(keys, refs, "run-params map drifted from LoadStage contracts()");
+        assert_eq!(keys.len(), 9);
+        // Every recorded version equals the shipped contract's version.
+        for c in etl_schema::all_contracts().expect("registry parses") {
+            if let Some(v) = params["contracts"].get(&c.name) {
+                assert_eq!(v, &json!(c.version), "version pin drifted for {}", c.name);
+            }
+        }
         assert_eq!(params["quarantined_records"], json!(0));
         assert_eq!(params["quarantine_file"], json!("quarantine.jsonl"));
         // quarantine.jsonl exists even when empty: presence proves the
@@ -2483,8 +2682,207 @@ printf '{"model":"stub","dims":3}\n' > "$3"
         assert_eq!(lines.len(), 1);
         let line: Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(line["payload"]["violation_kind"], json!("unknown_field"));
-        assert_eq!(line["payload"]["contract_version"], json!("1.0.0"));
+        assert_eq!(line["payload"]["contract_version"], json!("1.1.0"));
         assert_eq!(line["record_id"], json!("rec-q2"));
         assert_eq!(quarantine_count(), 0, "load drains the quarantine");
+    }
+
+    #[test]
+    fn load_stage_rejects_contract_violating_payloads() {
+        let _ = drain_quarantine();
+        let dir = tmp_dir("load-gate");
+        // An entity missing `corpus` fails the entity contract.
+        let bad_entity = vec![Record::new(json!({
+            "kind": "entity", "entity_id": "e1", "entity_kind": "email",
+            "value": "a@b.c", "chunk_id": "c1",
+        }))];
+        let err = LoadStage {
+            out_dir: dir.clone(),
+        }
+        .run(&bad_entity)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("contract violation (entity v1.0.0)"),
+            "error must name the contract: {err}"
+        );
+        assert!(err.to_string().contains("corpus"), "{err}");
+        // A file record carrying raw pre-scrub `text` fails the file
+        // contract under freeze — unscrubbed text must never land.
+        let bad_file = vec![Record::new(json!({
+            "kind": "file", "corpus": "test", "rel_path": "a.md",
+            "size_bytes": 8, "mtime_unix": 0, "sha256_raw": "ab",
+            "text": "raw unscrubbed text",
+        }))];
+        let err = LoadStage {
+            out_dir: dir.clone(),
+        }
+        .run(&bad_file)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("contract violation (file v1.0.0)"),
+            "error must name the contract: {err}"
+        );
+        assert!(err.to_string().contains("text"), "{err}");
+        // A chunk missing `text` fails the chunk contract.
+        let bad_chunk = vec![Record::new(json!({
+            "kind": "chunk", "corpus": "test", "rel_path": "a.md",
+            "content_id": "cid", "chunk_id": "chk", "chunk_idx": 0,
+            "body_start": 0, "body_end": 5, "overlap_chars": 0,
+            "mtime_unix": 0,
+            "source_created": Value::Null, "source_published": Value::Null,
+        }))];
+        let err = LoadStage {
+            out_dir: dir.clone(),
+        }
+        .run(&bad_chunk)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("contract violation (chunk v1.1.0)"),
+            "error must name the contract: {err}"
+        );
+    }
+
+    #[test]
+    fn embed_stage_resume_path_validates_embedding_rows() {
+        let _guard = EMBED_SPAWN_LOCK.lock().unwrap();
+        let dir = tmp_dir("embed-resume");
+        // Valid resume file: both chunks join.
+        let good = dir.join("good.jsonl");
+        fs::write(
+            &good,
+            "{\"chunk_id\":\"c1\",\"embedding\":[0.1,0.2],\"model\":\"m\",\"model_version\":\"v\"}\n\
+             {\"chunk_id\":\"c2\",\"embedding\":[0.3,0.4],\"model\":\"m\",\"model_version\":\"v\"}\n",
+        )
+        .unwrap();
+        let input = vec![
+            chunk_record("c1", "a.md", 0, "hello world"),
+            chunk_record("c2", "a.md", 1, "second chunk"),
+        ];
+        let out = EmbedStage {
+            embed_bin: dir.join("unused"),
+            model: "m".to_string(),
+            enabled: true,
+            embeddings_file: Some(good),
+        }
+        .run(&input)
+        .expect("valid resume file loads");
+        assert_eq!(out.records[0].payload["embedding"], json!([0.1, 0.2]));
+        assert_eq!(out.records[0].payload["embedding_dim"], json!(2));
+        // A row with an unknown field fails the embedding contract.
+        let bad = dir.join("bad.jsonl");
+        fs::write(
+            &bad,
+            "{\"chunk_id\":\"c1\",\"embedding\":[0.1,0.2],\"model\":\"m\",\"text\":\"smuggled\"}\n",
+        )
+        .unwrap();
+        let err = EmbedStage {
+            embed_bin: dir.join("unused"),
+            model: "m".to_string(),
+            enabled: true,
+            embeddings_file: Some(bad),
+        }
+        .run(std::slice::from_ref(&input[0]))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("contract violation (embedding v1.1.0)"),
+            "error must name the contract: {err}"
+        );
+    }
+
+    #[test]
+    fn fixture_run_outputs_validate_against_their_contracts() {
+        // D2 flagship: a real mini pipeline run (walk -> normalize ->
+        // chunk -> graph -> validate -> load), then EVERY output file
+        // validated line-by-line against its contract — envelope +
+        // payload — plus run-params.json against its own.
+        let _ = drain_quarantine();
+        let base = tmp_dir("d2-fixture");
+        let corpus = base.join("corpus");
+        fs::create_dir_all(&corpus).unwrap();
+        fs::write(
+            corpus.join("a.md"),
+            "# A\n\nHello world. Contact a@b.c or see https://example.com/x.\n",
+        )
+        .unwrap();
+        fs::write(corpus.join("b.md"), "# B\n\nSecond file here.\n").unwrap();
+        let out_dir = base.join("out");
+
+        let walked = WalkStage {
+            root: corpus.clone(),
+            corpus: "test".to_string(),
+            max_file_bytes: MAX_FILE_BYTES,
+            extra_exclude: vec![],
+        }
+        .run(&[])
+        .expect("walk runs");
+        let normed = NormalizeStage.run(&walked.records).expect("normalize runs");
+        let chunked = ChunkStage {
+            size: CHUNK_SIZE,
+            overlap: CHUNK_OVERLAP,
+        }
+        .run(&normed.records)
+        .expect("chunk runs");
+        let graphed = GraphStage.run(&chunked.records).expect("graph runs");
+        let validated = ValidateStage {
+            embed_enabled: false,
+        }
+        .run(&graphed.records)
+        .expect("validate runs");
+        LoadStage {
+            out_dir: out_dir.clone(),
+        }
+        .run(&validated.records)
+        .expect("load runs");
+
+        let line_contract =
+            etl_schema::chained_line_contract().expect("chained-line contract");
+        let check_file = |name: &str, payload_contract: &etl_schema::Contract| -> usize {
+            let text =
+                fs::read_to_string(out_dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut n = 0;
+            for (i, line) in text.lines().enumerate() {
+                let v: Value = serde_json::from_str(line).unwrap();
+                line_contract.validate(&v).unwrap_or_else(|e| {
+                    panic!("{name}[{i}] envelope violates chained-line: {e}")
+                });
+                let payload = v.get("payload").expect("envelope has payload");
+                payload_contract.validate(payload).unwrap_or_else(|e| {
+                    panic!("{name}[{i}] payload violates {}: {e}", payload_contract.name)
+                });
+                n += 1;
+            }
+            n
+        };
+        assert_eq!(
+            check_file("files.jsonl", &etl_schema::filemeta_contract().unwrap()),
+            2,
+            "files.jsonl holds the 2 filemeta records"
+        );
+        assert_eq!(
+            check_file("chunks.jsonl", &etl_schema::chunk_contract().unwrap()),
+            2,
+            "one chunk per file"
+        );
+        let entities = check_file("entities.jsonl", &etl_schema::entity_contract().unwrap());
+        assert!(entities >= 2, "email + url entities expected, got {entities}");
+        let edges = check_file("edges.jsonl", &etl_schema::edge_contract().unwrap());
+        assert!(edges >= 1, "co-occurrence edge expected, got {edges}");
+        assert_eq!(
+            check_file(
+                "quarantine.jsonl",
+                &etl_schema::quarantine_contract().unwrap()
+            ),
+            0,
+            "clean fixture run quarantines nothing"
+        );
+        let params: Value = serde_json::from_str(
+            &fs::read_to_string(out_dir.join("run-params.json")).unwrap(),
+        )
+        .unwrap();
+        etl_schema::run_params_contract()
+            .expect("run-params contract")
+            .validate(&params)
+            .expect("fixture run-params validates");
+        assert_eq!(params["quarantined_records"], json!(0));
     }
 }

@@ -27,7 +27,8 @@ pub struct QuarantinedRecord {
     pub stage: String,
     /// Contract name (e.g. `"chunk"`).
     pub contract: String,
-    /// Contract version (e.g. `"1.0.0"`).
+    /// Contract version (e.g. `"1.1.0"` — the version of the violated
+    /// contract, not of the quarantine contract itself).
     pub contract_version: String,
     /// Stable machine-readable violation kind (`missing_field`,
     /// `wrong_type`, `unknown_field`, `version_mismatch`, `not_an_object`).
@@ -106,7 +107,7 @@ mod tests {
         assert_eq!(quarantine_count(), 1);
         assert_eq!(quarantine_snapshot().len(), 1);
         assert_eq!(quarantine_snapshot()[0].violation_kind, "missing_field");
-        assert_eq!(quarantine_snapshot()[0].contract_version, "1.0.0");
+        assert_eq!(quarantine_snapshot()[0].contract_version, "1.1.0");
         let drained = drain_quarantine();
         assert_eq!(drained.len(), 1);
         assert_eq!(quarantine_count(), 0);

@@ -1,0 +1,38 @@
+# Data contract: chained JSONL line (CHIMNEY 10/10 D2, ODCS-style).
+#
+# The hash-chained line envelope shared by every JSONL output
+# (files/chunks/entities/edges/quarantine.jsonl), as written by
+# LoadStage's write_chained_jsonl (ingest-etl/src/ingest_stages.rs):
+# line_hash = sha256_hex(prev_hash || 0x00 || canonical_payload_json),
+# genesis prev_hash = 'GENESIS'. The `payload` is typed as a bare
+# object here — each file's payload shape is pinned by its own
+# contract (file/filemeta/chunk/entity/edge/quarantine); this
+# contract pins the envelope they all share.
+#
+# merge-embeddings rewrites chunks.jsonl lines in the same envelope
+# (recomputed chain, embedding fields appended to the payload).
+apiVersion: v3.2.0
+kind: DataContract
+id: chimney.chained-line
+name: chained-line
+version: 1.0.0
+status: active
+description: 'One hash-chained JSONL output line: sequence, chain links, record id, payload, line hash.'
+freeze: true
+schema:
+  required:
+    - name: seq
+      logicalType: integer
+      description: 0-based line number within the file.
+    - name: prev_hash
+      logicalType: string
+      description: Previous line's line_hash; 'GENESIS' on the first line.
+    - name: record_id
+      logicalType: string
+      description: The record's content-addressed id (blake2b-256 of its payload).
+    - name: payload
+      logicalType: object
+      description: The record payload (shape pinned by the dataset's own contract).
+    - name: line_hash
+      logicalType: string
+      description: sha256_hex(prev_hash || 0x00 || canonical_payload_json).

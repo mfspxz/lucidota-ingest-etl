@@ -12,7 +12,8 @@
 //! - egress estimate: bytes of chunk text that would leave the box +
 //!   the destination endpoint host (per-provider table below, pinned
 //!   to the embed crates' URL constants)
-//! - the contracts that would gate the run (chunk, manifest) +
+//! - the contracts that would gate the run (the full ingest-run set
+//!   from etl-schema, 11 contracts) +
 //!   freeze status, loaded from `etl-schema`'s shipped YAMLs
 //! - existing-state summary if `--db` is given (READ-ONLY: embedded
 //!   vs blocked counts, same queries the loader's checks/drain use)
@@ -421,16 +422,11 @@ pub fn run_plan(args: PlanArgs) -> ExitCode {
     // Contracts that would gate the run, from the shipped YAMLs —
     // never hardcoded versions. A broken shipped contract fails
     // closed, same as the real run's ChunkStage/LoadStage gates.
-    let chunk = match etl_schema::chunk_contract() {
+    // D2: the full ingest-run set (11), not just chunk + manifest.
+    let contracts = match etl_schema::ingest_run_contracts() {
         Ok(c) => c,
         Err(e) => {
-            return fail(&format!("shipped chunk contract unusable: {e}"));
-        }
-    };
-    let manifest = match etl_schema::manifest_contract() {
-        Ok(c) => c,
-        Err(e) => {
-            return fail(&format!("shipped manifest contract unusable: {e}"));
+            return fail(&format!("shipped ingest-run contracts unusable: {e}"));
         }
     };
 
@@ -519,7 +515,21 @@ pub fn run_plan(args: PlanArgs) -> ExitCode {
     };
 
     // Scrubbed at print time (C1): run ids, corpus names, and paths
-    // are operator-supplied strings and can carry a secret.
+    // are operator-supplied strings and can carry a secret. The
+    // contracts line lists every ingest-run contract, comma-
+    // separated, in registry (alphabetical) order.
+    let contracts_line = contracts
+        .iter()
+        .map(|c| {
+            format!(
+                "{} v{} ({})",
+                c.name,
+                c.version,
+                if c.freeze { "frozen" } else { "not frozen" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut out_text = format!(
         "[plan] CHIMNEY dry run — nothing will be written, nothing leaves the box\n\
          run-id: {run_id}\n\
@@ -530,7 +540,7 @@ pub fn run_plan(args: PlanArgs) -> ExitCode {
          chunks: {} (estimate — same chunker as the run: {CHUNK_SIZE} chars / {CHUNK_OVERLAP} overlap)\n\
          embed: {embed_mode}\n\
          egress: {egress}\n\
-         contracts: {} v{} ({}), {} v{} ({})\n",
+         contracts: {contracts_line}\n",
         root.display(),
         out.display(),
         stats.files,
@@ -538,12 +548,6 @@ pub fn run_plan(args: PlanArgs) -> ExitCode {
         stats.skipped_too_large,
         stats.skipped_non_utf8,
         stats.chunks,
-        chunk.name,
-        chunk.version,
-        if chunk.freeze { "frozen" } else { "not frozen" },
-        manifest.name,
-        manifest.version,
-        if manifest.freeze { "frozen" } else { "not frozen" },
     );
     if let Some((p, (embedded, blocked))) = &state {
         out_text.push_str(&format!(

@@ -2,7 +2,7 @@
 name = "etl-schema"
 version = "0.1.0"
 edition = "2021"
-description = "Versioned YAML data contracts (ODCS-style) for the Lucidota system / Krampus Express CHIMNEY pipeline: chunk, embedding, and manifest record shapes, validated at the normalize/chunk gate and the loader's per-row gate. Freeze default: unknown fields are rejected."
+description = "Versioned YAML data contracts (ODCS-style) for the Lucidota system / Krampus Express CHIMNEY pipeline: one contract file per dataset (chunk, embedding, manifest, file, filemeta, entity, edge, quarantine, chained-line, run-params, run-summary, digest, boundary-manifest, rejected-row, file-rejection), validated at the gates. Freeze default: unknown fields are rejected."
 
 [dependencies]
 serde = { workspace = true }

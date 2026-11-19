@@ -1,0 +1,36 @@
+# Data contract: edge record (CHIMNEY 10/10 D2, ODCS-style).
+#
+# One payload of edges.jsonl, as emitted by GraphStage
+# (ingest-etl/src/ingest_stages.rs, `GraphStage::run`): every pair of
+# entities co-occurring in one chunk gets an edge. `a` <= `b` by
+# entity_id (edge_id is computed over the ordered pair), so the same
+# pair in the same chunk always yields the same edge_id. Deduped by
+# edge_id within a run (LoadStage) and within the stage (GraphStage).
+apiVersion: v3.2.0
+kind: DataContract
+id: chimney.edge
+name: edge
+version: 1.0.0
+status: active
+description: 'One co-occurrence edge: two entities found in the same chunk.'
+freeze: true
+schema:
+  required:
+    - name: kind
+      logicalType: string
+      description: Always "edge".
+    - name: edge_id
+      logicalType: string
+      description: sha256_hex('edge' || 0x00 || a || 0x00 || b || 0x00 || chunk_id), a<=b.
+    - name: a
+      logicalType: string
+      description: First entity_id (the lesser of the pair).
+    - name: b
+      logicalType: string
+      description: Second entity_id (the greater of the pair).
+    - name: chunk_id
+      logicalType: string
+      description: Chunk the two entities co-occur in.
+    - name: corpus
+      logicalType: string
+      description: Corpus the chunk belongs to.

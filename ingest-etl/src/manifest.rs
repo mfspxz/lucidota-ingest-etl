@@ -280,7 +280,7 @@ mod tests {
             fn contracts(&self) -> Vec<etl_schema::ContractRef> {
                 vec![etl_schema::ContractRef {
                     name: "chunk".into(),
-                    version: "1.0.0".into(),
+                    version: "1.1.0".into(),
                 }]
             }
             fn run(&self, input: &[Record]) -> Result<StageOutput, StageError> {
@@ -299,7 +299,7 @@ mod tests {
         assert!(m.verify());
         assert_eq!(m.contracts.len(), 1);
         assert_eq!(m.contracts[0].name, "chunk");
-        assert_eq!(m.contracts[0].version, "1.0.0");
+        assert_eq!(m.contracts[0].version, "1.1.0");
         // The sealed manifest validates against the shipped manifest
         // contract — the contract matches the actual struct shape.
         let v = serde_json::to_value(&m).expect("manifest serializes");
@@ -363,11 +363,11 @@ mod tests {
                 vec![
                     etl_schema::ContractRef {
                         name: "manifest".into(),
-                        version: "1.1.0".into(),
+                        version: "1.2.0".into(),
                     },
                     etl_schema::ContractRef {
                         name: "chunk".into(),
-                        version: "1.0.0".into(),
+                        version: "1.1.0".into(),
                     },
                 ]
             }
@@ -390,11 +390,11 @@ mod tests {
         assert_eq!(monitors.pillars.schema.status, etl_monitor::Status::Ok);
         assert_eq!(
             monitors.pillars.schema.details["contracts"][0],
-            "chunk@1.0.0"
+            "chunk@1.1.0"
         );
         assert_eq!(
             monitors.pillars.schema.details["contracts"][1],
-            "manifest@1.1.0"
+            "manifest@1.2.0"
         );
     }
 

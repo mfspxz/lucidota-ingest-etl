@@ -1,0 +1,189 @@
+# Data contract: run digest (CHIMNEY 10/10 D2, ODCS-style).
+#
+# digest.json, as written by etl-digest::write_digest (etl-digest/src/lib.rs)
+# from RunDigest::to_json(): the machine-readable twin of digest.txt,
+# carrying the SAME numbers (verify_twins proves the two agree).
+# Every field below is pinned to the canonical payload + digest_id.
+#
+# Presence rules follow to_json(), NOT the struct's serde: the JSON
+# twin ALWAYS carries rejects_file, monitors, and worst — null when
+# the run was unmonitored or wrote no rejects file. So all three are
+# required-but-nullable here. (The struct's skip_serializing_if only
+# applies to direct struct serialization, which write_digest does not
+# use.)
+#
+# The monitors shape is written out in full here AND in
+# manifest-v1.yaml (YAML has no cross-file import); the etl-schema
+# drift test fails if the two copies disagree.
+apiVersion: v3.2.0
+kind: DataContract
+id: chimney.digest
+name: digest
+version: 1.0.0
+status: active
+description: 'The sealed run digest: what landed, what was rejected, monitor verdicts, and next steps.'
+freeze: true
+schema:
+  required:
+    - name: run_id
+      logicalType: string
+      description: The run this digest describes.
+    - name: manifest_id
+      logicalType: string
+      description: The sealed run's manifest id (the seal this digest binds to).
+    - name: manifest_valid
+      logicalType: boolean
+      description: Whether the run's own seal verified at digest time.
+    - name: stages
+      logicalType: array
+      items: object
+      item_shape:
+        required:
+          - name: stage
+            logicalType: string
+            description: Stage id.
+          - name: records_in
+            logicalType: integer
+            description: Records the stage read.
+          - name: records_out
+            logicalType: integer
+            description: Records the stage wrote.
+          - name: comparable
+            logicalType: boolean
+            description: True only when records in and out are the same unit.
+      description: Per-stage in/out counts (from the sealed receipts).
+    - name: landed
+      logicalType: array
+      items: object
+      item_shape:
+        required:
+          - name: label
+            logicalType: string
+            description: What arrived (caller-chosen label).
+          - name: count
+            logicalType: integer
+            description: How many of it arrived.
+      description: What landed, in caller-chosen display order.
+    - name: rejected_total
+      logicalType: integer
+      description: Total rejected/quarantined records.
+    - name: rejections
+      logicalType: array
+      items: object
+      item_shape:
+        required:
+          - name: reason
+            logicalType: string
+            description: One rejection reason.
+          - name: count
+            logicalType: integer
+            description: How many records that reason caught.
+      description: Rejection reasons with counts (merged + sorted at seal time).
+    - name: rejects_file
+      logicalType: string
+      nullable: true
+      description: File holding the rejected records (e.g. quarantine.jsonl); null when the run writes no rejects file.
+    - name: monitors
+      logicalType: object
+      nullable: true
+      properties:
+        required:
+          - name: run_id
+            logicalType: string
+            description: The run this report belongs to.
+          - name: started_at
+            logicalType: integer
+            description: Monitor start, unix seconds.
+          - name: finished_at
+            logicalType: integer
+            nullable: true
+            description: Monitor finish, unix seconds; null when the monitor never finished.
+          - name: worst
+            logicalType: string
+            description: Worst pillar verdict (ok/warn/fail).
+          - name: pillars
+            logicalType: object
+            properties:
+              required:
+                - name: freshness
+                  logicalType: object
+                  properties:
+                    required:
+                      - name: status
+                        logicalType: string
+                        description: Pillar verdict (ok/warn/fail).
+                      - name: reason
+                        logicalType: string
+                        description: One-line reason for the verdict.
+                      - name: details
+                        logicalType: [number, string, boolean, array, object]
+                        nullable: true
+                        description: The numbers behind the verdict (arbitrary JSON).
+                - name: quality
+                  logicalType: object
+                  properties:
+                    required:
+                      - name: status
+                        logicalType: string
+                        description: Pillar verdict (ok/warn/fail).
+                      - name: reason
+                        logicalType: string
+                        description: One-line reason for the verdict.
+                      - name: details
+                        logicalType: [number, string, boolean, array, object]
+                        nullable: true
+                        description: The numbers behind the verdict (arbitrary JSON).
+                - name: volume
+                  logicalType: object
+                  properties:
+                    required:
+                      - name: status
+                        logicalType: string
+                        description: Pillar verdict (ok/warn/fail).
+                      - name: reason
+                        logicalType: string
+                        description: One-line reason for the verdict.
+                      - name: details
+                        logicalType: [number, string, boolean, array, object]
+                        nullable: true
+                        description: The numbers behind the verdict (arbitrary JSON).
+                - name: schema
+                  logicalType: object
+                  properties:
+                    required:
+                      - name: status
+                        logicalType: string
+                        description: Pillar verdict (ok/warn/fail).
+                      - name: reason
+                        logicalType: string
+                        description: One-line reason for the verdict.
+                      - name: details
+                        logicalType: [number, string, boolean, array, object]
+                        nullable: true
+                        description: The numbers behind the verdict (arbitrary JSON).
+                - name: lineage
+                  logicalType: object
+                  properties:
+                    required:
+                      - name: status
+                        logicalType: string
+                        description: Pillar verdict (ok/warn/fail).
+                      - name: reason
+                        logicalType: string
+                        description: One-line reason for the verdict.
+                      - name: details
+                        logicalType: [number, string, boolean, array, object]
+                        nullable: true
+                        description: The numbers behind the verdict (arbitrary JSON).
+      description: Five-pillar monitor verdicts; null when the run was not monitored.
+    - name: worst
+      logicalType: string
+      nullable: true
+      description: Worst monitor verdict (ok/warn/fail), or null when the run was not monitored.
+    - name: next_steps
+      logicalType: array
+      items: string
+      description: Concrete next steps, derived from the rejections and the monitor verdicts.
+    - name: digest_id
+      logicalType: string
+      description: sha256 over the canonical JSON of the payload (the receipt pattern).

@@ -1,0 +1,105 @@
+# Data contract: run parameters (CHIMNEY 10/10 D2, ODCS-style).
+#
+# run-params.json, as written by LoadStage (ingest-etl/src/ingest_stages.rs):
+# every determinism parameter of the run, recorded. Every field below is
+# pinned to that `json!` block. Two later writers PATCH this file, and
+# their fields are optional here:
+#   - ingest finish() (ingest/src/lib.rs): extra_exclude_dirs,
+#     extra_exclude_reason (corpus-specific exclusions).
+#   - merge-embeddings (merge-embeddings/src/lib.rs):
+#     embeddings_merged_posthoc, embeddings_merge_tool, embedding_model.
+#
+# `contracts` is a map from contract name to the version enforced
+# during the run — the same set the sealed manifest carries as refs,
+# in map form. A new contract version changes a VALUE here, never the
+# shape: this contract does not pin which contracts are listed.
+apiVersion: v3.2.0
+kind: DataContract
+id: chimney.run-params
+name: run-params
+version: 1.0.0
+status: active
+description: 'Every determinism parameter of one run: chunking, exclusions, contracts enforced, id formulas, scrub policy.'
+freeze: true
+schema:
+  required:
+    - name: chunk_size_chars
+      logicalType: integer
+      description: Chunk size in chars (CHUNK_SIZE).
+    - name: chunk_overlap_chars
+      logicalType: integer
+      description: Chunk overlap in chars (CHUNK_OVERLAP).
+    - name: chunk_boundary
+      logicalType: string
+      description: Chunk boundary rule (paragraph split, greedy; overlong paragraphs hard-split).
+    - name: max_file_bytes
+      logicalType: integer
+      description: Max file size ingested (MAX_FILE_BYTES); larger files are skipped as too_large.
+    - name: exclude_dirs
+      logicalType: array
+      items: string
+      description: Directory names skipped by the walk.
+    - name: contracts
+      logicalType: map
+      value_types: string
+      description: Contract name -> version enforced during the run.
+    - name: quarantined_records
+      logicalType: integer
+      description: Records quarantined for contract violations during the run.
+    - name: quarantine_file
+      logicalType: string
+      description: Quarantine output file name (quarantine.jsonl).
+    - name: normalize
+      logicalType: string
+      description: Normalization rule (unicode NFC; CRLF/CR->LF; trailing whitespace stripped; 3+ blank lines -> 1; single trailing LF).
+    - name: content_id
+      logicalType: string
+      description: content_id formula (sha256_hex of normalized text).
+    - name: chunk_id
+      logicalType: string
+      description: chunk_id formula.
+    - name: entity_id
+      logicalType: string
+      description: entity_id formula.
+    - name: edge_id
+      logicalType: string
+      description: edge_id formula.
+    - name: jsonl_chaining
+      logicalType: string
+      description: JSONL hash-chain formula.
+    - name: record_id
+      logicalType: string
+      description: record_id formula (blake2b-256 over canonical payload).
+    - name: walk_order
+      logicalType: string
+      description: Walk order (lexicographic byte order on '/'-joined relative paths).
+    - name: entity_scanners
+      logicalType: array
+      items: string
+      description: Entity scanner names (email, url, uuid, ipv4, date, hexhash, semver, filepath).
+    - name: max_entities_per_chunk
+      logicalType: integer
+      description: Max entities kept per chunk (MAX_ENTITIES_PER_CHUNK).
+    - name: frontmatter
+      logicalType: string
+      description: 'Frontmatter rule (--- fenced flat key: value; created/published/share_url preserved).'
+    - name: secret_scrub
+      logicalType: string
+      description: Secret-scrub policy (etl-scrub at normalize, before content_id).
+  optional:
+    - name: extra_exclude_dirs
+      logicalType: array
+      items: string
+      description: Corpus-specific extra excluded dirs (added by ingest finish()).
+    - name: extra_exclude_reason
+      logicalType: string
+      description: Why the extra dirs were excluded (added by ingest finish()).
+    - name: embeddings_merged_posthoc
+      logicalType: boolean
+      description: True when merge-embeddings merged embeddings into chunks.jsonl after the run.
+    - name: embeddings_merge_tool
+      logicalType: string
+      description: Tool label that performed the post-hoc merge.
+    - name: embedding_model
+      logicalType: string
+      description: Model whose embeddings were merged post-hoc.

@@ -1097,6 +1097,7 @@ name = "etl-digest"
 version = "0.1.0"
 dependencies = [
  "etl-monitor",
+ "etl-schema",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1916,6 +1917,7 @@ dependencies = [
  "digest 0.10.7",
  "etl-digest",
  "etl-monitor",
+ "etl-schema",
  "etl-scrub",
  "ingest-etl",
  "serde",

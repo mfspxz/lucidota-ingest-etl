@@ -1,0 +1,36 @@
+# Data contract: entity record (CHIMNEY 10/10 D2, ODCS-style).
+#
+# One payload of entities.jsonl, as emitted by GraphStage
+# (ingest-etl/src/ingest_stages.rs, `GraphStage::run`) from
+# extract_entities over chunk text. Entity kinds are the scanner
+# names recorded in run-params.json (email, url, uuid, ipv4,
+# date, hexhash, semver, filepath). Deduped by entity_id within a
+# run (LoadStage) and within the stage (GraphStage).
+apiVersion: v3.2.0
+kind: DataContract
+id: chimney.entity
+name: entity
+version: 1.0.0
+status: active
+description: 'One extracted entity: a typed value found in one chunk (email, URL, UUID, IPv4, date, hash, semver, filepath).'
+freeze: true
+schema:
+  required:
+    - name: kind
+      logicalType: string
+      description: Always "entity".
+    - name: entity_id
+      logicalType: string
+      description: sha256_hex('entity' || 0x00 || kind || 0x00 || value).
+    - name: entity_kind
+      logicalType: string
+      description: Scanner name (email/url/uuid/ipv4/date/hexhash/semver/filepath).
+    - name: value
+      logicalType: string
+      description: The extracted value, verbatim from the chunk text.
+    - name: chunk_id
+      logicalType: string
+      description: Chunk the entity was extracted from.
+    - name: corpus
+      logicalType: string
+      description: Corpus the chunk belongs to.

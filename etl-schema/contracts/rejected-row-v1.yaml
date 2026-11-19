@@ -1,0 +1,41 @@
+# Data contract: loader rejected row (CHIMNEY 10/10 D2, ODCS-style).
+#
+# One line of a loader rejects file (`<basename>.rejected.jsonl`), as
+# written by reject_row (etl-load-embeddings/src/load.rs): FB7-U1's
+# rejected-row shape {chunk_id, model, line, reject_reason, row}. The
+# record is scrubbed at write time (C1): the raw row and the reason
+# quote input-file content, which can carry a secret. Hashes
+# (chunk_id) survive scrubbing by design.
+#
+# `model` is null when the row carried no per-row model (a
+# manifest-governed row rejected before model resolution, e.g. by the
+# contract gate). `row` is the raw input line as a string, not a
+# parsed object — the rejection record must survive even when the
+# input line is not valid JSON (those lines count bad_dims upstream
+# and never reach reject_row, but the shape makes no assumption).
+apiVersion: v3.2.0
+kind: DataContract
+id: chimney.rejected-row
+name: rejected-row
+version: 1.0.0
+status: active
+description: 'One loader-rejected embedding row: which chunk, which line, why it was rejected, and the raw row.'
+freeze: true
+schema:
+  required:
+    - name: chunk_id
+      logicalType: string
+      description: Chunk the rejected row belongs to.
+    - name: model
+      logicalType: string
+      nullable: true
+      description: The row's per-row model, when it carried one; null otherwise.
+    - name: line
+      logicalType: integer
+      description: 0-based line number within the input file.
+    - name: reject_reason
+      logicalType: string
+      description: Why the row was rejected (typed reason, e.g. a contract violation).
+    - name: row
+      logicalType: string
+      description: The raw input line, scrubbed at write time.

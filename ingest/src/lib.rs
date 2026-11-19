@@ -65,6 +65,8 @@ pub enum IngestError {
     Io(String),
     #[error("json error: {0} Fix: check run-params.json under the output directory is valid JSON, then re-run the ingest")]
     Json(String),
+    #[error("schema contract violation: {0} Fix: the run's own outputs failed their shipped ODCS contract — this is a code bug, not bad input; check the named field against the contract in etl-schema/contracts and re-run")]
+    Contract(String),
 }
 
 impl IngestError {
@@ -75,6 +77,7 @@ impl IngestError {
             IngestError::ManifestVerify => "re-run the ingest; if the manifest keeps failing verification, the run dir may be corrupt — check the stage receipts under the run dir",
             IngestError::Io(_) => "check the output directory exists and is writable, then re-run the ingest",
             IngestError::Json(_) => "check run-params.json under the output directory is valid JSON, then re-run the ingest",
+            IngestError::Contract(_) => "the run's own outputs failed their shipped ODCS contract — this is a code bug, not bad input; check the named field against the contract in etl-schema/contracts and re-run",
         })
     }
 }
@@ -467,6 +470,29 @@ fn finish(
         return Err(IngestError::ManifestVerify);
     }
 
+    // Schema-contract gates (CHIMNEY 10/10 D2): the manifest and the
+    // run summary validate against their shipped ODCS contracts
+    // BEFORE anything is written — a drifted struct fails the run
+    // here, never a bad file on disk. Validated pre-scrub: scrubbing
+    // only replaces secret-looking substrings with [REDACTED], which
+    // keeps every JSON type intact. run-params is NOT re-validated
+    // here — LoadStage gated it at write time, and finish() only
+    // appends two known-typed optionals.
+    let manifest_contract = etl_schema::manifest_contract().map_err(|e| {
+        IngestError::Contract(format!("shipped manifest contract unusable: {e}"))
+    })?;
+    let manifest_value = serde_json::to_value(manifest)
+        .map_err(|e| IngestError::Json(format!("serialize manifest.json: {e}")))?;
+    if let Err(v) = manifest_contract.validate(&manifest_value) {
+        return Err(IngestError::Contract(format!(
+            "manifest violates {} v{}: {}",
+            manifest_contract.name, manifest_contract.version, v
+        )));
+    }
+    let summary_contract = etl_schema::run_summary_contract().map_err(|e| {
+        IngestError::Contract(format!("shipped run-summary contract unusable: {e}"))
+    })?;
+
     // manifest.json + run-summary.json — both scrubbed at write time
     // (CHIMNEY 10/10 C1): run ids, corpus names, and paths are
     // operator-supplied strings and can carry a secret.
@@ -536,6 +562,12 @@ fn finish(
             "receipt_id": r.receipt_id,
         })).collect::<Vec<_>>(),
     });
+    if let Err(v) = summary_contract.validate(&summary) {
+        return Err(IngestError::Contract(format!(
+            "run-summary violates {} v{}: {}",
+            summary_contract.name, summary_contract.version, v
+        )));
+    }
     let summary_json = serde_json::to_string_pretty(&summary)
         .map_err(|e| IngestError::Json(format!("serialize run-summary.json: {e}")))?;
     fs::write(

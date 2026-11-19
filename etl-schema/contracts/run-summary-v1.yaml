@@ -1,0 +1,84 @@
+# Data contract: run summary (CHIMNEY 10/10 D2, ODCS-style).
+#
+# run-summary.json, as written by ingest finish() (ingest/src/lib.rs):
+# the queryable numbers of one run — counts per dataset, wall time,
+# and one entry per stage receipt. Pinned to that `json!` block.
+#
+# NOT the same dataset as etl-pipeline's in-memory run_summary()
+# (etl-pipeline/src/flow.rs), which is never written to a file and
+# has a different shape (custody/parse/extract/embed/stage/guard
+# counts). This contract governs the ingest run's file only.
+apiVersion: v3.2.0
+kind: DataContract
+id: chimney.run-summary
+name: run-summary
+version: 1.0.0
+status: active
+description: 'The queryable numbers of one ingest run: counts per dataset, wall time, one entry per stage receipt.'
+freeze: true
+schema:
+  required:
+    - name: run_id
+      logicalType: string
+      description: The run this summary describes.
+    - name: corpus
+      logicalType: string
+      description: Corpus ingested.
+    - name: root
+      logicalType: string
+      description: Corpus root path walked.
+    - name: out
+      logicalType: string
+      description: Output directory written.
+    - name: extra_exclude_dirs
+      logicalType: array
+      items: string
+      description: Corpus-specific extra excluded dirs.
+    - name: manifest_id
+      logicalType: string
+      description: The sealed manifest's id.
+    - name: manifest_valid
+      logicalType: boolean
+      description: Whether the sealed manifest verified at finish time.
+    - name: embed_enabled
+      logicalType: boolean
+      description: Whether embedding was enabled for the run.
+    - name: embed_model_requested
+      logicalType: string
+      description: Model requested on the command line (or "auto").
+    - name: files
+      logicalType: integer
+      description: Lines in files.jsonl.
+    - name: chunks
+      logicalType: integer
+      description: Lines in chunks.jsonl.
+    - name: entities
+      logicalType: integer
+      description: Lines in entities.jsonl.
+    - name: edges
+      logicalType: integer
+      description: Lines in edges.jsonl.
+    - name: wall_clock_ms
+      logicalType: integer
+      description: Whole-run wall time in milliseconds.
+    - name: stages
+      logicalType: array
+      items: object
+      item_shape:
+        required:
+          - name: stage
+            logicalType: string
+            description: Stage id.
+          - name: kind
+            logicalType: string
+            description: StageKind as a debug string (Extract/Transform/Load).
+          - name: records_in
+            logicalType: integer
+            description: Records the stage read.
+          - name: records_out
+            logicalType: integer
+            description: Records the stage wrote.
+          - name: receipt_id
+            logicalType: string
+            description: The stage receipt's id.
+      description: One entry per sealed stage receipt.

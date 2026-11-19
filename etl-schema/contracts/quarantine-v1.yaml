@@ -1,0 +1,45 @@
+# Data contract: quarantined record (CHIMNEY 10/10 D2, ODCS-style).
+#
+# One payload of quarantine.jsonl, as written by LoadStage from the
+# thread-local quarantine (ingest-etl/src/quarantine.rs,
+# `QuarantinedRecord`). A quarantined record is never dropped silently
+# and never panicked over: it lands here with the typed violation
+# reason, and ValidateStage skips chunk coverage for its file (the
+# file is provably incomplete by design — this file is the audit
+# trail). quarantine.jsonl is always written, even when empty: its
+# presence proves the gate ran.
+#
+# `payload` is typed as a bare object on purpose: it holds the record
+# AS IT FAILED validation, of any dataset — its shape is whatever the
+# violating record carried, not a shape this contract can pin.
+apiVersion: v3.2.0
+kind: DataContract
+id: chimney.quarantine
+name: quarantine
+version: 1.0.0
+status: active
+description: 'One quarantined record: the payload that failed its contract, where it failed, and the typed reason.'
+freeze: true
+schema:
+  required:
+    - name: record_id
+      logicalType: string
+      description: The record's content-addressed id (blake2b-256 of its payload).
+    - name: stage
+      logicalType: string
+      description: Stage that quarantined it (e.g. "chunk").
+    - name: contract
+      logicalType: string
+      description: Contract name the record violated (e.g. "chunk").
+    - name: contract_version
+      logicalType: string
+      description: Contract version enforced (semver).
+    - name: violation_kind
+      logicalType: string
+      description: Stable machine-readable violation kind (missing_field, wrong_type, unknown_field, version_mismatch, not_an_object, vector_dimension_mismatch).
+    - name: reason
+      logicalType: string
+      description: Human-readable reason (the violation's Display).
+    - name: payload
+      logicalType: object
+      description: The record's payload, as it failed validation.

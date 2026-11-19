@@ -1,0 +1,76 @@
+# Data contract: file record (CHIMNEY 10/10 D2, ODCS-style).
+#
+# One payload of files.jsonl with kind="file", as written by LoadStage
+# (ingest-etl/src/ingest_stages.rs). Two variants share this contract:
+#   - normalized: NormalizeStage output — content_id, text_norm,
+#     text_norm_chars, source_* timestamps, optional frontmatter_extra.
+#   - skipped: WalkStage output passed through normalize unchanged —
+#     `skipped` is "too_large" (no sha256_raw: the file was never read)
+#     or "non_utf8" (sha256_raw present, text unreadable).
+# The variants are distinguished by which optional fields are present;
+# the contract language has no conditionals, so it pins the union and
+# the C7 boundary gates (validate_normalize_output) enforce the
+# per-variant rules (non-empty ids, text_norm_chars == actual chars).
+#
+# DELIBERATE EXCLUSION: raw `text` is NOT in this schema. WalkStage
+# emits pre-scrub `text`; NormalizeStage replaces it with scrubbed
+# `text_norm` before anything is written. A record carrying `text`
+# fails freeze — files.jsonl must never hold unscrubbed text.
+# (kind="filemeta" records have their own contract: filemeta-v1.yaml.)
+apiVersion: v3.2.0
+kind: DataContract
+id: chimney.file
+name: file
+version: 1.0.0
+status: active
+description: 'One file in files.jsonl: a normalized file (scrubbed text + content id) or a skipped file (too_large / non_utf8).'
+freeze: true
+schema:
+  required:
+    - name: kind
+      logicalType: string
+      description: Always "file".
+    - name: corpus
+      logicalType: string
+      description: Corpus the source file belongs to.
+    - name: rel_path
+      logicalType: string
+      description: "'/'-joined path relative to the corpus root."
+    - name: size_bytes
+      logicalType: integer
+      description: Source file size in bytes.
+    - name: mtime_unix
+      logicalType: integer
+      description: Source file mtime, seconds since the Unix epoch.
+  optional:
+    - name: skipped
+      logicalType: string
+      description: Skip reason ("too_large" or "non_utf8"); absent for ingested files.
+    - name: sha256_raw
+      logicalType: string
+      description: sha256_hex of the raw file bytes (pre-scrub; a hash is not a leak). Absent on too_large files, which were never read.
+    - name: content_id
+      logicalType: string
+      description: sha256_hex of the normalized (scrubbed) file text.
+    - name: text_norm
+      logicalType: string
+      description: Normalized + scrubbed file text (empty string for an empty file).
+    - name: text_norm_chars
+      logicalType: integer
+      description: Char count of text_norm.
+    - name: source_created
+      logicalType: string
+      nullable: true
+      description: Frontmatter `created` value; null when the file has no frontmatter date.
+    - name: source_published
+      logicalType: string
+      nullable: true
+      description: Frontmatter `published` value; null when absent.
+    - name: source_share_url
+      logicalType: string
+      nullable: true
+      description: Frontmatter `share_url` value; null when absent.
+    - name: frontmatter_extra
+      logicalType: map
+      value_types: string
+      description: 'Any extra frontmatter keys (flat key: value strings), present only when non-empty.'

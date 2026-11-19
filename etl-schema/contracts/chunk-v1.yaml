@@ -1,4 +1,4 @@
-# Data contract: chunk record (CHIMNEY 10/10 C5, ODCS-style).
+# Data contract: chunk record (CHIMNEY 10/10 C5, ODCS-style; D2 v1.1.0).
 #
 # The chunk record as emitted by ChunkStage (ingest-etl/src/ingest_stages.rs,
 # `ChunkStage::run`) — every field below is pinned to that `json!` block.
@@ -10,11 +10,18 @@
 # `freeze` is the dlt contract mode (BENCHMARK.md steal #4): evidence
 # tables default freeze — an unknown field is a rejection, not a new
 # column. Bump `version` (semver) on ANY field change; never edit in place.
-apiVersion: odcs/v3.2
+#
+# v1.1.0 (D2): the `embedding` field is the ODCS v3.2 `vector`
+# logicalType (was `array`). No fixed `dimensions`: dims are
+# model-dependent, and the loader enforces them per row from its
+# provider table via the parameterized check
+# (`Contract::validate_with_params`); the chunk gate validates shape.
+apiVersion: v3.2.0
 kind: DataContract
 id: chimney.chunk
 name: chunk
-version: 1.0.0
+version: 1.1.0
+status: active
 description: 'One chunk of one normalized file: 2000 chars / 200 char overlap, paragraph-boundary splits.'
 freeze: true
 schema:
@@ -62,9 +69,9 @@ schema:
       description: Frontmatter `published` value; null when absent.
   optional:
     - name: embedding
-      logicalType: array
+      logicalType: vector
       items: number
-      description: Embedding vector, added by EmbedStage / merge-embeddings.
+      description: Embedding vector, added by EmbedStage / merge-embeddings. ODCS v3.2 vector logicalType; dims are model-dependent and enforced per row by the loader, not pinned here.
     - name: embedding_dim
       logicalType: integer
       description: Length of `embedding`.
