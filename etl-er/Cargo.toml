@@ -1,0 +1,32 @@
+[package]
+name = "etl-er"
+version = "0.1.0"
+edition = "2021"
+
+# Fellegi–Sunter record linkage (CHIMNEY 10/10 E5, R5 §4): the
+# entity-resolution organelle. m/u probabilities per field,
+# log-likelihood-ratio (log2) match weights, blocking, pairwise
+# scoring, two-cutoff classification (the ternary state machine:
+# match / possible-match / non-match = +1/0/-1), connected-components
+# clustering over match edges only, and merge provenance with
+# reversible merges. Thresholds are FALSE-MERGE-AVERSE by default
+# (see Thresholds::FALSE_MERGE_AVERSE in src/model.rs).
+#
+# 100% Rust production. Splink 5.0.0 (pinned) is the OFFLINE test-only
+# reference: tests/fixtures/splink/generate_goldens.py produces the
+# goldens the differential test compares against. Splink is never a
+# production dependency and is never invoked at runtime.
+#
+# No network, no telemetry, no randomness, no timestamps in any
+# identifier: every output is a deterministic function of the inputs,
+# so a run's receipts reproduce exactly.
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

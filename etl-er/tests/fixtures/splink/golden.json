@@ -1,0 +1,327 @@
+{
+  "clusters_at_match_threshold": {
+    "clusters": [
+      [
+        "r01",
+        "r02"
+      ],
+      [
+        "r03"
+      ],
+      [
+        "r04"
+      ],
+      [
+        "r05"
+      ],
+      [
+        "r06",
+        "r07"
+      ],
+      [
+        "r08",
+        "r09"
+      ],
+      [
+        "r10"
+      ]
+    ],
+    "threshold_weight": 15.0
+  },
+  "clusters_at_probe_threshold": {
+    "clusters": [
+      [
+        "r01",
+        "r02",
+        "r03",
+        "r05"
+      ],
+      [
+        "r04"
+      ],
+      [
+        "r06",
+        "r07"
+      ],
+      [
+        "r08",
+        "r09",
+        "r10"
+      ]
+    ],
+    "threshold_weight": 6.6293566200796095
+  },
+  "generated": "2026-11-19",
+  "generator": "generate_goldens.py",
+  "model": {
+    "blocking": [
+      "surname"
+    ],
+    "fields": [
+      {
+        "m": 0.95,
+        "name": "first_name",
+        "u": 0.02
+      },
+      {
+        "m": 0.9,
+        "name": "surname",
+        "u": 0.01
+      },
+      {
+        "m": 0.95,
+        "name": "dob",
+        "u": 0.001
+      },
+      {
+        "m": 0.85,
+        "name": "postcode",
+        "u": 0.005
+      }
+    ],
+    "prior": 0.001
+  },
+  "pairs": [
+    {
+      "fields": {
+        "dob": {
+          "gamma": 1,
+          "weight": 9.89178370321831
+        },
+        "first_name": {
+          "gamma": 1,
+          "weight": 5.569855608330948
+        },
+        "postcode": {
+          "gamma": 1,
+          "weight": 7.409390936137702
+        },
+        "surname": {
+          "gamma": 1,
+          "weight": 6.491853096329675
+        }
+      },
+      "left": "r01",
+      "match_probability": 0.9999985530410378,
+      "match_weight": 19.39854247622422,
+      "right": "r02"
+    },
+    {
+      "fields": {
+        "dob": {
+          "gamma": 1,
+          "weight": 9.89178370321831
+        },
+        "first_name": {
+          "gamma": 0,
+          "weight": -4.292781749227845
+        },
+        "postcode": {
+          "gamma": 1,
+          "weight": 7.409390936137702
+        },
+        "surname": {
+          "gamma": 1,
+          "weight": 6.491853096329675
+        }
+      },
+      "left": "r01",
+      "match_probability": 0.998654691549885,
+      "match_weight": 9.535905118665426,
+      "right": "r03"
+    },
+    {
+      "fields": {
+        "dob": {
+          "gamma": 1,
+          "weight": 9.89178370321831
+        },
+        "first_name": {
+          "gamma": 1,
+          "weight": 5.569855608330948
+        },
+        "postcode": {
+          "gamma": -1,
+          "weight": 0.0
+        },
+        "surname": {
+          "gamma": 1,
+          "weight": 6.491853096329675
+        }
+      },
+      "left": "r01",
+      "match_probability": 0.9997540771134413,
+      "match_weight": 11.989151540086516,
+      "right": "r05"
+    },
+    {
+      "fields": {
+        "dob": {
+          "gamma": 1,
+          "weight": 9.89178370321831
+        },
+        "first_name": {
+          "gamma": 0,
+          "weight": -4.292781749227845
+        },
+        "postcode": {
+          "gamma": 1,
+          "weight": 7.409390936137702
+        },
+        "surname": {
+          "gamma": 1,
+          "weight": 6.491853096329675
+        }
+      },
+      "left": "r02",
+      "match_probability": 0.998654691549885,
+      "match_weight": 9.535905118665426,
+      "right": "r03"
+    },
+    {
+      "fields": {
+        "dob": {
+          "gamma": 1,
+          "weight": 9.89178370321831
+        },
+        "first_name": {
+          "gamma": 1,
+          "weight": 5.569855608330948
+        },
+        "postcode": {
+          "gamma": -1,
+          "weight": 0.0
+        },
+        "surname": {
+          "gamma": 1,
+          "weight": 6.491853096329675
+        }
+      },
+      "left": "r02",
+      "match_probability": 0.9997540771134413,
+      "match_weight": 11.989151540086516,
+      "right": "r05"
+    },
+    {
+      "fields": {
+        "dob": {
+          "gamma": 1,
+          "weight": 9.89178370321831
+        },
+        "first_name": {
+          "gamma": 0,
+          "weight": -4.292781749227845
+        },
+        "postcode": {
+          "gamma": -1,
+          "weight": 0.0
+        },
+        "surname": {
+          "gamma": 1,
+          "weight": 6.491853096329675
+        }
+      },
+      "left": "r03",
+      "match_probability": 0.8136626811470078,
+      "match_weight": 2.126514182527724,
+      "right": "r05"
+    },
+    {
+      "fields": {
+        "dob": {
+          "gamma": 1,
+          "weight": 9.89178370321831
+        },
+        "first_name": {
+          "gamma": 1,
+          "weight": 5.569855608330948
+        },
+        "postcode": {
+          "gamma": 1,
+          "weight": 7.409390936137702
+        },
+        "surname": {
+          "gamma": 1,
+          "weight": 6.491853096329675
+        }
+      },
+      "left": "r06",
+      "match_probability": 0.9999985530410378,
+      "match_weight": 19.39854247622422,
+      "right": "r07"
+    },
+    {
+      "fields": {
+        "dob": {
+          "gamma": 1,
+          "weight": 9.89178370321831
+        },
+        "first_name": {
+          "gamma": 1,
+          "weight": 5.569855608330948
+        },
+        "postcode": {
+          "gamma": 1,
+          "weight": 7.409390936137702
+        },
+        "surname": {
+          "gamma": 1,
+          "weight": 6.491853096329675
+        }
+      },
+      "left": "r08",
+      "match_probability": 0.9999985530410378,
+      "match_weight": 19.39854247622422,
+      "right": "r09"
+    },
+    {
+      "fields": {
+        "dob": {
+          "gamma": 1,
+          "weight": 9.89178370321831
+        },
+        "first_name": {
+          "gamma": 0,
+          "weight": -4.292781749227845
+        },
+        "postcode": {
+          "gamma": 1,
+          "weight": 7.409390936137702
+        },
+        "surname": {
+          "gamma": 1,
+          "weight": 6.491853096329675
+        }
+      },
+      "left": "r08",
+      "match_probability": 0.998654691549885,
+      "match_weight": 9.535905118665426,
+      "right": "r10"
+    },
+    {
+      "fields": {
+        "dob": {
+          "gamma": 1,
+          "weight": 9.89178370321831
+        },
+        "first_name": {
+          "gamma": 0,
+          "weight": -4.292781749227845
+        },
+        "postcode": {
+          "gamma": 1,
+          "weight": 7.409390936137702
+        },
+        "surname": {
+          "gamma": 1,
+          "weight": 6.491853096329675
+        }
+      },
+      "left": "r09",
+      "match_probability": 0.998654691549885,
+      "match_weight": 9.535905118665426,
+      "right": "r10"
+    }
+  ],
+  "reference": "splink 5.0.0 (pinned), DuckDB 2.0.0 backend"
+}
