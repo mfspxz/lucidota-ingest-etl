@@ -153,6 +153,25 @@ pub struct LoadReport {
     /// serialized reports deserializable.
     #[serde(default)]
     pub contracts: Vec<etl_schema::ContractRef>,
+    /// Schema drift observed during the run (CHIMNEY 10/10 E9): one
+    /// report per gated contract (the embedding contract, per row),
+    /// listing added / removed / changed fields with counts — for
+    /// REJECTED rows as well as accepted ones, so the operator sees
+    /// what drifted even under `freeze`. `#[serde(default)]` keeps
+    /// pre-E9 reports deserializable.
+    #[serde(default)]
+    pub drift: etl_schema::RunDriftReport,
+    /// Embedding-history versions opened/closed by this run
+    /// (CHIMNEY 10/10 E9, SCD2). `#[serde(default)]` keeps pre-E9
+    /// reports deserializable.
+    #[serde(default)]
+    pub history: crate::history::HistorySummary,
+    /// Absorb-mode contract-bump proposals written by this run, as
+    /// file paths under `<rejected_dir>/contract-proposals/`.
+    /// Written artifacts — never auto-applied. `#[serde(default)]`
+    /// keeps pre-E9 reports deserializable.
+    #[serde(default)]
+    pub drift_proposals: Vec<PathBuf>,
 }
 
 impl LoadReport {
@@ -188,6 +207,9 @@ impl LoadReport {
             "loaded_pairs": self.loaded_pairs,
             "per_model_counts": self.per_model_counts,
             "contracts": self.contracts,
+            "drift": self.drift,
+            "history": self.history,
+            "drift_proposals": self.drift_proposals,
         });
         let mut h = Sha256::new();
         h.update(v.to_string().as_bytes());
@@ -516,10 +538,18 @@ fn dedup_pre_pass(
             // contract's vector check parameterized with the
             // resolved model's dims, D2). The pre-pass must agree
             // with the load loop, or a rejected row could win the
-            // dedup and drop a loadable loser.
+            // dedup and drop a loadable loser. E9: the gate is the
+            // mode-aware one — a drifted-but-acceptable row (warn /
+            // absorb) participates in winner selection exactly as
+            // the loop will load it; dims mismatches still reject
+            // (never drift-accepted). The drift itself is recorded
+            // by the load loop, not here, so it is counted once.
             let params =
                 etl_schema::ValidationParams::with_vector_dimensions(entry.dims);
-            if contract.validate_with_params(&v, &params).is_err() {
+            if !contract
+                .validate_gated_with_params(&v, &params)
+                .is_accepted()
+            {
                 continue;
             }
             incoming.entry(cid).or_default().insert(model);
@@ -642,7 +672,7 @@ pub fn load_embeddings(
     }
 
     let mut contracts: Vec<etl_schema::ContractRef> = Vec::new();
-    match load_embeddings_inner(cfg, conn, &mut contracts) {
+    match load_embeddings_inner(cfg, conn, &mut contracts, &run_id) {
         Ok(report) => {
             // COMPLETE: the sealed report id is the loader's
             // manifest id; the contracts come from the sealed
@@ -707,15 +737,32 @@ pub fn load_embeddings(
     }
 }
 
+/// Apply a run-time drift-mode override to a loaded contract
+/// (CHIMNEY 10/10 E9). `None` keeps the contract's own mode
+/// (shipped contracts: `freeze`). The override is a clone — the
+/// shipped contract is never mutated.
+fn apply_drift_override(
+    contract: etl_schema::Contract,
+    mode: Option<&etl_schema::DriftMode>,
+) -> etl_schema::Contract {
+    match mode {
+        Some(m) => contract.with_drift_mode(*m),
+        None => contract,
+    }
+}
+
 /// The load core (see [`load_embeddings`]): preflight -> setup ->
 /// proof -> dedup-select -> per-line -> post-load -> drain -> audit
 /// -> receipt. `contracts_out` receives the shipped contracts the
 /// run loaded, so a failed run's FAIL event still names the
-/// contracts that governed it.
+/// contracts that governed it. `run_id` is the loader run's id
+/// (`loader_run_id`) — the SCD2 validity stamp (E9) and the drift
+/// proposal's `generated_by_run`.
 fn load_embeddings_inner(
     cfg: &LoadConfig,
     conn: &mut rusqlite::Connection,
     contracts_out: &mut Vec<etl_schema::ContractRef>,
+    run_id: &str,
 ) -> Result<LoadReport, LoadError> {
     let mut check_order: Vec<String> = Vec::new();
     let table = provider_table_map();
@@ -736,24 +783,55 @@ fn load_embeddings_inner(
     // rejections. A broken shipped contract fails the run closed —
     // never load unvalidated rows. All four are recorded in the
     // report's contracts list.
-    let embedding_contract = etl_schema::embedding_contract().map_err(|e| {
-        LoadError::Contract(format!("shipped embedding contract unusable: {e}"))
-    })?;
-    let boundary_manifest_contract =
+    //
+    // Drift-mode overrides (CHIMNEY 10/10 E9): a per-contract
+    // run-time response policy (`freeze` / `warn` / `absorb`) from
+    // `cfg.drift_overrides`. An override for a contract this run
+    // does not load is a typo — fail closed BEFORE any row is read.
+    // The override changes only this run's policy (a clone with a
+    // different mode) — never the contract's version or its YAML.
+    if let Ok(known) = etl_schema::loader_contracts() {
+        for name in cfg.drift_overrides.keys() {
+            if !known.iter().any(|c| &c.name == name) {
+                return Err(LoadError::Config(format!(
+                    "unknown drift-mode override contract '{name}': this run loads {}",
+                    known
+                        .iter()
+                        .map(|c| c.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+        }
+    }
+    let embedding_contract = apply_drift_override(
+        etl_schema::embedding_contract().map_err(|e| {
+            LoadError::Contract(format!("shipped embedding contract unusable: {e}"))
+        })?,
+        cfg.drift_overrides.get("embedding"),
+    );
+    let boundary_manifest_contract = apply_drift_override(
         etl_schema::boundary_manifest_contract().map_err(|e| {
             LoadError::Contract(format!(
                 "shipped boundary-manifest contract unusable: {e}"
             ))
-        })?;
-    let rejected_row_contract = etl_schema::rejected_row_contract().map_err(|e| {
-        LoadError::Contract(format!("shipped rejected-row contract unusable: {e}"))
-    })?;
-    let file_rejection_contract =
+        })?,
+        cfg.drift_overrides.get("boundary-manifest"),
+    );
+    let rejected_row_contract = apply_drift_override(
+        etl_schema::rejected_row_contract().map_err(|e| {
+            LoadError::Contract(format!("shipped rejected-row contract unusable: {e}"))
+        })?,
+        cfg.drift_overrides.get("rejected-row"),
+    );
+    let file_rejection_contract = apply_drift_override(
         etl_schema::file_rejection_contract().map_err(|e| {
             LoadError::Contract(format!(
                 "shipped file-rejection contract unusable: {e}"
             ))
-        })?;
+        })?,
+        cfg.drift_overrides.get("file-rejection"),
+    );
 
     // D3: the contracts this run loaded, for the FAIL event — a
     // failed run's lineage still names the contracts that governed
@@ -781,6 +859,13 @@ fn load_embeddings_inner(
         let mut state_db = SqliteLoadDbMut::borrowed(conn);
         plan_incremental(&mut state_db, &cfg.input_files)?
     };
+
+    // ---- embedding history (CHIMNEY 10/10 E9, SCD2) ----
+    // The history table is created idempotently here (same precedent
+    // as the chimney_state ensure in planning): a NEW table, never
+    // an ALTER of the fixed embeddings schema. Every insert below
+    // opens a version; every dedup-replace DELETE closes one first.
+    crate::history::ensure_history_schema(conn)?;
     let active_files: Vec<PathBuf> = plan.active.iter().map(|f| f.path.clone()).collect();
     if !plan.skipped.is_empty() {
         println!(
@@ -1088,6 +1173,12 @@ fn load_embeddings_inner(
     let mut replaced_pairs: BTreeSet<(String, String, String)> = BTreeSet::new();
     let mut coexist_recorded: BTreeSet<(String, String, String)> = BTreeSet::new();
     let mut pending: u64 = 0;
+    // Schema drift observed this run (E9): recorded for every gated
+    // row — rejected rows as well as accepted ones — so the report
+    // shows what drifted even under `freeze`.
+    let mut run_drift = etl_schema::RunDriftReport::default();
+    // Embedding-history versions opened/closed this run (E9 SCD2).
+    let mut history_summary = crate::history::HistorySummary::default();
 
     conn.execute_batch("begin;")?;
 
@@ -1133,42 +1224,53 @@ fn load_embeddings_inner(
             };
             let row_model = v.get("model").and_then(|x| x.as_str());
 
-            // Schema-contract gate (CHIMNEY 10/10 C5): every row is
-            // validated against the shipped embedding contract BEFORE
-            // any insert. A violation rejects the row into the existing
-            // rejects path with the typed reason — one bad row must not
-            // kill a 100K-row load. Placement is deliberate: AFTER the
-            // chunk_id/embedding extraction above, so the established
-            // malformed-row semantics are untouched (missing chunk_id,
-            // missing/unparseable embedding, and null components still
-            // count bad_dims exactly as the Python port does). The gate
-            // catches what extraction cannot: wrong types on model /
-            // model_version / usage, unknown fields under freeze, and
-            // contract-version mismatch.
-            if let Err(violation) = embedding_contract.validate(&v) {
-                reject_row(
-                    cfg,
-                    &rejected_row_contract,
-                    &mut rejected_writers,
-                    &mut rejected_files,
-                    &mut provenance_reports[file_idx],
-                    &mut rejected_per_file_model,
-                    &mut rejected_rows_per_file,
-                    &ctx.basename,
-                    this_line,
-                    &cid,
-                    row_model.map(|s| s.to_string()),
-                    manifest
-                        .as_ref()
-                        .and_then(|m| m.model_for_line(&ctx.basename, this_line))
-                        .map(|r| r.model.clone()),
-                    &format!(
-                        "contract violation ({} v{}): {}",
-                        embedding_contract.name, embedding_contract.version, violation
-                    ),
-                    &line,
-                )?;
-                continue;
+            // Schema-contract gate (CHIMNEY 10/10 C5 + E9 drift modes):
+            // every row is validated against the shipped embedding
+            // contract BEFORE any insert. Under `freeze` (the
+            // default) a violation rejects the row into the existing
+            // rejects path with the typed reason — one bad row must
+            // not kill a 100K-row load. Under `warn` / `absorb` the
+            // row is accepted and its drift recorded in the run's
+            // drift report. The drift is recorded on BOTH outcomes,
+            // so the report shows what drifted even under `freeze`.
+            // Placement is deliberate: AFTER the chunk_id/embedding
+            // extraction above, so the established malformed-row
+            // semantics are untouched (missing chunk_id,
+            // missing/unparseable embedding, and null components
+            // still count bad_dims exactly as the Python port does).
+            // The gate catches what extraction cannot: wrong types on
+            // model / model_version / usage, unknown fields under
+            // freeze, and contract-version mismatch.
+            match embedding_contract.validate_gated(&v) {
+                etl_schema::GateOutcome::Accepted { drift } => {
+                    run_drift.record(drift);
+                }
+                etl_schema::GateOutcome::Rejected { violation, drift } => {
+                    run_drift.record(drift);
+                    reject_row(
+                        cfg,
+                        &rejected_row_contract,
+                        &mut rejected_writers,
+                        &mut rejected_files,
+                        &mut provenance_reports[file_idx],
+                        &mut rejected_per_file_model,
+                        &mut rejected_rows_per_file,
+                        &ctx.basename,
+                        this_line,
+                        &cid,
+                        row_model.map(|s| s.to_string()),
+                        manifest
+                            .as_ref()
+                            .and_then(|m| m.model_for_line(&ctx.basename, this_line))
+                            .map(|r| r.model.clone()),
+                        &format!(
+                            "contract violation ({} v{}): {}",
+                            embedding_contract.name, embedding_contract.version, violation
+                        ),
+                        &line,
+                    )?;
+                    continue;
+                }
             }
 
             // Resolve the row's model (per-row PRIMARY, manifest cross-check).
@@ -1239,14 +1341,22 @@ fn load_embeddings_inner(
             // equals the extracted vec's length (extraction
             // succeeded above), so this is the same check the old
             // `vec.len() != dims` assert was — now named, via the
-            // contract. Shape already passed the gate above on the
-            // same value, so only a dims mismatch can fail here; any
-            // other violation is unreachable in practice and fails
-            // the run closed rather than loading a bad row.
+            // contract. E9: this MUST be the mode-aware gate, not
+            // `validate_with_params` — under warn/absorb the shape
+            // gate above already accepted this row's drift, and a
+            // strict re-validation here would re-reject it and fail
+            // the run. The drift is recorded once, at the shape gate
+            // (no recording here — recording twice would double
+            // `records_checked`); a dims mismatch is never
+            // drift-accepted, so it still lands in `bad_dims` as
+            // before. Any other violation is unreachable in practice
+            // (the shape gate already passed this row under the same
+            // mode) and fails the run closed rather than loading a
+            // bad row.
             let params =
                 etl_schema::ValidationParams::with_vector_dimensions(dims);
-            if let Err(violation) =
-                embedding_contract.validate_with_params(&v, &params)
+            if let etl_schema::GateOutcome::Rejected { violation, .. } =
+                embedding_contract.validate_gated_with_params(&v, &params)
             {
                 match violation {
                     etl_schema::ContractViolation::VectorDimensionMismatch { .. } => {
@@ -1324,6 +1434,19 @@ fn load_embeddings_inner(
                                 continue;
                             }
                             replaced_pairs.insert(key);
+                            // History Mode (E9): close the replaced
+                            // row's open version BEFORE the DELETE —
+                            // the superseding run is this run, and
+                            // the closed version keeps its full
+                            // history (never an overwrite).
+                            history_summary.versions_closed +=
+                                crate::history::close_versions(
+                                    conn,
+                                    run_id,
+                                    &cid,
+                                    &old_row.model,
+                                    &old_row.config,
+                                )?;
                             conn.execute(
                                 "DELETE FROM embeddings WHERE chunk_id = ?1 AND model = ?2 AND config = ?3",
                                 rusqlite::params![cid, old_row.model, old_row.config],
@@ -1425,6 +1548,25 @@ fn load_embeddings_inner(
             }
             seen.insert((cid.clone(), model.clone(), config.clone()));
             stats.inserted += 1;
+            // History Mode (E9): open a version for the inserted row,
+            // in the same transaction as the insert — the two commit
+            // or roll back together, so the current view
+            // (`valid_to IS NULL`) can never diverge from the
+            // embeddings table.
+            crate::history::open_version(
+                conn,
+                run_id,
+                &crate::history::NewVersion {
+                    chunk_id: &cid,
+                    model: &model,
+                    config: &config,
+                    dimensions: dims as i64,
+                    source_hash: &source_hash,
+                    vector: &packed,
+                    created_at: &cfg.created_at,
+                },
+            )?;
+            history_summary.versions_opened += 1;
             pending += 1;
             *inserted_per_pair
                 .entry((model.clone(), config.clone()))
@@ -1672,6 +1814,40 @@ fn load_embeddings_inner(
         )?;
     }
 
+    // ---- drift proposals (CHIMNEY 10/10 E9, absorb mode) ----
+    // A proposal is a WRITTEN ARTIFACT in
+    // `<rejected_dir>/contract-proposals/` (the loader's file-output
+    // dir, next to the rejected rows and the lineage events). It
+    // never applies itself: no code path here (or anywhere) writes a
+    // contract from a proposal. A failed proposal write warns and
+    // continues — the drift is already recorded in the report below,
+    // and the proposal can be regenerated from it. Only the
+    // embedding contract can propose: it is the one contract whose
+    // rows arrive per-record from outside; the other three gate
+    // loader-constructed records.
+    let mut drift_proposals: Vec<PathBuf> = Vec::new();
+    if let Some(report) = run_drift.contracts.get("embedding") {
+        if let Some(proposal) =
+            etl_schema::ContractBumpProposal::from_report(report, run_id)
+        {
+            let dir = loader_lineage_dir(cfg).join("contract-proposals");
+            let path = dir.join(proposal.file_name());
+            let write = (|| -> Result<(), LoadError> {
+                std::fs::create_dir_all(&dir)?;
+                let json = serde_json::to_string_pretty(&proposal)?;
+                std::fs::write(&path, etl_scrub::scrub(&json).into_owned())?;
+                Ok(())
+            })();
+            match write {
+                Ok(()) => drift_proposals.push(path),
+                Err(e) => eprintln!(
+                    "warning: could not write drift proposal {}: {e}",
+                    path.display()
+                ),
+            }
+        }
+    }
+
     let mut report = LoadReport {
         report_id: String::new(),
         run_version: RunVersion::current(),
@@ -1703,6 +1879,9 @@ fn load_embeddings_inner(
             rejected_row_contract.reference(),
             file_rejection_contract.reference(),
         ],
+        drift: run_drift,
+        history: history_summary,
+        drift_proposals,
     };
     report.report_id = report.canonical_hash();
     Ok(report)
@@ -3297,6 +3476,314 @@ mod tests {
         assert_eq!(second.stats.lines, 0);
         assert_eq!(second.stats.inserted, 0);
         assert_eq!(embeddings_count(&conn2), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- E9: schema drift + History Mode (SCD2) ----
+
+    /// A row with one extra field (drift): the extra field's raw JSON
+    /// fragment, e.g. `"surprise": true`.
+    fn row_json_extra(cid: &str, model: &str, dims: usize, extra: &str) -> String {
+        format!(
+            "{{\"chunk_id\":\"{}\",\"embedding\":{},\"model\":\"{}\",{}}}",
+            cid,
+            vec_json(dims, 1.0, 0.0),
+            model,
+            extra
+        )
+    }
+
+    fn history_rows(conn: &Connection) -> Vec<(String, String, String, Option<String>)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT chunk_id, model, valid_from, valid_to FROM embedding_history ORDER BY chunk_id, model",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    #[test]
+    fn e9_scd2_reembed_new_model_keeps_both_versions() {
+        // SCD2 end-to-end: load c1 under mistral, then re-embed c1
+        // under nemotron (higher plan rank) — the dedup replaces the
+        // row, and history keeps BOTH versions with correct validity
+        // intervals. Rebuild from history reproduces the current view.
+        let dir = tmpdir("e9-scd2");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "hello");
+        // Run 1: mistral (1024d).
+        let f1 = dir.join("mistral.jsonl");
+        write_jsonl(&f1, &[row_json("c1", Some(MISTRAL), 1024, 1.0)]);
+        let mut cfg1 = base_cfg(&db, MISTRAL);
+        cfg1.input_files = vec![f1];
+        let r1 = load_embeddings(&cfg1, &mut conn).unwrap();
+        assert_eq!(r1.stats.inserted, 1);
+        assert_eq!(r1.history.versions_opened, 1);
+        assert_eq!(r1.history.versions_closed, 0);
+        assert!(r1.verify(), "sealed report must verify with E9 fields");
+        assert_eq!(history_rows(&conn).len(), 1);
+        let (run1, _) = {
+            let h = history_rows(&conn);
+            (h[0].2.clone(), h[0].3.clone())
+        };
+        // Run 2: nemotron-3.5 (2048d) — a DIFFERENT file (else the D4
+        // watermark skips it as unchanged).
+        let f2 = dir.join("nvidia.jsonl");
+        write_jsonl(
+            &f2,
+            &[row_json("c1", Some("nvidia/nemotron-3.5-embed-1b"), 2048, 2.0)],
+        );
+        let mut cfg2 = base_cfg(&db, "nvidia/nemotron-3.5-embed-1b");
+        cfg2.input_files = vec![f2];
+        let r2 = load_embeddings(&cfg2, &mut conn).unwrap();
+        assert_eq!(r2.stats.inserted, 1);
+        assert_eq!(r2.history.versions_opened, 1);
+        assert_eq!(r2.history.versions_closed, 1);
+        assert!(r2.verify());
+        // The embeddings table holds ONE row: the new model.
+        assert_eq!(embeddings_count(&conn), 1);
+        let model: String = conn
+            .query_row("SELECT model FROM embeddings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(model, "nvidia/nemotron-3.5-embed-1b");
+        // History holds TWO versions; the current view shows the new one.
+        let hist = history_rows(&conn);
+        assert_eq!(hist.len(), 2, "both versions kept: {hist:?}");
+        let current = crate::history::current_versions(&conn).unwrap();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].model, "nvidia/nemotron-3.5-embed-1b");
+        assert!(current[0].is_current());
+        // Validity intervals: the old version runs [run1, run2), the
+        // new version [run2, NULL) — the run that closed the old one
+        // is the run that opened the new one.
+        let old = hist.iter().find(|h| h.1 == MISTRAL).unwrap();
+        let new = hist
+            .iter()
+            .find(|h| h.1 == "nvidia/nemotron-3.5-embed-1b")
+            .unwrap();
+        assert_eq!(old.2, run1, "old version opened by run 1");
+        assert_eq!(old.3.as_deref(), Some(new.2.as_str()), "closed by run 2");
+        assert_ne!(new.2, run1, "run ids are distinct per load");
+        assert_eq!(new.3, None, "new version is current");
+        // Every version traces to its sealing run: the closing run id
+        // is a real loader run id (load-<sha16>).
+        assert!(new.2.starts_with("load-"), "run id shape: {}", new.2);
+        // Rebuild from history reproduces the current view exactly.
+        let before: Vec<(String, String, String, Vec<u8>)> = {
+            let mut stmt = conn
+                .prepare("SELECT chunk_id, model, config, vector FROM embeddings ORDER BY chunk_id")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                })
+                .unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let rebuilt = crate::history::rebuild_embeddings_from_history(&conn).unwrap();
+        assert_eq!(rebuilt, 1);
+        let after: Vec<(String, String, String, Vec<u8>)> = {
+            let mut stmt = conn
+                .prepare("SELECT chunk_id, model, config, vector FROM embeddings ORDER BY chunk_id")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                })
+                .unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(before, after, "rebuild reproduces the current view");
+        // And history itself is untouched by the rebuild.
+        assert_eq!(history_rows(&conn).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e9_drift_freeze_default_rejects_and_reports() {
+        // Default (no override): freeze — the drifted row is rejected
+        // exactly as before E9, AND the drift is recorded in the run's
+        // drift report (so the operator sees what drifted).
+        let dir = tmpdir("e9-freeze");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "hello");
+        let path = dir.join("in.jsonl");
+        write_jsonl(
+            &path,
+            &[row_json_extra("c1", MISTRAL, 1024, "\"surprise\": true")],
+        );
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path];
+        let report = load_embeddings(&cfg, &mut conn).unwrap();
+        assert_eq!(report.stats.inserted, 0, "freeze rejects the drifted row");
+        assert_eq!(report.rejected_files.len(), 1);
+        assert_eq!(report.history.versions_opened, 0);
+        assert!(report.drift_proposals.is_empty(), "freeze never proposes");
+        let emb = report
+            .drift
+            .contracts
+            .get("embedding")
+            .expect("embedding drift report recorded");
+        assert_eq!(emb.mode, etl_schema::DriftMode::Freeze);
+        assert_eq!(emb.records_checked, 1);
+        assert_eq!(emb.records_with_drift, 1);
+        assert_eq!(emb.added_count(), 1);
+        assert_eq!(emb.entries[0].field, "surprise");
+        assert_eq!(emb.entries[0].kind, etl_schema::DriftKind::Added);
+        assert!(report.verify());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e9_drift_warn_accepts_and_reports() {
+        // Warn: the drifted row LOADS, and the drift is recorded.
+        // Warn never proposes a bump.
+        let dir = tmpdir("e9-warn");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "hello");
+        let path = dir.join("in.jsonl");
+        write_jsonl(
+            &path,
+            &[row_json_extra("c1", MISTRAL, 1024, "\"surprise\": true")],
+        );
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path];
+        cfg.drift_overrides.insert(
+            "embedding".to_string(),
+            etl_schema::DriftMode::Warn,
+        );
+        let report = load_embeddings(&cfg, &mut conn).unwrap();
+        assert_eq!(report.stats.inserted, 1, "warn accepts the drifted row");
+        assert_eq!(report.history.versions_opened, 1);
+        assert!(report.drift_proposals.is_empty(), "warn never proposes");
+        let emb = report
+            .drift
+            .contracts
+            .get("embedding")
+            .expect("embedding drift report recorded");
+        assert_eq!(emb.mode, etl_schema::DriftMode::Warn);
+        assert_eq!(emb.added_count(), 1);
+        assert_eq!(emb.entries[0].field, "surprise");
+        assert!(report.verify());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e9_drift_absorb_accepts_reports_and_proposes_without_auto_bump() {
+        // Absorb: the drifted row LOADS, the drift is recorded, and a
+        // bump proposal is WRITTEN — while the shipped contract stays
+        // exactly v1.1.0 (no auto-bump, anywhere).
+        let dir = tmpdir("e9-absorb");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "hello");
+        let path = dir.join("in.jsonl");
+        write_jsonl(
+            &path,
+            &[row_json_extra("c1", MISTRAL, 1024, "\"surprise\": true")],
+        );
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path];
+        cfg.drift_overrides.insert(
+            "embedding".to_string(),
+            etl_schema::DriftMode::Absorb,
+        );
+        let report = load_embeddings(&cfg, &mut conn).unwrap();
+        assert_eq!(report.stats.inserted, 1, "absorb accepts the drifted row");
+        let emb = report
+            .drift
+            .contracts
+            .get("embedding")
+            .expect("embedding drift report recorded");
+        assert_eq!(emb.mode, etl_schema::DriftMode::Absorb);
+        assert_eq!(emb.added_count(), 1);
+        // The proposal artifact exists, names the MINOR bump (added
+        // field only), and proposes the observed field with its
+        // inferred type (boolean — the value was `true`).
+        assert_eq!(report.drift_proposals.len(), 1);
+        let proposal_path = &report.drift_proposals[0];
+        assert!(proposal_path.is_file(), "proposal written: {proposal_path:?}");
+        assert_eq!(
+            proposal_path.file_name().unwrap().to_string_lossy(),
+            "embedding-1.1.0-to-1.2.0.proposal.json"
+        );
+        let proposal: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(proposal_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(proposal["contract"], "embedding");
+        assert_eq!(proposal["from_version"], "1.1.0");
+        assert_eq!(proposal["proposed_version"], "1.2.0");
+        assert_eq!(proposal["bump"], "minor");
+        assert_eq!(proposal["added_fields"][0]["path"], "surprise");
+        assert_eq!(proposal["added_fields"][0]["logical_type"], "boolean");
+        assert!(proposal["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("PROPOSAL ONLY"));
+        assert!(!proposal["generated_by_run"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty());
+        assert!(report.verify());
+        // NO AUTO-BUMP: the shipped contract is still v1.1.0 + freeze,
+        // and the YAML on disk has no `surprise` field.
+        let shipped = etl_schema::embedding_contract().expect("shipped contract");
+        assert_eq!(shipped.version, "1.1.0");
+        assert_eq!(shipped.drift_mode, etl_schema::DriftMode::Freeze);
+        assert!(!shipped
+            .schema
+            .optional
+            .iter()
+            .any(|f| f.name == "surprise"));
+        let yaml_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../etl-schema/contracts/embedding-v1.yaml");
+        let yaml = std::fs::read_to_string(&yaml_path).expect("shipped YAML readable");
+        assert!(yaml.contains("version: 1.1.0"), "YAML version unchanged");
+        assert!(!yaml.contains("surprise"), "YAML has no auto-bumped field");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e9_drift_unknown_override_contract_fails_closed() {
+        let dir = tmpdir("e9-unknown");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "hello");
+        let path = dir.join("in.jsonl");
+        write_jsonl(&path, &[row_json("c1", Some(MISTRAL), 1024, 1.0)]);
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path];
+        cfg.drift_overrides
+            .insert("nope".to_string(), etl_schema::DriftMode::Warn);
+        let err = load_embeddings(&cfg, &mut conn).unwrap_err();
+        assert!(matches!(err, LoadError::Config(_)), "{err:?}");
+        assert!(err.to_string().contains("unknown drift-mode override"), "{err}");
+        // Nothing loaded: the failure is before any row is read.
+        assert_eq!(embeddings_count(&conn), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

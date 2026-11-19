@@ -21,6 +21,7 @@
 //! always recomputed from the records the stage actually returned.
 
 pub mod checks;
+pub mod drift;
 pub mod hash;
 pub mod ingest_stages;
 pub mod manifest;

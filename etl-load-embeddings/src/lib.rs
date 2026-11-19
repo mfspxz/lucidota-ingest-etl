@@ -37,6 +37,15 @@
 //!   success-only seal, and the target-as-bookmark rebuild/verify.
 //!   The ingest pipeline adopts the same table with `doc:`-namespaced
 //!   source ids; only the loader is wired end-to-end in this lane.
+//! - [`history`]: embedding history — History Mode (SCD2, CHIMNEY
+//!   10/10 E9) — the `embedding_history` table: every row version
+//!   with a validity interval in run ids (`valid_from` / `valid_to`,
+//!   NULL = current), never an overwrite; the current view
+//!   (`valid_to IS NULL`) and the rebuild-from-history primitive.
+//!   Drift modes (E9) live in `etl-schema` ([`etl_schema::DriftMode`]);
+//!   the loader applies them per contract via
+//!   [`LoadConfig::drift_overrides`] and records the run's drift in
+//!   [`LoadReport::drift`].
 //!
 //! The DB schema is FIXED (no schema change, no ALTER). `vector_id` is
 //! DROPPED at the DB boundary (no such column — coordinator decision,
@@ -53,6 +62,7 @@ pub mod config;
 pub mod db;
 pub mod dedup;
 pub mod drain;
+pub mod history;
 pub mod load;
 pub mod manifest;
 pub mod provenance;
@@ -68,6 +78,7 @@ pub use db::{
 };
 pub use dedup::*;
 pub use drain::*;
+pub use history::*;
 pub use load::*;
 pub use manifest::*;
 pub use provenance::*;

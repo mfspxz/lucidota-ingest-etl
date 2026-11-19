@@ -64,10 +64,22 @@
 //!   arrays of objects, `value_types` / `value_shape` on map fields.
 //!   Violation paths are dotted (`receipts[0].receipt_id`,
 //!   `files["a.jsonl"].ranges[1].dims`).
+//! - Schema drift (E9, [`drift`]): [`Contract::detect_drift`] compares
+//!   an observed record's shape against the pinned contract and lists
+//!   added / removed / changed fields with counts. The response is
+//!   configurable per contract via `drift_mode`: `freeze` (reject —
+//!   the default, unchanged), `warn` (accept + record), `absorb`
+//!   (accept + record + propose a contract bump — a written artifact,
+//!   never an auto-bump). See [`drift::DriftMode`].
 
+pub mod drift;
 pub mod egress;
 pub mod version;
 
+pub use drift::{
+    BumpKind, ChangedFieldProposal, ContractBumpProposal, DriftEntry, DriftKind,
+    DriftMode, DriftReport, GateOutcome, ProposedField, RunDriftReport,
+};
 pub use egress::{BatchProvenance, EgressBatch, EGRESS_ENV_VAR};
 pub use version::{RunVersion, UNKNOWN_VERSION};
 
@@ -269,16 +281,16 @@ fn valid_timestamp(s: &str) -> bool {
 pub struct FieldTypes(Vec<FieldType>);
 
 impl FieldTypes {
-    fn matches(&self, v: &Value) -> bool {
+    pub(crate) fn matches(&self, v: &Value) -> bool {
         self.0.iter().any(|t| t.matches(v))
     }
 
-    fn contains(&self, t: FieldType) -> bool {
+    pub(crate) fn contains(&self, t: FieldType) -> bool {
         self.0.contains(&t)
     }
 
     /// Human-readable expected-type list, e.g. `string` or `number|string`.
-    fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         self.0
             .iter()
             .map(|t| t.name())
@@ -403,11 +415,25 @@ pub struct Contract {
     pub description: Option<String>,
     #[serde(default = "default_freeze")]
     pub freeze: bool,
+    /// Drift response mode (E9): how this contract version reacts
+    /// when an observed record's shape drifts from the pinned shape.
+    /// `freeze` (default) rejects — the C5 behavior, unchanged.
+    /// `warn` accepts and records the drift; `absorb` accepts,
+    /// records, and proposes a contract bump (a written artifact —
+    /// never an auto-bump). Serialized only when non-freeze, so
+    /// shipped (frozen) contracts serialize byte-identically to
+    /// before E9.
+    #[serde(default, skip_serializing_if = "is_freeze")]
+    pub drift_mode: DriftMode,
     pub schema: ContractSchema,
 }
 
 fn default_freeze() -> bool {
     true
+}
+
+fn is_freeze(m: &DriftMode) -> bool {
+    *m == DriftMode::Freeze
 }
 
 /// A `{name, version}` reference to a contract, as recorded in
@@ -503,7 +529,7 @@ fn valid_semver(v: &str) -> bool {
             .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
-fn json_type_name(v: &Value) -> &'static str {
+pub(crate) fn json_type_name(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
@@ -749,7 +775,7 @@ fn check_schema(
 }
 
 /// Join a dotted violation path (`""` + `name` = `name`).
-fn join_path(base: &str, name: &str) -> String {
+pub(crate) fn join_path(base: &str, name: &str) -> String {
     if base.is_empty() {
         name.to_string()
     } else {
@@ -2175,9 +2201,18 @@ schema:
         let mut union: Vec<String> = ingest.iter().chain(loader.iter()).cloned().collect();
         union.sort();
         assert_eq!(union, registered);
-        // Every shipped contract is frozen and active.
+        // Every shipped contract is frozen and active — and its drift
+        // mode is freeze (E9: the default stays freeze; a contract
+        // opts into warn/absorb by declaring drift_mode + a version
+        // bump, never silently).
         for c in all_contracts().expect("registry parses") {
             assert!(c.freeze, "contract {} must ship frozen", c.name);
+            assert_eq!(
+                c.drift_mode,
+                DriftMode::Freeze,
+                "contract {} must ship with drift_mode freeze",
+                c.name
+            );
             assert_eq!(
                 c.status.as_deref(),
                 Some("active"),

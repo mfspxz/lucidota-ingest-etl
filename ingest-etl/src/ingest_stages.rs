@@ -37,6 +37,7 @@
 //! Never a panic, never a silent drop, never passed downstream.
 
 use crate::{
+    drift::{apply_override, gate},
     quarantine::{
         drain_quarantine, quarantine_record, quarantine_snapshot, QuarantinedRecord,
     },
@@ -966,19 +967,24 @@ impl Stage for ChunkStage {
     fn run(&self, input: &[Record]) -> Result<StageOutput, StageError> {
         // The shipped chunk + filemeta contracts are load-bearing
         // gates: if either YAML is unusable, fail closed — never emit
-        // unvalidated chunks or filemeta.
-        let contract = etl_schema::chunk_contract().map_err(|e| {
+        // unvalidated chunks or filemeta. E9: a thread-local
+        // drift-mode override (if set) applies to the loaded
+        // contracts — shipped contracts are all freeze, so this is a
+        // no-op in production until a contract opts into warn/absorb.
+        let contract = apply_override(etl_schema::chunk_contract().map_err(|e| {
             StageError::Failed(
                 "chunk".into(),
                 format!("shipped chunk contract unusable: {e}"),
             )
-        })?;
-        let filemeta_contract = etl_schema::filemeta_contract().map_err(|e| {
-            StageError::Failed(
-                "chunk".into(),
-                format!("shipped filemeta contract unusable: {e}"),
-            )
-        })?;
+        })?);
+        let filemeta_contract = apply_override(etl_schema::filemeta_contract().map_err(
+            |e| {
+                StageError::Failed(
+                    "chunk".into(),
+                    format!("shipped filemeta contract unusable: {e}"),
+                )
+            },
+        )?);
         let mut records = Vec::new();
         for r in input {
             let p = &r.payload;
@@ -1007,7 +1013,11 @@ impl Stage for ChunkStage {
                 "source_published": p["source_published"],
                 "source_share_url": p["source_share_url"],
             }));
-            if let Err(v) = filemeta_contract.validate(&filemeta.payload) {
+            // E9: the mode-aware gate — under freeze this rejects
+            // exactly as before (quarantine); under warn/absorb the
+            // record is accepted and its drift recorded in the run's
+            // drift sink.
+            if let Err(v) = gate(&filemeta_contract, &filemeta.payload) {
                 quarantine_record(QuarantinedRecord::new(
                     &filemeta.id,
                     "chunk",
@@ -1038,15 +1048,18 @@ impl Stage for ChunkStage {
                     "source_created": p["source_created"],
                     "source_published": p["source_published"],
                 }));
-                // Contract gate (CHIMNEY 10/10 C5): every chunk record is
-                // validated against the shipped chunk contract BEFORE it
-                // leaves this stage. A violation quarantines the record
-                // with the typed reason — never a panic, never a silent
-                // drop. (In practice this stage's own construction is
-                // well-formed; the gate catches malformed fields
-                // inherited from upstream records, e.g. a non-string
-                // frontmatter value smuggled through normalize.)
-                if let Err(v) = contract.validate(&record.payload) {
+                // Contract gate (CHIMNEY 10/10 C5 + E9 drift modes):
+                // every chunk record is validated against the shipped
+                // chunk contract BEFORE it leaves this stage. Under
+                // freeze a violation quarantines the record with the
+                // typed reason — never a panic, never a silent drop.
+                // Under warn/absorb the record is accepted and its
+                // drift recorded in the run's drift sink. (In practice
+                // this stage's own construction is well-formed; the
+                // gate catches malformed fields inherited from
+                // upstream records, e.g. a non-string frontmatter
+                // value smuggled through normalize.)
+                if let Err(v) = gate(&contract, &record.payload) {
                     quarantine_record(QuarantinedRecord::new(
                         &record.id,
                         "chunk",
@@ -1280,20 +1293,26 @@ impl Stage for EmbedStage {
             })?
         };
         // Join embeddings back by chunk_id. Fail closed on any miss.
-        // Schema-contract gate (CHIMNEY 10/10 D2): every embedding row
-        // — from the spawned binary AND from the --embeddings-file
-        // resume path (both feed out_text) — is validated against the
-        // shipped embedding contract BEFORE it joins. Shape-only: this
-        // stage has no provider table, so dims are not checked here;
-        // the loader enforces dims per resolved model. A violation
-        // fails the run closed (this stage has no quarantine path —
-        // same as its parse errors).
-        let embedding_contract = etl_schema::embedding_contract().map_err(|e| {
-            StageError::Failed(
-                "embed".into(),
-                format!("shipped embedding contract unusable: {e}"),
-            )
-        })?;
+        // Schema-contract gate (CHIMNEY 10/10 D2 + E9 drift modes):
+        // every embedding row — from the spawned binary AND from the
+        // --embeddings-file resume path (both feed out_text) — is
+        // validated against the shipped embedding contract BEFORE it
+        // joins. Shape-only: this stage has no provider table, so
+        // dims are not checked here; the loader enforces dims per
+        // resolved model. Under freeze a violation fails the run
+        // closed (this stage has no quarantine path — same as its
+        // parse errors); under warn/absorb the row joins and its
+        // drift is recorded in the run's drift sink. This is the
+        // Fivetran case: provider-output shape drift, caught where
+        // the shape arrives.
+        let embedding_contract = apply_override(etl_schema::embedding_contract().map_err(
+            |e| {
+                StageError::Failed(
+                    "embed".into(),
+                    format!("shipped embedding contract unusable: {e}"),
+                )
+            },
+        )?);
         let mut emb: BTreeMap<String, (Vec<f64>, String, String)> = BTreeMap::new();
         for line in out_text.lines() {
             if line.trim().is_empty() {
@@ -1301,7 +1320,7 @@ impl Stage for EmbedStage {
             }
             let v: Value = serde_json::from_str(line)
                 .map_err(|e| StageError::Failed("embed".into(), format!("parse nv-embed output: {e}")))?;
-            if let Err(violation) = embedding_contract.validate(&v) {
+            if let Err(violation) = gate(&embedding_contract, &v) {
                 return Err(StageError::Failed(
                     "embed".into(),
                     format!(
@@ -1733,7 +1752,13 @@ impl Stage for LoadStage {
             etl_schema::ContractError,
         >|
          -> Result<etl_schema::Contract, StageError> {
-            f().map_err(|e| {
+            // E9: a thread-local drift-mode override (if set) applies
+            // to every loaded contract — the mode only matters where
+            // the mode-aware gate() is called (the payload gate
+            // below); the self-constructed-artifact gates
+            // (chained-line, quarantine, run-params) stay strict
+            // validate() and ignore the mode.
+            f().map(apply_override).map_err(|e| {
                 StageError::Failed(
                     "load".into(),
                     format!("shipped {name} contract unusable: {e}"),
@@ -1772,13 +1797,15 @@ impl Stage for LoadStage {
             if !dedupe_key.is_empty() && !seen.insert(dedupe_key) {
                 continue;
             }
-            // Payload gate (D2): every record validates against its
-            // dataset's contract BEFORE it is written. Fail-closed:
-            // this stage has no quarantine path (it drains the
-            // quarantine), so a violation aborts the run with the
-            // typed reason. Upstream gates should have caught
+            // Payload gate (D2 + E9 drift modes): every record
+            // validates against its dataset's contract BEFORE it is
+            // written. Under freeze this stage has no quarantine
+            // path (it drains the quarantine), so a violation aborts
+            // the run with the typed reason. Under warn/absorb the
+            // record is written and its drift recorded in the run's
+            // drift sink. Upstream gates should have caught
             // everything; this is the last line.
-            let gate: Option<&etl_schema::Contract> = match kind {
+            let gate_contract: Option<&etl_schema::Contract> = match kind {
                 "file" => Some(&file_contract),
                 "filemeta" => Some(&filemeta_contract),
                 "chunk" => Some(&chunk_contract),
@@ -1786,8 +1813,8 @@ impl Stage for LoadStage {
                 "edge" => Some(&edge_contract),
                 _ => None,
             };
-            if let Some(c) = gate {
-                if let Err(v) = c.validate(&r.payload) {
+            if let Some(c) = gate_contract {
+                if let Err(v) = gate(c, &r.payload) {
                     return Err(StageError::Failed(
                         "load".into(),
                         format!(
@@ -1995,6 +2022,19 @@ done < "$1"
 printf '{"model":"stub","dims":3}\n' > "$3"
 "#;
 
+    /// Stub nv-embed that DRIFTS: every embedding row carries an extra
+    /// `provider_note` field the embedding contract does not declare
+    /// (E9 — the Fivetran case: provider-output shape drift).
+    const STUB_NV_EMBED_DRIFTED: &str = r#"#!/bin/sh
+# $1=in.jsonl $2=out.jsonl $3=model.json $4=model [$5=--allow-egress]
+: > "$2"
+while IFS= read -r line; do
+  cid=$(printf '%s' "$line" | sed -n 's/.*"chunk_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  printf '{"chunk_id":"%s","embedding":[0.1,0.2,0.3],"model":"stub","model_version":"stub","provider_note":"drifted"}\n' "$cid" >> "$2"
+done < "$1"
+printf '{"model":"stub","dims":3,"egress_batches":[{"batch_index":0,"chunks":2,"provenance":{"provider":"nvidia","model":"stub","config":"stub/passage/float32","content_hash":"abababababababababababababababababababababababababababababababab"}}]}\n' > "$3"
+"#;
+
     #[test]
     fn embed_stage_spawns_the_configured_binary() {
         let _guard = EMBED_SPAWN_LOCK.lock().unwrap();
@@ -2054,6 +2094,86 @@ printf '{"model":"stub","dims":3}\n' > "$3"
             err.to_string().contains("nv-embed"),
             "error must name nv-embed: {err}"
         );
+    }
+
+    #[test]
+    fn embed_stage_freeze_rejects_drifted_provider_rows() {
+        // E9: the default is freeze — a provider row with an extra
+        // field fails the run closed, exactly as before E9, and the
+        // drift is recorded in the sink (so the run's drift report
+        // shows what drifted even though the run failed).
+        let _guard = EMBED_SPAWN_LOCK.lock().unwrap();
+        let _ = crate::drift::drain_drift();
+        crate::drift::clear_drift_mode_overrides();
+        let dir = tmp_dir("embed-drift-freeze");
+        let stub = dir.join("fake-nv-embed");
+        fs::write(&stub, STUB_NV_EMBED_DRIFTED).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let stage = EmbedStage {
+            embed_bin: stub.clone(),
+            model: "stub-model".to_string(),
+            enabled: true,
+            embeddings_file: None,
+            allow_egress: false,
+            egress_sink: None,
+        };
+        let input = vec![chunk_record("c1", "a.md", 0, "hello world")];
+        let err = stage.run(&input).unwrap_err();
+        assert!(
+            err.to_string().contains("provider_note"),
+            "rejection must name the drifted field: {err}"
+        );
+        let snap = crate::drift::drift_snapshot();
+        let emb = snap.contracts.get("embedding").expect("embedding drift");
+        assert_eq!(emb.mode, etl_schema::DriftMode::Freeze);
+        assert_eq!(emb.added_count(), 1);
+        assert_eq!(emb.entries[0].field, "provider_note");
+        let _ = crate::drift::drain_drift();
+    }
+
+    #[test]
+    fn embed_stage_warn_accepts_drifted_provider_rows_and_records_drift() {
+        // E9: under warn, the drifted provider row JOINS (the extra
+        // field is ignored downstream — the stage only reads
+        // chunk_id/embedding/model/model_version) and the drift is
+        // recorded in the run's drift sink. This is the Fivetran case
+        // end-to-end on the ingest path.
+        let _guard = EMBED_SPAWN_LOCK.lock().unwrap();
+        let _ = crate::drift::drain_drift();
+        crate::drift::clear_drift_mode_overrides();
+        crate::drift::set_drift_mode_override("embedding", etl_schema::DriftMode::Warn);
+        let dir = tmp_dir("embed-drift-warn");
+        let stub = dir.join("fake-nv-embed");
+        fs::write(&stub, STUB_NV_EMBED_DRIFTED).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let stage = EmbedStage {
+            embed_bin: stub.clone(),
+            model: "stub-model".to_string(),
+            enabled: true,
+            embeddings_file: None,
+            allow_egress: false,
+            egress_sink: None,
+        };
+        let input = vec![
+            chunk_record("c1", "a.md", 0, "hello world"),
+            chunk_record("c2", "a.md", 1, "second chunk"),
+        ];
+        let out = stage.run(&input).expect("warn accepts drifted provider rows");
+        assert_eq!(out.records.len(), 2);
+        for r in &out.records {
+            assert_eq!(r.payload["embedding"], json!([0.1, 0.2, 0.3]));
+        }
+        let snap = crate::drift::drift_snapshot();
+        let emb = snap.contracts.get("embedding").expect("embedding drift");
+        assert_eq!(emb.mode, etl_schema::DriftMode::Warn);
+        assert_eq!(emb.records_checked, 2);
+        assert_eq!(emb.records_with_drift, 2);
+        assert_eq!(emb.added_count(), 2, "one added field per row");
+        assert_eq!(emb.entries.len(), 1, "merged into one entry");
+        assert_eq!(emb.entries[0].field, "provider_note");
+        assert_eq!(emb.entries[0].count, 2);
+        crate::drift::clear_drift_mode_overrides();
+        let _ = crate::drift::drain_drift();
     }
 
     #[test]
@@ -2673,6 +2793,53 @@ printf '{"model":"stub","dims":3}\n' > "$3"
         );
         assert_eq!(q[0].payload["rel_path"], "bad.md");
         assert_eq!(q[0].payload["source_created"], json!(42));
+    }
+
+    #[test]
+    fn chunk_stage_warn_accepts_at_the_gate_but_c7_still_holds() {
+        // E9 layering, pinned: under warn, the CONTRACT gate accepts
+        // the drifted filemeta + chunk (nothing is quarantined) and
+        // the drift is recorded in the sink — but the stage's own
+        // structural boundary (C7 `validate_chunking_output`, a
+        // hardcoded check, not contract-driven) still enforces its
+        // invariants, so the run fails there. Warn governs the ODCS
+        // contract, not the stage's output shape: a type-drifted
+        // inherited field is structurally unsound for downstream
+        // stages, and C7 stays strict by design. (The embed path has
+        // no C7 gate on provider rows, so warn flows end-to-end
+        // there — see the embed drift tests.)
+        let _ = drain_quarantine();
+        let _ = crate::drift::drain_drift();
+        crate::drift::clear_drift_mode_overrides();
+        crate::drift::set_drift_mode_override("filemeta", etl_schema::DriftMode::Warn);
+        crate::drift::set_drift_mode_override("chunk", etl_schema::DriftMode::Warn);
+        let input = vec![normalized_file_record("bad.md", "hello\n", json!(42))];
+        let err = ChunkStage {
+            size: 2000,
+            overlap: 200,
+        }
+        .run(&input)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("source_created"),
+            "C7 must name the structurally bad field: {err}"
+        );
+        // Nothing quarantined: the contract gate ACCEPTED both records.
+        assert_eq!(drain_quarantine().len(), 0);
+        // ...and the drift was recorded for both contracts.
+        let snap = crate::drift::drift_snapshot();
+        for name in ["filemeta", "chunk"] {
+            let r = snap.contracts.get(name).unwrap_or_else(|| {
+                panic!("drift recorded for {name}: {:?}", snap.contracts.keys())
+            });
+            assert_eq!(r.mode, etl_schema::DriftMode::Warn);
+            assert_eq!(r.changed_count(), 1, "{name}: one changed field");
+            assert_eq!(r.entries[0].field, "source_created");
+            assert_eq!(r.entries[0].expected.as_deref(), Some("string"));
+            assert_eq!(r.entries[0].found.as_deref(), Some("integer"));
+        }
+        crate::drift::clear_drift_mode_overrides();
+        let _ = crate::drift::drain_drift();
     }
 
     #[test]
