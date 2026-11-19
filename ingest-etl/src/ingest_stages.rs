@@ -1431,6 +1431,5 @@ printf '{"model":"stub","dims":3}\n' > "$3"
             normalize_text(text),
             "clean text must pass through scrubbing unchanged"
         );
-        );
     }
 }
