@@ -542,6 +542,22 @@ fn opt_string<'a>(
     }
 }
 
+/// An optional non-empty string field: absent or null → `None`;
+/// present must be a non-empty string, else `EmptyString` /
+/// `WrongType`. Used for `sha256_raw` on skipped records (C7fix):
+/// a `too_large` skip is never hashed, a `non_utf8` skip is.
+fn opt_nonempty_string<'a>(
+    payload: &'a Value,
+    field: &'static str,
+    boundary: &'static str,
+) -> Result<Option<&'a str>, BoundaryViolation> {
+    match opt_string(payload, field, boundary)? {
+        None => Ok(None),
+        Some(s) if s.is_empty() => Err(BoundaryViolation::EmptyString { boundary, field }),
+        Some(s) => Ok(Some(s)),
+    }
+}
+
 fn check_depth(
     value: &Value,
     field: &'static str,
@@ -618,7 +634,13 @@ fn validate_file_record(
 /// boundary. Skipped passthrough records (walk-marked `too_large` /
 /// `non_utf8`, emitted unchanged) are checked for the walk shape they
 /// must carry; normalized records go through the file-record check.
-/// Pure and unit-testable.
+/// `sha256_raw` is OPTIONAL on skipped records (C7fix): WalkStage
+/// never reads a `too_large` file, so it cannot hash it — hashing a
+/// multi-GB file just to record a skip is wasteful — while a
+/// `non_utf8` file IS read and hashed before the UTF-8 failure, so
+/// it carries one. Both shapes pass; a skip record's identity is
+/// corpus + rel_path + size_bytes. If `sha256_raw` IS present it
+/// must still be a non-empty string. Pure and unit-testable.
 pub fn validate_normalize_output(record: &Record) -> Result<(), BoundaryViolation> {
     const B: &'static str = "normalize-output";
     let p = &record.payload;
@@ -635,7 +657,9 @@ pub fn validate_normalize_output(record: &Record) -> Result<(), BoundaryViolatio
         req_nonempty_string(p, "rel_path", B)?;
         req_u64(p, "size_bytes", B)?;
         req_u64(p, "mtime_unix", B)?;
-        req_nonempty_string(p, "sha256_raw", B)?;
+        // C7fix: optional — see the doc comment above. Every other
+        // skipped-branch check is unchanged.
+        opt_nonempty_string(p, "sha256_raw", B)?;
         req_nonempty_string(p, "skipped", B)?;
         check_depth(p, "payload", B)?;
         return Ok(());
@@ -2126,6 +2150,116 @@ printf '{"model":"stub","dims":3}\n' > "$3"
             err,
             BoundaryViolation::MissingField { boundary: "normalize-output", field: "rel_path" }
         );
+        // C7fix: a `too_large` skip WITHOUT sha256_raw passes —
+        // WalkStage never reads (hence never hashes) an over-cap
+        // file, and the C7 gate must not fail the run closed on it.
+        // This is the exact shape WalkStage emits (ledger seq 15060).
+        let too_large_no_hash = Record::new(json!({
+            "kind": "file", "corpus": "test", "rel_path": "huge.bin",
+            "size_bytes": 3_000_000, "mtime_unix": 0,
+            "skipped": "too_large",
+        }));
+        assert!(validate_normalize_output(&too_large_no_hash).is_ok());
+        // The `non_utf8` skip DOES carry sha256_raw (the bytes were
+        // read and hashed before the UTF-8 failure) — both skip
+        // shapes pass the gate consistently.
+        let non_utf8_with_hash = Record::new(json!({
+            "kind": "file", "corpus": "test", "rel_path": "binary.bin",
+            "size_bytes": 4, "mtime_unix": 0,
+            "sha256_raw": "ab".repeat(32), "skipped": "non_utf8",
+        }));
+        assert!(validate_normalize_output(&non_utf8_with_hash).is_ok());
+        // A skip missing rel_path still fails even without the hash.
+        let mut p = too_large_no_hash.payload.clone();
+        p.as_object_mut().unwrap().remove("rel_path");
+        let err = validate_normalize_output(&Record::new(p)).unwrap_err();
+        assert_eq!(
+            err,
+            BoundaryViolation::MissingField { boundary: "normalize-output", field: "rel_path" }
+        );
+        // If sha256_raw IS present on a skip it must be a non-empty
+        // string: empty and wrong-typed values still fail.
+        let mut p = too_large_no_hash.payload.clone();
+        p["sha256_raw"] = json!("");
+        let err = validate_normalize_output(&Record::new(p)).unwrap_err();
+        assert_eq!(
+            err,
+            BoundaryViolation::EmptyString { boundary: "normalize-output", field: "sha256_raw" }
+        );
+        let mut p = too_large_no_hash.payload.clone();
+        p["sha256_raw"] = json!(42);
+        let err = validate_normalize_output(&Record::new(p)).unwrap_err();
+        assert_eq!(
+            err,
+            BoundaryViolation::WrongType {
+                boundary: "normalize-output",
+                field: "sha256_raw",
+                expected: "string or null",
+            }
+        );
+    }
+
+    #[test]
+    fn c7fix_walk_then_normalize_with_too_large_file() {
+        // Stage-level e2e (C7fix): a corpus with one normal file, one
+        // too-large file, and one non-UTF8 file walks and normalizes
+        // WITHOUT failing closed — the skips pass through unchanged
+        // and the normal file normalizes. Before the fix the C7 gate
+        // rejected the hash-less `too_large` record and the run died.
+        let base = std::env::temp_dir().join(format!(
+            "chimney_c7fix_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let corpus = base.join("corpus");
+        std::fs::create_dir_all(&corpus).unwrap();
+        std::fs::write(corpus.join("ok.md"), "# Ok\n\nFine.\n").unwrap();
+        std::fs::write(corpus.join("large.md"), "y".repeat(500)).unwrap();
+        std::fs::write(corpus.join("binary.bin"), [0xff, 0xfe, 0x00, 0x01]).unwrap();
+        let walked = WalkStage {
+            root: corpus.clone(),
+            corpus: "c7fix".into(),
+            max_file_bytes: 100,
+            extra_exclude: vec![],
+        }
+        .run(&[])
+        .unwrap();
+        assert_eq!(walked.records.len(), 3, "walk must emit all 3 files");
+        // The too_large record carries no sha256_raw (WalkStage never
+        // read the file); the non_utf8 record does. Both must survive
+        // NormalizeStage's C7 output gate.
+        let too_large = walked
+            .records
+            .iter()
+            .find(|r| r.payload.get("skipped").and_then(|s| s.as_str()) == Some("too_large"))
+            .expect("a too_large skip record");
+        assert!(too_large.payload.get("sha256_raw").is_none());
+        let non_utf8 = walked
+            .records
+            .iter()
+            .find(|r| r.payload.get("skipped").and_then(|s| s.as_str()) == Some("non_utf8"))
+            .expect("a non_utf8 skip record");
+        assert!(non_utf8.payload.get("sha256_raw").is_some());
+        let normalized = NormalizeStage.run(&walked.records).unwrap();
+        assert_eq!(normalized.records.len(), 3, "normalize passes skips through");
+        let normalized_ok = normalized
+            .records
+            .iter()
+            .find(|r| r.payload["rel_path"] == "ok.md")
+            .expect("ok.md normalized");
+        assert!(normalized_ok.payload.get("content_id").is_some());
+        assert!(normalized_ok.payload.get("text_norm").is_some());
+        // The skips are byte-identical passthroughs, not re-shaped.
+        for r in &normalized.records {
+            if r.payload.get("skipped").is_some() {
+                assert!(r.payload.get("text_norm").is_none());
+                assert!(r.payload.get("content_id").is_none());
+            }
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     fn normalized_file_record(rel_path: &str, text: &str, source_created: Value) -> Record {
