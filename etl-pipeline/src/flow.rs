@@ -80,7 +80,7 @@ pub enum PipelineError {
     /// failure aborts the run — a stage that emits an invalid record
     /// is a bug, and the run must fail loudly, never pass the record
     /// downstream.
-    #[error("boundary validation failed at {boundary}: {reason}")]
+    #[error("boundary validation failed at {boundary}: {reason} Fix: inspect the record that failed at the named boundary, fix the source record or the emitting stage, then re-run the pipeline")]
     BoundaryViolation { boundary: &'static str, reason: String },
 }
 
@@ -97,6 +97,7 @@ impl PipelineError {
             PipelineError::Io(_) => "check the file path exists and is readable, then re-run the pipeline",
             PipelineError::InjectedCrash(_) => "clear the fail_after_stage injection (set fail_after_stage to None) and re-run",
             PipelineError::AccountingMismatch(_) => "re-run the pipeline; if the mismatch persists, compare the stage receipts in the run dir",
+            PipelineError::BoundaryViolation { .. } => "inspect the record that failed at the named boundary, fix the source record or the emitting stage, then re-run the pipeline",
             PipelineError::Custody(e) => return e.suggestion(),
             PipelineError::Parse(e) => return e.suggestion(),
             PipelineError::Extract(e) => return e.suggestion(),
@@ -1223,6 +1224,7 @@ mod suggestion_tests {
             PipelineError::Io("io boom".to_string()),
             PipelineError::InjectedCrash("parse".to_string()),
             PipelineError::AccountingMismatch("mismatch".to_string()),
+            PipelineError::BoundaryViolation { boundary: "pipeline:parse-embed", reason: "empty chunk text".to_string() },
         ]
     }
 
