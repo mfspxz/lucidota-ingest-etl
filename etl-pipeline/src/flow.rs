@@ -243,6 +243,10 @@ pub fn run_pipeline(
             max_attempts: config.embed_max_attempts,
             base_backoff_ms: config.base_backoff_ms,
             max_backoff_ms: config.max_backoff_ms,
+            // Pacing off: the pipeline paces via the provider / buckets,
+            // not the flow-level sleep (WO-FB1-U3 default).
+            pace_secs: 1,
+            pace_between_batches: false,
             sealed_at: config.discovered_at,
         },
         ctx,

@@ -1,0 +1,593 @@
+//! cf-embed: batch-embed chunk texts via the lucidota-ai Cloudflare
+//! Workers AI proxy.
+//!
+//! Built at fb-durable integration (WO-FB6): the `CfProxyProvider`
+//! shells to this binary, but NO binary existed anywhere in the
+//! workspace before — the factory assumed one. This is the binary.
+//!
+//! CLI (positional, 3 args — the contract `CfProxyProvider` invokes):
+//!   cf-embed <in.jsonl> <out.jsonl> <model.json>
+//! - `<in.jsonl>`: one `{"chunk_id","text"}` line per chunk.
+//! - `<model.json>`: `{"model": "<cf model id>", "dims": N}`, WRITTEN
+//!   BY THE PROVIDER as input (cf-embed never writes it).
+//! - `<out.jsonl>`: one `{"chunk_id","model","embedding","usage"}`
+//!   line per chunk, in input order.
+//!
+//! Route (PROVEN 2026-11-18): POST
+//! `https://lucidota-ai.cutecity.workers.dev/v1/embeddings`,
+//! `x-proxy-key` auth, browser User-Agent REQUIRED, OpenAI-compatible
+//! `{input, model}`. Max 100 inputs per request; latency 8–16s.
+//!
+//! Key: env `CF_AI_PROXY_KEY` (value) if set and non-empty, else
+//! `~/workspace/keys/CF_AI_PROXY_KEY`. A missing key exits 1 with a
+//! 401 on stderr (the provider classifies it Permanent).
+//!
+//! USAGE ACCOUNTING (read before touching): the proxy returns ONE
+//! usage object per REQUEST (batch-level), but the provider parses
+//! usage PER LINE. The batch usage is attached to exactly the FIRST
+//! line of each batch and `null` on the rest — so a driver summing
+//! per-response neurons gets the true total. Attaching it to every
+//! line would overcount by the batch size.
+//!
+//! Exit codes: 0 success; 2 usage/config error (wrong argc, unknown
+//! model, unreadable files — the provider classifies these Permanent
+//! WITHOUT bisection, so the stderr text must NOT contain "400");
+//! 1 anything else (HTTP/transport/parse failures — stderr carries
+//! the upstream status + body verbatim so the provider's stderr
+//! classifier sees 401/400/3036/5xx).
+//!
+//! Retries: transport errors and HTTP 5xx retry up to 3 attempts
+//! (2s, 4s backoff) inside the binary; 4xx never retries (a 400 is a
+//! bad chunk — the provider bisects it out).
+
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::Path;
+use std::time::Duration;
+
+const PROXY_URL: &str = "https://lucidota-ai.cutecity.workers.dev/v1/embeddings";
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+const MAX_BATCH: usize = 100;
+const HTTP_TIMEOUT_SECS: u64 = 300;
+const MAX_ATTEMPTS: u32 = 3;
+
+/// The allowlist. Canonical table lives in etl-embed's `CfEmbedModel`;
+/// this mirror exists because cf-embed is a standalone binary crate
+/// (no etl-embed dependency). Keep the two in sync.
+const ALLOWLIST: &[(&str, usize)] = &[
+    ("@cf/baai/bge-m3", 1024),
+    ("@cf/baai/bge-base-en-v1.5", 768),
+    ("@cf/baai/bge-small-en-v1.5", 384),
+    ("@cf/baai/bge-large-en-v1.5", 1024),
+    ("@cf/qwen/qwen3-embedding-0.6b", 1024),
+];
+
+#[derive(Debug, Deserialize)]
+struct ModelConfig {
+    model: String,
+    dims: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct InputLine {
+    chunk_id: String,
+    text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Usage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    neurons: Option<f64>,
+    /// Any other usage fields the proxy reports (completion_tokens,
+    /// total_tokens, prompt_tokens_details, ...) pass through verbatim.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+struct OutputLine {
+    chunk_id: String,
+    model: String,
+    embedding: Vec<f32>,
+    usage: Option<Usage>,
+}
+
+/// One POST call's result: embeddings in input order + batch usage.
+#[derive(Debug)]
+struct PostResponse {
+    embeddings: Vec<Vec<f32>>,
+    usage: Option<Usage>,
+}
+
+/// A POST failure. `message` goes to stderr verbatim (the provider
+/// classifies on it). Retries happen INSIDE the `PostFn` impl, so the
+/// error carries no retry flag.
+#[derive(Debug)]
+struct PostError {
+    message: String,
+}
+
+/// The HTTP post, injectable so tests run without a network.
+trait PostFn {
+    fn post(&self, model: &str, texts: &[String]) -> Result<PostResponse, PostError>;
+}
+
+/// The real reqwest post (blocking client, rustls).
+struct ReqwestPost {
+    client: reqwest::blocking::Client,
+    key: String,
+}
+
+impl ReqwestPost {
+    fn new(key: String) -> Result<Self, String> {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+            .build()
+            .map_err(|e| format!("build http client: {e}"))?;
+        Ok(ReqwestPost { client, key })
+    }
+}
+
+impl PostFn for ReqwestPost {
+    fn post(&self, model: &str, texts: &[String]) -> Result<PostResponse, PostError> {
+        let body = serde_json::json!({ "model": model, "input": texts });
+        let mut last_err: Option<PostError> = None;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let resp = self
+                .client
+                .post(PROXY_URL)
+                .header("User-Agent", USER_AGENT)
+                .header("Content-Type", "application/json")
+                .header("x-proxy-key", &self.key)
+                .json(&body)
+                .send();
+            match resp {
+                Ok(r) => {
+                    let status = r.status();
+                    let text = r.text().unwrap_or_default();
+                    if status.is_success() {
+                        return parse_success(&text, texts.len());
+                    }
+                    // HTTP error: body passes through verbatim (the
+                    // provider sniffs 401/400/3036 in it).
+                    let msg = format!("HTTP {}: {}", status.as_u16(), truncate(&text, 400));
+                    if status.is_server_error() && attempt < MAX_ATTEMPTS {
+                        last_err = Some(PostError { message: msg });
+                        std::thread::sleep(Duration::from_secs(2u64.pow(attempt)));
+                        continue;
+                    }
+                    return Err(PostError { message: msg });
+                }
+                Err(e) => {
+                    let msg = format!("transport failure: {e}");
+                    if attempt < MAX_ATTEMPTS {
+                        last_err = Some(PostError { message: msg });
+                        std::thread::sleep(Duration::from_secs(2u64.pow(attempt)));
+                        continue;
+                    }
+                    return Err(PostError { message: msg });
+                }
+            }
+        }
+        Err(last_err.unwrap_or(PostError {
+            message: "post failed".to_string(),
+        }))
+    }
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", &s[..n])
+    }
+}
+
+/// Parse a 200 response: `{"data":[{"embedding":[...]}],"usage":{...}|null}`.
+fn parse_success(text: &str, expected: usize) -> Result<PostResponse, PostError> {
+    let fail = |m: String| PostError { message: m };
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| fail(format!("proxy 200 is not JSON: {e}")))?;
+    let data = v
+        .get("data")
+        .and_then(|d| d.as_array())
+        .ok_or_else(|| fail("proxy 200 missing data array".to_string()))?;
+    if data.len() != expected {
+        return Err(fail(format!(
+            "proxy returned {} vectors for {expected} inputs",
+            data.len()
+        )));
+    }
+    let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(data.len());
+    for (i, d) in data.iter().enumerate() {
+        let arr = d
+            .get("embedding")
+            .and_then(|e| e.as_array())
+            .ok_or_else(|| fail(format!("proxy data[{i}] missing embedding")))?;
+        let mut vec: Vec<f32> = Vec::with_capacity(arr.len());
+        for (j, n) in arr.iter().enumerate() {
+            let f = n.as_f64().ok_or_else(|| {
+                fail(format!("proxy data[{i}] embedding[{j}] is not a number"))
+            })?;
+            vec.push(f as f32);
+        }
+        embeddings.push(vec);
+    }
+    let usage: Option<Usage> = match v.get("usage") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(u) => Some(
+            serde_json::from_value(u.clone())
+                .map_err(|e| fail(format!("proxy usage unparsable: {e}")))?,
+        ),
+    };
+    Ok(PostResponse { embeddings, usage })
+}
+
+fn load_key() -> Result<String, String> {
+    if let Ok(k) = std::env::var("CF_AI_PROXY_KEY") {
+        if !k.trim().is_empty() {
+            return Ok(k.trim().to_string());
+        }
+    }
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
+    let path = format!("{home}/workspace/keys/CF_AI_PROXY_KEY");
+    let raw = std::fs::read_to_string(&path).map_err(|e| {
+        format!("401 unauthorized: cannot read CF proxy key at {path}: {e}")
+    })?;
+    let key = raw.trim().to_string();
+    if key.is_empty() {
+        return Err("401 unauthorized: CF proxy key file is empty".to_string());
+    }
+    Ok(key)
+}
+
+fn load_model_config(path: &Path) -> Result<ModelConfig, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read model.json {}: {e}", path.display()))?;
+    let cfg: ModelConfig = serde_json::from_str(&raw).map_err(|e| {
+        format!("model.json {} is not valid JSON: {e}", path.display())
+    })?;
+    match ALLOWLIST.iter().find(|(m, _)| *m == cfg.model) {
+        Some((_, dims)) => {
+            if *dims != cfg.dims {
+                return Err(format!(
+                    "model.json dims {} does not match allowlist dims {} for {}",
+                    cfg.dims, dims, cfg.model
+                ));
+            }
+        }
+        // NOTE: no "400" in this message — a config error must NOT
+        // trigger the provider's 400 bisection.
+        None => {
+            return Err(format!(
+                "model {} is not in the Cloudflare allowlist",
+                cfg.model
+            ))
+        }
+    }
+    Ok(cfg)
+}
+
+fn read_input(path: &Path) -> Result<Vec<InputLine>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read input {}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    for (lineno, line) in raw.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let item: InputLine = serde_json::from_str(line).map_err(|e| {
+            format!("input {} line {}: bad JSON: {e}", path.display(), lineno + 1)
+        })?;
+        out.push(item);
+    }
+    Ok(out)
+}
+
+/// Run one invocation. Separated from main() so tests inject a fake post.
+fn run(
+    in_path: &Path,
+    out_path: &Path,
+    model_path: &Path,
+    post: &dyn PostFn,
+) -> Result<(), String> {
+    let cfg = load_model_config(model_path)?;
+    let items = read_input(in_path)?;
+
+    let mut out_file = std::fs::File::create(out_path)
+        .map_err(|e| format!("cannot create output {}: {e}", out_path.display()))?;
+
+    for batch in items.chunks(MAX_BATCH) {
+        let texts: Vec<String> = batch.iter().map(|i| i.text.clone()).collect();
+        let resp = post.post(&cfg.model, &texts).map_err(|e| e.message)?;
+        if resp.embeddings.len() != batch.len() {
+            return Err(format!(
+                "proxy returned {} vectors for {} inputs",
+                resp.embeddings.len(),
+                batch.len()
+            ));
+        }
+        for (i, (item, embedding)) in batch.iter().zip(resp.embeddings.iter()).enumerate() {
+            if embedding.len() != cfg.dims {
+                return Err(format!(
+                    "proxy vector for chunk {} has length {} but model {} dims is {}",
+                    item.chunk_id,
+                    embedding.len(),
+                    cfg.model,
+                    cfg.dims
+                ));
+            }
+            // Batch usage attaches to the FIRST line only (see module docs).
+            let usage = if i == 0 { resp.usage.clone() } else { None };
+            let line = OutputLine {
+                chunk_id: item.chunk_id.clone(),
+                model: cfg.model.clone(),
+                embedding: embedding.clone(),
+                usage,
+            };
+            let json = serde_json::to_string(&line)
+                .map_err(|e| format!("serialize output line: {e}"))?;
+            writeln!(out_file, "{json}")
+                .map_err(|e| format!("write output {}: {e}", out_path.display()))?;
+        }
+    }
+    out_file
+        .sync_all()
+        .map_err(|e| format!("sync output {}: {e}", out_path.display()))?;
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 4 {
+        eprintln!("usage: cf-embed <in.jsonl> <out.jsonl> <model.json>");
+        std::process::exit(2);
+    }
+    let key = match load_key() {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    let poster = match ReqwestPost::new(key) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    match run(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]), &poster) {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            // Config errors (usage-shaped: unknown model, bad files)
+            // exit 2; everything else exits 1. The provider classifies
+            // both as Permanent; exit 2 additionally signals "do not
+            // bisect" (no "400" appears in these messages).
+            let code = if e.contains("not in the Cloudflare allowlist")
+                || e.contains("cannot read")
+                || e.contains("not valid JSON")
+                || e.contains("does not match allowlist dims")
+            {
+                2
+            } else {
+                1
+            };
+            std::process::exit(code);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakePost {
+        dims: usize,
+        usage: Option<Usage>,
+        calls: AtomicUsize,
+        batch_sizes: RefCell<Vec<usize>>,
+        fail_with: Option<String>,
+    }
+
+    impl FakePost {
+        fn ok(dims: usize, usage: Option<Usage>) -> Self {
+            FakePost {
+                dims,
+                usage,
+                calls: AtomicUsize::new(0),
+                batch_sizes: RefCell::new(Vec::new()),
+                fail_with: None,
+            }
+        }
+    }
+
+    impl PostFn for FakePost {
+        fn post(&self, _model: &str, texts: &[String]) -> Result<PostResponse, PostError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.batch_sizes.borrow_mut().push(texts.len());
+            if let Some(msg) = &self.fail_with {
+                return Err(PostError { message: msg.clone() });
+            }
+            Ok(PostResponse {
+                embeddings: vec![vec![0.5f32; self.dims]; texts.len()],
+                usage: self.usage.clone(),
+            })
+        }
+    }
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "cf_embed_test_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn write_model(dir: &Path, model: &str, dims: usize) -> std::path::PathBuf {
+        let p = dir.join("model.json");
+        std::fs::write(
+            &p,
+            serde_json::to_string(&serde_json::json!({"model": model, "dims": dims})).unwrap(),
+        )
+        .unwrap();
+        p
+    }
+
+    fn write_input(dir: &Path, n: usize) -> std::path::PathBuf {
+        let p = dir.join("in.jsonl");
+        let mut buf = String::new();
+        for i in 0..n {
+            buf.push_str(&serde_json::to_string(&serde_json::json!({
+                "chunk_id": format!("c{i}"),
+                "text": format!("text {i}"),
+            })).unwrap());
+            buf.push('\n');
+        }
+        std::fs::write(&p, buf).unwrap();
+        p
+    }
+
+    fn usage_with(neurons: f64, tokens: u64) -> Usage {
+        Usage {
+            prompt_tokens: Some(tokens),
+            neurons: Some(neurons),
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    #[test]
+    fn round_trip_attaches_usage_to_first_line_only() {
+        let dir = tmpdir("usage");
+        let model = write_model(&dir, "@cf/qwen/qwen3-embedding-0.6b", 1024);
+        let input = write_input(&dir, 3);
+        let out = dir.join("out.jsonl");
+        let post = FakePost::ok(1024, Some(usage_with(0.5, 21)));
+        run(&input, &out, &model, &post).unwrap();
+        assert_eq!(post.calls.load(Ordering::SeqCst), 1);
+        let lines: Vec<String> = std::fs::read_to_string(&out)
+            .unwrap()
+            .lines()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        let first: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(first["chunk_id"], "c0");
+        assert_eq!(first["model"], "@cf/qwen/qwen3-embedding-0.6b");
+        assert_eq!(first["embedding"].as_array().unwrap().len(), 1024);
+        assert_eq!(first["usage"]["neurons"], 0.5);
+        assert_eq!(first["usage"]["prompt_tokens"], 21);
+        // Lines 2-3: usage null (batch usage counted once).
+        for line in &lines[1..] {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(v["usage"].is_null(), "{v}");
+        }
+    }
+
+    #[test]
+    fn batches_split_at_100() {
+        let dir = tmpdir("split");
+        let model = write_model(&dir, "@cf/baai/bge-m3", 1024);
+        let input = write_input(&dir, 250);
+        let out = dir.join("out.jsonl");
+        let post = FakePost::ok(1024, None);
+        run(&input, &out, &model, &post).unwrap();
+        assert_eq!(post.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(*post.batch_sizes.borrow(), vec![100, 100, 50]);
+        assert_eq!(std::fs::read_to_string(&out).unwrap().lines().count(), 250);
+    }
+
+    #[test]
+    fn unknown_model_rejected_without_400() {
+        let dir = tmpdir("badmodel");
+        let model = write_model(&dir, "@cf/baai/bge-nope", 1024);
+        let input = write_input(&dir, 1);
+        let out = dir.join("out.jsonl");
+        let post = FakePost::ok(1024, None);
+        let err = run(&input, &out, &model, &post).unwrap_err();
+        assert!(err.contains("not in the Cloudflare allowlist"), "{err}");
+        assert!(!err.contains("400"), "config error must not trigger bisection: {err}");
+        assert_eq!(post.calls.load(Ordering::SeqCst), 0, "no call on bad model");
+    }
+
+    #[test]
+    fn dims_mismatch_in_model_json_rejected() {
+        let dir = tmpdir("dims");
+        let model = write_model(&dir, "@cf/baai/bge-m3", 768);
+        let input = write_input(&dir, 1);
+        let out = dir.join("out.jsonl");
+        let post = FakePost::ok(1024, None);
+        let err = run(&input, &out, &model, &post).unwrap_err();
+        assert!(err.contains("does not match allowlist dims"), "{err}");
+    }
+
+    #[test]
+    fn proxy_dims_mismatch_rejected() {
+        let dir = tmpdir("proxydims");
+        let model = write_model(&dir, "@cf/baai/bge-m3", 1024);
+        let input = write_input(&dir, 1);
+        let out = dir.join("out.jsonl");
+        // Fake returns 7-dim vectors for a 1024-dim model.
+        let post = FakePost::ok(7, None);
+        let err = run(&input, &out, &model, &post).unwrap_err();
+        assert!(err.contains("has length 7"), "{err}");
+    }
+
+    #[test]
+    fn post_error_passes_through_verbatim() {
+        let dir = tmpdir("err");
+        let model = write_model(&dir, "@cf/baai/bge-m3", 1024);
+        let input = write_input(&dir, 1);
+        let out = dir.join("out.jsonl");
+        let mut post = FakePost::ok(1024, None);
+        post.fail_with = Some("HTTP 400: bad request".to_string());
+        let err = run(&input, &out, &model, &post).unwrap_err();
+        assert_eq!(err, "HTTP 400: bad request");
+    }
+
+    #[test]
+    fn parse_success_shapes() {
+        // qwen3-style: usage with neurons.
+        let body = r#"{"data":[{"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":21,"neurons":0.0225,"completion_tokens":0}}"#;
+        let r = parse_success(body, 1).unwrap();
+        assert_eq!(r.embeddings, vec![vec![0.1f32, 0.2]]);
+        let u = r.usage.unwrap();
+        assert_eq!(u.prompt_tokens, Some(21));
+        assert!((u.neurons.unwrap() - 0.0225).abs() < 1e-9);
+        // m3-style: usage null.
+        let body = r#"{"data":[{"embedding":[0.1]}],"usage":null}"#;
+        let r = parse_success(body, 1).unwrap();
+        assert!(r.usage.is_none());
+        // Count mismatch.
+        let body = r#"{"data":[{"embedding":[0.1]}]}"#;
+        assert!(parse_success(body, 2).is_err());
+        // Non-numeric component.
+        let body = r#"{"data":[{"embedding":["x"]}]}"#;
+        assert!(parse_success(body, 1).is_err());
+    }
+
+    #[test]
+    fn empty_input_writes_empty_output() {
+        let dir = tmpdir("empty");
+        let model = write_model(&dir, "@cf/baai/bge-m3", 1024);
+        let input = dir.join("in.jsonl");
+        std::fs::write(&input, "").unwrap();
+        let out = dir.join("out.jsonl");
+        let post = FakePost::ok(1024, None);
+        run(&input, &out, &model, &post).unwrap();
+        assert_eq!(post.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
+    }
+}

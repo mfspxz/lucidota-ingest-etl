@@ -20,15 +20,27 @@
 //! flow has no `CwdMismatch` guard (unlike etl-custody).
 
 pub mod adapters;
+pub mod cf_provider;
+pub mod fb_provider;
 pub mod flow;
 pub mod mappers;
 pub mod provider;
 pub mod receipt;
 
+pub use cf_provider::{
+    estimate_tokens, route_cf_chunk, select_model_for_chunk, CfDifferentialProof,
+    CfEmbedModel, CfProofReceipt, CfProxyProvider, CfProxyProviderOrganelle,
+    CfProxyProviderPair, CfRoute, CloudflareModelTable, CF_QWEN3_GATE, CF_TOKEN_GATE,
+};
+
+pub use fb_provider::{
+    classify_subprocess_failure, FallbackProviderConfig, FallbackProviderKind,
+    FbEmbedProvider, FbEmbedProviderOrganelle, RunScopedCheckpointState, SkipEntry,
+};
 pub use flow::{run_embed, EmbedConfig, EmbedError, EmbedOutcome, EmbedRun, FailedChunk};
 pub use mappers::QuarantineRecord;
 pub use provider::{
     BatchOutcome, EmbedProvider, EmbedRequest, EmbedResponse, FakeProvider,
-    NvEmbedProvider, ProviderError, ProviderRejection,
+    NvEmbedProvider, ProviderError, ProviderRejection, RoutedAwayChunk,
 };
-pub use receipt::{EmbedReceipt, StageReceipt};
+pub use receipt::{EmbedReceipt, ProviderProvenance, StageReceipt};

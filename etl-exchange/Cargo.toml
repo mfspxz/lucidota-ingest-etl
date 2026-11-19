@@ -1,0 +1,24 @@
+[package]
+name = "etl-exchange"
+version = "0.1.0"
+edition = "2021"
+
+# Shape-D exchange mechanisms in Rust (WO-FB2): token buckets per provider
+# + registry.json reader (seal-verified) + static ordered fallback plan +
+# Rust-side per-lane budget counter + availability log. This is a port of the
+# MECHANISMS, not the router: no chat-task ranking, no HTTP sidecar, no
+# scoring engine (the scorer does not exist; this crate records the evidence
+# a future scorer would consume). Integrated from factory job fb2 (7 units);
+# see INTEGRATION-LOG.md §3 for the reconciliation decisions (one canonical
+# TokenBucket, corrected plan models/ceilings, honest registration receipt).
+
+[dependencies]
+organelle-core = { path = "../../organelle/core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[[bin]]
+name = "etl-rpm-rs"
+path = "src/bin/etl-rpm-rs.rs"

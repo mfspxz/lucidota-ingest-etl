@@ -169,6 +169,8 @@ mod tests {
             vector: vec![0.1, 0.2, 0.3],
             dimensions: 3,
             model: "stub-model".into(),
+            prompt_tokens: None,
+            neurons: None,
         };
         let e = response_to_embedding(&c, &resp, "nvidia", "passage").unwrap();
         assert_eq!(e.chunk_id, "c1");
@@ -185,6 +187,8 @@ mod tests {
             vector: vec![0.1],
             dimensions: 1,
             model: "m".into(),
+            prompt_tokens: None,
+            neurons: None,
         };
         let err = response_to_embedding(&c, &resp, "nvidia", "passage").unwrap_err();
         assert!(err.contains("wrong chunk") || err.contains("expected c1"), "{err}");
@@ -198,6 +202,8 @@ mod tests {
             vector: vec![0.1, 0.2],
             dimensions: 3,
             model: "m".into(),
+            prompt_tokens: None,
+            neurons: None,
         };
         let err = response_to_embedding(&c, &resp, "nvidia", "passage").unwrap_err();
         assert!(err.contains("!= declared dimensions"), "{err}");
@@ -207,7 +213,7 @@ mod tests {
     fn response_to_embedding_rejects_zero_dimensions() {
         let c = sample_chunk();
         let resp =
-            EmbedResponse { chunk_id: "c1".into(), vector: vec![], dimensions: 0, model: "m".into() };
+            EmbedResponse { chunk_id: "c1".into(), vector: vec![], dimensions: 0, model: "m".into(), prompt_tokens: None, neurons: None };
         assert!(response_to_embedding(&c, &resp, "nvidia", "passage").is_err());
     }
 
@@ -249,6 +255,8 @@ mod tests {
             vector: vec![0.1, 0.2, 0.3, 0.4],
             dimensions: 4,
             model: "nemotron-3.5-embed-1b".into(),
+            prompt_tokens: None,
+            neurons: None,
         };
         let e = response_to_embedding(&c, &resp, "deterministic", "passage").unwrap();
         // u1's execute() on the same chunk produces the same vector_id

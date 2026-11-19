@@ -13,9 +13,29 @@
 use crate::mappers::sha256_hex;
 use serde::{Deserialize, Serialize};
 
+/// Provenance for one (provider, model, dims) triple OBSERVED in a run
+/// (WO-FB1-U6, integrated verbatim). Populated by the flow from the
+/// provider responses it actually saw — never from config claims.
+/// `sample_chunk_ids` holds at most 3 sample chunk ids per triple.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderProvenance {
+    pub provider: String,
+    pub model: String,
+    pub dimensions: usize,
+    pub count: u64,
+    pub sample_chunk_ids: Vec<String>,
+}
+
 /// One stage's receipt: what went in, what came out, and the hashes
 /// that bind them. `receipt_id` is sha256 over the canonical JSON of
 /// the other fields.
+///
+/// `provenance` (WO-FB1-U6) records which (provider, model, dims)
+/// triples were OBSERVED producing the stage's output. It is
+/// `serde(default)` + `skip_serializing_if` so old receipts (without
+/// the field) still parse, and `canonical_hash` covers it ONLY when
+/// present — a receipt with `provenance: None` hashes byte-identically
+/// to the pre-provenance format.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StageReceipt {
     pub stage: String,
@@ -24,6 +44,8 @@ pub struct StageReceipt {
     pub records_in: u64,
     pub records_out: u64,
     pub receipt_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Vec<ProviderProvenance>>,
 }
 
 impl StageReceipt {
@@ -41,19 +63,37 @@ impl StageReceipt {
             records_in,
             records_out,
             receipt_id: String::new(),
+            provenance: None,
         };
         r.receipt_id = r.canonical_hash();
         r
     }
 
+    /// Attach observed provenance and re-seal. `provenance` is empty
+    /// only when nothing was embedded (then None is kept).
+    pub fn with_provenance(mut self, provenance: Vec<ProviderProvenance>) -> Self {
+        if !provenance.is_empty() {
+            self.provenance = Some(provenance);
+            self.receipt_id = self.canonical_hash();
+        }
+        self
+    }
+
     fn canonical_hash(&self) -> String {
-        let v = serde_json::json!({
+        let mut v = serde_json::json!({
             "stage": self.stage,
             "input_hash": self.input_hash,
             "output_hash": self.output_hash,
             "records_in": self.records_in,
             "records_out": self.records_out,
         });
+        // Covered ONLY when present: None hashes byte-identically to
+        // the pre-provenance format (old receipts still verify).
+        if let Some(p) = &self.provenance {
+            v.as_object_mut()
+                .expect("receipt json is an object")
+                .insert("provenance".to_string(), serde_json::to_value(p).unwrap_or_default());
+        }
         sha256_hex(v.to_string().as_bytes())
     }
 
@@ -149,5 +189,50 @@ mod tests {
         let mut m = chain();
         m.manifest_id = "0".repeat(64);
         assert!(!m.verify());
+    }
+
+    #[test]
+    fn provenance_none_hashes_like_before() {
+        // A receipt without provenance must hash identically to the
+        // pre-provenance format: sha256 of the 5-field canonical JSON.
+        let r = StageReceipt::new("embed", "genesis", "h1", 0, 3);
+        let v = serde_json::json!({
+            "stage": "embed",
+            "input_hash": "genesis",
+            "output_hash": "h1",
+            "records_in": 0u64,
+            "records_out": 3u64,
+        });
+        assert_eq!(r.receipt_id, sha256_hex(v.to_string().as_bytes()));
+        assert!(r.verify());
+    }
+
+    #[test]
+    fn provenance_roundtrips_and_seals() {
+        let prov = vec![ProviderProvenance {
+            provider: "gemini".to_string(),
+            model: "gemini-embedding-001".to_string(),
+            dimensions: 3072,
+            count: 2,
+            sample_chunk_ids: vec!["c1".to_string(), "c2".to_string()],
+        }];
+        let r = StageReceipt::new("embed", "genesis", "h1", 0, 3).with_provenance(prov);
+        assert!(r.verify());
+        let json = serde_json::to_string(&r).unwrap();
+        let back: StageReceipt = serde_json::from_str(&json).unwrap();
+        assert!(back.verify());
+        assert_eq!(back.provenance.as_ref().unwrap().len(), 1);
+        assert_eq!(back.provenance.as_ref().unwrap()[0].count, 2);
+        // Tampering with provenance breaks the seal.
+        let mut tampered = back.clone();
+        tampered.provenance.as_mut().unwrap()[0].count = 999;
+        assert!(!tampered.verify());
+    }
+
+    #[test]
+    fn old_receipt_without_provenance_parses() {
+        let json = r#"{"stage":"embed","input_hash":"genesis","output_hash":"h1","records_in":0,"records_out":3,"receipt_id":"x"}"#;
+        let r: StageReceipt = serde_json::from_str(json).unwrap();
+        assert!(r.provenance.is_none());
     }
 }

@@ -21,6 +21,23 @@
 //! chunks re-embeds only what failed (the caller filters on the failed
 //! list; the flow itself is stateless).
 //!
+//! Quota behavior (WO-FB1-U4, G3): a `QuotaExhausted` provider failure
+//! is NEVER retried — the run stops, the current batch's chunks are
+//! recorded as failed ("quota exhausted (<provider>): <detail>"), the
+//! remaining unattempted chunks are recorded as failed ("not attempted:
+//! run stopped on quota exhaustion (<provider>)"), and the receipt
+//! still seals. Quota failures fold into `failed` (the reason prefix
+//! distinguishes them); `accounting_holds()` is unchanged.
+//!
+//! Pacing (WO-FB1-U3): `pace_between_batches` + `pace_secs` sleep
+//! between provider calls when enabled. OFF by default (the
+//! subprocess provider paces internally; direct providers are paced
+//! by the exchange buckets).
+//!
+//! Provenance (WO-FB1-U6): the "embed" stage receipt carries the
+//! (provider, model, dims) triples OBSERVED in the run, counted from
+//! actual responses — never from config claims.
+//!
 //! No CWD requirement: no phase-9 unit touches the filesystem (verified
 //! by grep 2026-11-18), so unlike etl-custody this flow has no
 //! `CwdMismatch` guard and no `CwdGuard` in tests.
@@ -34,7 +51,7 @@ use crate::provider::{
     backoff_for, BatchOutcome, EmbedProvider, EmbedRequest, ProviderError,
     ProviderRejection,
 };
-use crate::receipt::{EmbedReceipt, StageReceipt};
+use crate::receipt::{EmbedReceipt, ProviderProvenance, StageReceipt};
 use organelle_contracts::{Chunk, Embedding};
 use organelle_host::{CallContext, Host, OrganelleError};
 use std::collections::{HashMap, HashSet};
@@ -85,6 +102,14 @@ pub struct EmbedConfig {
     /// WO-120 backoff base / cap in milliseconds.
     pub base_backoff_ms: u64,
     pub max_backoff_ms: u64,
+    /// Seconds to sleep between provider calls when
+    /// `pace_between_batches` is set. Default 1 (matches fb-embed's
+    /// `--pace` default). Ignored when pacing is off.
+    pub pace_secs: u64,
+    /// Pace between batches (sleep `pace_secs` before each batch after
+    /// the first). Default false/OFF: the subprocess provider paces
+    /// internally and direct providers are paced by exchange buckets.
+    pub pace_between_batches: bool,
     /// Run timestamp (unix seconds), used as `sealed_at`.
     pub sealed_at: i64,
 }
@@ -98,6 +123,8 @@ impl Default for EmbedConfig {
             max_attempts: 3,
             base_backoff_ms: 100,
             max_backoff_ms: 10_000,
+            pace_secs: 1,
+            pace_between_batches: false,
             sealed_at: 0,
         }
     }
@@ -169,15 +196,45 @@ pub fn run_embed(
     let mut failed: Vec<FailedChunk> = Vec::new();
     let mut embedded_ids: Vec<String> = Vec::new();
     let mut validated_ids: Vec<String> = Vec::new();
+    // Observed provenance: (provider, model, dims) -> (count, samples).
+    let mut provenance: HashMap<(String, String, usize), (u64, Vec<String>)> =
+        HashMap::new();
 
     let batch_size = config.batch_size.max(1);
-    for batch in chunks.chunks(batch_size) {
+    let batches: Vec<&[Chunk]> = chunks.chunks(batch_size).collect();
+    for (batch_idx, batch) in batches.iter().enumerate() {
+        // Pacing (WO-FB1-U3): sleep before every batch after the first,
+        // only when explicitly enabled.
+        if config.pace_between_batches && batch_idx > 0 && config.pace_secs > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(config.pace_secs));
+        }
         let requests: Vec<EmbedRequest> =
             batch.iter().map(chunk_to_embed_request).collect();
         match embed_with_retries(provider, config, &requests) {
-            Ok(BatchOutcome { embedded, rejected: batch_rejected }) => {
+            Ok(BatchOutcome { embedded, rejected: batch_rejected, routed_away }) => {
                 rejected.extend(batch_rejected);
+                // Routed-away chunks (CF gates) were NOT embedded: record
+                // them as failed with the verbatim reason (attempts 0) so
+                // the driver can re-route them and accounting holds.
+                for r in routed_away {
+                    failed.push(FailedChunk {
+                        chunk_id: r.chunk_id,
+                        reason: r.reason,
+                        attempts: 0,
+                    });
+                }
                 for resp in embedded {
+                    // Provenance from OBSERVED responses (WO-FB1-U6).
+                    let key = (
+                        provider.provider_id().to_string(),
+                        resp.model.clone(),
+                        resp.dimensions,
+                    );
+                    let entry = provenance.entry(key).or_insert((0, Vec::new()));
+                    entry.0 += 1;
+                    if entry.1.len() < 3 {
+                        entry.1.push(resp.chunk_id.clone());
+                    }
                     let chunk = by_id[resp.chunk_id.as_str()];
                     embedded_ids.push(resp.chunk_id.clone());
                     match response_to_embedding(
@@ -237,6 +294,31 @@ pub fn run_embed(
                 // abort the run loudly.
                 return Err(EmbedError::Provider(detail));
             }
+            Err(RetryOutcome::QuotaExhausted { provider: quota_provider, detail }) => {
+                // Quota (WO-FB1-U4, G3): NEVER retry. The current
+                // batch's chunks fail with the quota reason; every
+                // remaining unattempted chunk fails as "not attempted";
+                // the run stops and still seals its receipt.
+                for req in &requests {
+                    failed.push(FailedChunk {
+                        chunk_id: req.chunk_id.clone(),
+                        reason: format!("quota exhausted ({quota_provider}): {detail}"),
+                        attempts: 1,
+                    });
+                }
+                for later in &batches[batch_idx + 1..] {
+                    for c in later.iter() {
+                        failed.push(FailedChunk {
+                            chunk_id: c.chunk_id.clone(),
+                            reason: format!(
+                                "not attempted: run stopped on quota exhaustion ({quota_provider})"
+                            ),
+                            attempts: 0,
+                        });
+                    }
+                }
+                break;
+            }
         }
     }
 
@@ -253,8 +335,25 @@ pub fn run_embed(
             .map_err(|e| EmbedError::Json(e.to_string()))?
             .as_bytes(),
     );
+    // Provenance: distinct observed triples, sorted for determinism.
+    let mut provenance: Vec<ProviderProvenance> = provenance
+        .into_iter()
+        .map(|((provider, model, dimensions), (count, sample_chunk_ids))| {
+            ProviderProvenance {
+                provider,
+                model,
+                dimensions,
+                count,
+                sample_chunk_ids,
+            }
+        })
+        .collect();
+    provenance.sort_by(|a, b| {
+        (&a.provider, &a.model, a.dimensions).cmp(&(&b.provider, &b.model, b.dimensions))
+    });
     let receipts = vec![
-        StageReceipt::new("embed", "genesis", &embed_hash, chunks.len() as u64, embedded_ids.len() as u64),
+        StageReceipt::new("embed", "genesis", &embed_hash, chunks.len() as u64, embedded_ids.len() as u64)
+            .with_provenance(provenance),
         StageReceipt::new(
             "validate",
             &embed_hash,
@@ -286,18 +385,22 @@ struct FailedBatch {
     attempts: u32,
 }
 
-/// The two ways the retry loop can end without an outcome: the batch
-/// exhausted its retry budget (`Failed`, recorded per chunk), or the
+/// The three ways the retry loop can end without an outcome: the batch
+/// exhausted its retry budget (`Failed`, recorded per chunk), the
 /// provider client is broken (`Permanent`, aborts the run — a broken
-/// client must never masquerade as an outage).
+/// client must never masquerade as an outage), or a quota died
+/// (`QuotaExhausted`, stops the run WITHOUT retrying — retrying into
+/// a cap burns quota; the run still seals its receipt).
 enum RetryOutcome {
     Failed(FailedBatch),
     Permanent(String),
+    QuotaExhausted { provider: String, detail: String },
 }
 
 /// Call the provider with the WO-120 retry loop. `Retryable` failures
 /// retry with backoff; `Permanent` failures are a hard run error (the
-/// provider client is broken, not the input).
+/// provider client is broken, not the input); `QuotaExhausted` is
+/// returned immediately, NEVER retried (WO-FB1-U4, G3).
 fn embed_with_retries(
     provider: &dyn EmbedProvider,
     config: &EmbedConfig,
@@ -325,6 +428,10 @@ fn embed_with_retries(
                 // a content rejection (content rejections arrive as
                 // `rejected` rows inside Ok). Abort the run loudly.
                 return Err(RetryOutcome::Permanent(detail));
+            }
+            Err(ProviderError::QuotaExhausted { provider, detail, .. }) => {
+                // Never retried: a dead quota stays dead for the run.
+                return Err(RetryOutcome::QuotaExhausted { provider, detail });
             }
         }
     }
@@ -452,6 +559,8 @@ mod tests {
             max_attempts: 3,
             base_backoff_ms: 0,
             max_backoff_ms: 0,
+            pace_secs: 1,
+            pace_between_batches: false,
             sealed_at: 1_763_000_000,
         }
     }
@@ -766,6 +875,102 @@ mod tests {
         .expect("empty run completes");
         assert_eq!(run.chunks_in, 0);
         assert!(run.accounting_holds());
+        assert!(run.receipt.verify());
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    /// Quota dies on the Nth call: first batch embeds, second hits
+    /// QuotaExhausted, the rest is never attempted.
+    struct QuotaProvider {
+        calls: std::sync::Mutex<u32>,
+        inner: FakeProvider,
+    }
+    impl EmbedProvider for QuotaProvider {
+        fn provider_id(&self) -> &str {
+            "fake-test"
+        }
+        fn model_id(&self) -> &str {
+            "fake-test-model"
+        }
+        fn embed_batch(&self, items: &[EmbedRequest]) -> Result<BatchOutcome, ProviderError> {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            if *calls >= 2 {
+                return Err(ProviderError::QuotaExhausted {
+                    status: Some(429),
+                    detail: "plan cap reached".to_string(),
+                    provider: "mistral".to_string(),
+                });
+            }
+            drop(calls);
+            self.inner.embed_batch(items)
+        }
+    }
+
+    #[test]
+    fn quota_exhausted_stops_run_without_retry_and_still_seals() {
+        let run_dir = unique_temp_dir("quota");
+        let host = test_host(&run_dir);
+        let chunks = sample_chunks(6);
+        let mut cfg = test_config("run-quota-1");
+        cfg.batch_size = 2; // 3 batches: 1 ok, 1 quota, 1 never attempted
+        cfg.max_attempts = 3; // must NOT be spent on the quota failure
+        let provider = QuotaProvider {
+            calls: std::sync::Mutex::new(0),
+            inner: FakeProvider::new(4),
+        };
+        let run = run_embed(
+            &host,
+            &cfg,
+            &etl_host::flow_context(),
+            &provider,
+            &chunks,
+        )
+        .expect("quota run still completes and seals");
+        assert_eq!(run.outcomes.len(), 2, "first batch embedded");
+        assert_eq!(run.failed.len(), 4, "quota batch + unattempted batch");
+        assert_eq!(*provider.calls.lock().unwrap(), 2, "quota never retried");
+        let quota_failed: Vec<&FailedChunk> = run
+            .failed
+            .iter()
+            .filter(|f| f.reason.contains("quota exhausted"))
+            .collect();
+        assert_eq!(quota_failed.len(), 2);
+        assert!(quota_failed.iter().all(|f| f.attempts == 1));
+        let not_attempted: Vec<&FailedChunk> = run
+            .failed
+            .iter()
+            .filter(|f| f.reason.contains("not attempted"))
+            .collect();
+        assert_eq!(not_attempted.len(), 2);
+        assert!(not_attempted.iter().all(|f| f.attempts == 0));
+        assert!(run.accounting_holds());
+        assert!(run.receipt.verify(), "quota receipt seals + verifies");
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn provenance_records_observed_triples() {
+        let run_dir = unique_temp_dir("prov");
+        let host = test_host(&run_dir);
+        let chunks = sample_chunks(3);
+        let run = run_embed(
+            &host,
+            &test_config("run-prov-1"),
+            &etl_host::flow_context(),
+            &FakeProvider::new(8),
+            &chunks,
+        )
+        .expect("flow runs");
+        let embed_receipt = &run.receipt.receipts[0];
+        assert_eq!(embed_receipt.stage, "embed");
+        let prov = embed_receipt.provenance.as_ref().expect("provenance present");
+        assert_eq!(prov.len(), 1);
+        assert_eq!(prov[0].provider, "fake-test");
+        assert_eq!(prov[0].model, "fake-test-model");
+        assert_eq!(prov[0].dimensions, 8);
+        assert_eq!(prov[0].count, 3);
+        assert_eq!(prov[0].sample_chunk_ids.len(), 3);
         assert!(run.receipt.verify());
         let _ = std::fs::remove_dir_all(&run_dir);
     }

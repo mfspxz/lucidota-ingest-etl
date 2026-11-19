@@ -65,6 +65,15 @@ pub struct EmbedResponse {
     /// Model id as returned by the provider (may differ from the
     /// requested model when the provider resolves an alias).
     pub model: String,
+    /// Usage passthrough (WO-FB6-U1): prompt tokens and neurons as
+    /// reported by the provider, when the provider reports them.
+    /// Cloudflare qwen3 reports both; m3 reports neither (usage null);
+    /// base/small/large report prompt_tokens without neurons. `None`
+    /// means "not reported", never "zero".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neurons: Option<f64>,
 }
 
 /// One chunk the provider permanently refused (HTTP 422 content
@@ -75,6 +84,19 @@ pub struct ProviderRejection {
     pub reason: String,
 }
 
+/// One chunk the provider routed AWAY without embedding (WO-FB6-U1):
+/// the chunk exceeds this provider's window (CF: estimated tokens over
+/// the qwen3 gate, or over the BGE gate for a BGE model). `suggested`
+/// names where the chunk should go instead. The flow records routed-away
+/// chunks as failed (attempts 0, verbatim reason) so the driver can
+/// re-route them; they are never silently dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutedAwayChunk {
+    pub chunk_id: String,
+    pub reason: String,
+    pub suggested: String,
+}
+
 /// The outcome of one provider batch call: embedded chunks plus
 /// permanent rejections. A batch-level transient failure is an `Err`,
 /// not a partial outcome — the binary either embeds a batch (bisecting
@@ -83,6 +105,11 @@ pub struct ProviderRejection {
 pub struct BatchOutcome {
     pub embedded: Vec<EmbedResponse>,
     pub rejected: Vec<ProviderRejection>,
+    /// Chunks routed away without embedding (CF gates). Empty for
+    /// providers without routing. `serde(default)` so old outcomes
+    /// without the field still parse.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routed_away: Vec<RoutedAwayChunk>,
 }
 
 /// Provider failure classes. Retryable failures are recorded and the
@@ -90,6 +117,14 @@ pub struct BatchOutcome {
 /// retried. A malformed provider response is a hard error at the flow
 /// layer (`EmbedError::Provider`), not a per-chunk failure — it means
 /// the provider client is broken, not the input.
+///
+/// `QuotaExhausted` (WO-FB1-U4, G3) is the third class: a plan/rate cap
+/// hit (Mistral/Cohere 429 is fatal in fb-embed — retrying INTO a cap
+/// burns quota). The flow NEVER retries it: it stops the run, records
+/// the remaining chunks as failed-with-reason, and still seals the
+/// receipt. It is neither `Retryable` (retried — wrong for a cap) nor
+/// `Permanent` (aborts with NO sealed receipt — wrong, the run's
+/// completed work must seal).
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum ProviderError {
     /// `status` is the HTTP status when known (503/504 during the
@@ -103,6 +138,14 @@ pub enum ProviderError {
     },
     #[error("permanent provider failure: {detail}")]
     Permanent { detail: String },
+    /// Plan/rate quota exhausted — stop the run, do not retry.
+    /// `provider` names which quota died (for the receipt/flow).
+    #[error("quota exhausted for {provider}: {detail}")]
+    QuotaExhausted {
+        status: Option<u16>,
+        detail: String,
+        provider: String,
+    },
 }
 
 impl ProviderError {
@@ -192,9 +235,11 @@ impl EmbedProvider for FakeProvider {
                 vector: resp.vector,
                 dimensions: resp.dimensions,
                 model: "fake-test-model".to_string(),
+                prompt_tokens: None,
+                neurons: None,
             });
         }
-        Ok(BatchOutcome { embedded, rejected: vec![] })
+        Ok(BatchOutcome { embedded, rejected: vec![], routed_away: vec![] })
     }
 }
 
@@ -285,7 +330,7 @@ impl EmbedProvider for NvEmbedProvider {
 
     fn embed_batch(&self, items: &[EmbedRequest]) -> Result<BatchOutcome, ProviderError> {
         if items.is_empty() {
-            return Ok(BatchOutcome { embedded: vec![], rejected: vec![] });
+            return Ok(BatchOutcome { embedded: vec![], rejected: vec![], routed_away: vec![] });
         }
         let seq = self.call_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let tag = format!("embed-{seq}");
@@ -364,7 +409,7 @@ impl EmbedProvider for NvEmbedProvider {
                 .to_string();
             let dimensions = vector.len();
             seen.insert(chunk_id.clone());
-            embedded.push(EmbedResponse { chunk_id, vector, dimensions, model });
+            embedded.push(EmbedResponse { chunk_id, vector, dimensions, model, prompt_tokens: None, neurons: None });
         }
 
         // Rejects file: 422 rows (may not exist when nothing rejected).
@@ -419,7 +464,7 @@ impl EmbedProvider for NvEmbedProvider {
             items.iter().enumerate().map(|(i, it)| (it.chunk_id.as_str(), i)).collect();
         embedded.sort_by_key(|e| order[e.chunk_id.as_str()]);
 
-        Ok(BatchOutcome { embedded, rejected })
+        Ok(BatchOutcome { embedded, rejected, routed_away: vec![] })
     }
 }
 

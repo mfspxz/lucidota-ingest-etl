@@ -21,6 +21,9 @@ members = [
     "etl-embed",
     "etl-stage",
     "etl-pipeline",
+    "etl-exchange",
+    "cf-embed",
+    "etl-load-embeddings",
 ]
 
 [workspace.dependencies]

@@ -401,6 +401,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cf-embed"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -834,6 +844,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "etl-exchange"
+version = "0.1.0"
+dependencies = [
+ "organelle-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "etl-extract"
 version = "0.1.0"
 dependencies = [
@@ -902,6 +923,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "etl-load-embeddings"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "organelle-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "etl-native"
 version = "0.1.0"
 dependencies = [
@@ -942,6 +976,7 @@ version = "0.1.0"
 dependencies = [
  "etl-custody",
  "etl-embed",
+ "etl-exchange",
  "etl-extract",
  "etl-guard",
  "etl-host",
