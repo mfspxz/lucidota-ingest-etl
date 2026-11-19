@@ -1,0 +1,654 @@
+//! Loader configuration + canonical provider table + shared helpers.
+//!
+//! Canonical types (FB3-U1 base, reconciled):
+//!   - [`ProviderEntry`] / [`provider_table`]: the single source of truth for
+//!     model/config/dims/blob-bytes. 10 entries: FB3-U1's 4 + FB7's nemotron-3
+//!     + FB6-U3's 5 CF models. FB6-U3's gemini row (text-embedding-004/768d)
+//!     and nvidia row (nvidia/nv-embed-v1) were WRONG and are NOT in this
+//!     table — the canonical rows are gemini-embedding-001/3072d and
+//!     nvidia/nemotron-3.5-embed-1b/2048d.
+//!   - [`LoadConfig`]: FB3-U1 shape + `manifest_path` + `rejected_dir` (FB7).
+//!     `model`/`config` are `Option`: `None` = mixed mode (per-row model
+//!     governs); `Some` = configured single-model mode (Python-compatible).
+//!     `dims == 0` means unset (mixed mode). Partial identity (model set but
+//!     config unset, etc.) is a validation error — fail closed.
+//!   - [`LoadError`]: canonical error enum (U2's thiserror shape + manifest /
+//!     provenance / dedup / audit variants). FB3-U3's and FB3-U5's string
+//!     LoadErrors are DROPPED.
+//!
+//! Helpers: [`sha256_hex`] (local hex fn — NO hex dep, as in etl-exchange),
+//! [`catalogue_key`] (Python `catalogue.key()` byte-exact: `json.dumps` of a
+//! list with Python's default `", "` separators — serde_json emits no spaces,
+//! so this is a manual serializer), [`now_iso`] (UTC ISO-8601, Python
+//! `datetime.now(timezone.utc).isoformat()` shape).
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+/// Provider table entry: canonical model/config/dims/blob-bytes.
+///
+/// The MODEL string is the DB identity, used verbatim in the embeddings table,
+/// the receipt key, and the queue reason. fb-embed output lines carry the BARE
+/// model id (e.g. `gemini-embedding-001`); the NVIDIA loader MODEL is a
+/// provider/model PATH (e.g. `nvidia/nemotron-3.5-embed-1b`); CF models are
+/// bare `@cf/...` ids. The loader uses the table's strings verbatim and does
+/// NOT derive them from output lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderEntry {
+    pub provider: String,
+    pub model: String,
+    pub config: String,
+    pub dims: usize,
+    pub blob_bytes: usize,
+}
+
+/// Canonical provider table (10 entries). Order: plan order (NVIDIA first is
+/// NOT the table order — the table is grouped by provider for readability;
+/// plan rank lives in `dedup::plan_rank`).
+pub fn provider_table() -> Vec<ProviderEntry> {
+    vec![
+        ProviderEntry {
+            provider: "gemini".to_string(),
+            model: "gemini-embedding-001".to_string(),
+            config: "gemini-embedding-001/passage/float32".to_string(),
+            dims: 3072,
+            blob_bytes: 12288,
+        },
+        ProviderEntry {
+            provider: "mistral".to_string(),
+            model: "mistral-embed".to_string(),
+            config: "mistral-embed/passage/float32".to_string(),
+            dims: 1024,
+            blob_bytes: 4096,
+        },
+        ProviderEntry {
+            provider: "cohere".to_string(),
+            model: "embed-english-v3.0".to_string(),
+            // Cohere input_type is search_document (fb-embed main.rs:177); the
+            // config MUST encode it or rows are mislabeled.
+            config: "embed-english-v3.0/search_document/float32".to_string(),
+            dims: 1024,
+            blob_bytes: 4096,
+        },
+        ProviderEntry {
+            provider: "nvidia".to_string(),
+            model: "nvidia/nemotron-3.5-embed-1b".to_string(),
+            config: "nemotron-3.5-embed-1b/passage/float32".to_string(),
+            dims: 2048,
+            blob_bytes: 8192,
+        },
+        ProviderEntry {
+            provider: "nvidia".to_string(),
+            model: "nvidia/nemotron-3-embed-1b".to_string(),
+            config: "nemotron-3-embed-1b/passage/float32".to_string(),
+            dims: 2048,
+            blob_bytes: 8192,
+        },
+        // Cloudflare Workers AI proxy models (FB6-U3, canonical). input_type
+        // `passage` is a LABEL, not a provider parameter (the proxy takes
+        // only {input, model}). m3/large/qwen3 share 1024d — dims alone do
+        // NOT identify the model.
+        ProviderEntry {
+            provider: "cloudflare".to_string(),
+            model: "@cf/baai/bge-m3".to_string(),
+            config: "@cf/baai/bge-m3/passage/float32".to_string(),
+            dims: 1024,
+            blob_bytes: 4096,
+        },
+        ProviderEntry {
+            provider: "cloudflare".to_string(),
+            model: "@cf/baai/bge-base-en-v1.5".to_string(),
+            config: "@cf/baai/bge-base-en-v1.5/passage/float32".to_string(),
+            dims: 768,
+            blob_bytes: 3072,
+        },
+        ProviderEntry {
+            provider: "cloudflare".to_string(),
+            model: "@cf/baai/bge-small-en-v1.5".to_string(),
+            config: "@cf/baai/bge-small-en-v1.5/passage/float32".to_string(),
+            dims: 384,
+            blob_bytes: 1536,
+        },
+        ProviderEntry {
+            provider: "cloudflare".to_string(),
+            model: "@cf/baai/bge-large-en-v1.5".to_string(),
+            config: "@cf/baai/bge-large-en-v1.5/passage/float32".to_string(),
+            dims: 1024,
+            blob_bytes: 4096,
+        },
+        ProviderEntry {
+            provider: "cloudflare".to_string(),
+            model: "@cf/qwen/qwen3-embedding-0.6b".to_string(),
+            config: "@cf/qwen/qwen3-embedding-0.6b/passage/float32".to_string(),
+            dims: 1024,
+            blob_bytes: 4096,
+        },
+    ]
+}
+
+/// Look up a provider entry by provider name. First match wins: "nvidia"
+/// resolves to nemotron-3.5 (canonical), "cloudflare" to bge-m3 (default).
+pub fn lookup_provider(provider: &str) -> Option<ProviderEntry> {
+    provider_table()
+        .into_iter()
+        .find(|e| e.provider == provider)
+}
+
+/// Look up a provider entry by its model string (the DB identity).
+pub fn lookup_provider_by_model(model: &str) -> Option<ProviderEntry> {
+    provider_table().into_iter().find(|e| e.model == model)
+}
+
+/// Model-string -> entry map for the load loop (built once per run).
+pub fn provider_table_map() -> HashMap<String, ProviderEntry> {
+    provider_table()
+        .into_iter()
+        .map(|e| (e.model.clone(), e))
+        .collect()
+}
+
+/// Configuration errors for the loader.
+#[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
+pub enum ConfigError {
+    #[error("unknown provider: {0}")]
+    UnknownProvider(String),
+    #[error("unknown model (not in provider table): {0}")]
+    UnknownModel(String),
+    #[error("db path does not exist: {0}")]
+    DbMissing(String),
+    #[error("no input files supplied (zero positional inputs is a usage error)")]
+    NoInputs,
+    #[error("input file does not exist: {0}")]
+    InputMissing(String),
+    #[error("input-text file does not exist: {0}")]
+    InputTextMissing(String),
+    #[error("manifest file does not exist: {0}")]
+    ManifestMissing(String),
+    #[error("dims must be >= 1 in configured mode (got {0})")]
+    DimsZero(usize),
+    #[error("dims*4 ({dims_times_4}) != blob bytes ({blob_bytes})")]
+    DimsBlobMismatch {
+        dims_times_4: usize,
+        blob_bytes: usize,
+    },
+    #[error("config mismatch for model {model}: expected {expected}, got {got}")]
+    ConfigMismatch {
+        model: String,
+        expected: String,
+        got: String,
+    },
+    #[error("partial configured identity: model/config/dims must be all set or all unset")]
+    PartialIdentity,
+    #[error("batch_size must be >= 1 (got {0})")]
+    BatchSizeZero(usize),
+    #[error("usage error: {0}")]
+    Usage(String),
+}
+
+/// Canonical load error (FB3-U2's thiserror shape + manifest / provenance /
+/// dedup / audit variants).
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("config error: {0}")]
+    Config(String),
+    #[error("manifest error: {0}")]
+    Manifest(String),
+    #[error("provenance error: {0}")]
+    Provenance(String),
+    #[error("dedup error: {0}")]
+    Dedup(String),
+    #[error("audit error: {0}")]
+    Audit(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<ConfigError> for LoadError {
+    fn from(e: ConfigError) -> Self {
+        LoadError::Config(e.to_string())
+    }
+}
+
+/// Loader configuration (FB3-U1 shape + manifest_path + rejected_dir).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoadConfig {
+    pub db_path: PathBuf,
+    pub input_files: Vec<PathBuf>,
+    pub input_text_files: Vec<PathBuf>,
+    /// Configured model (single-model mode). None = mixed mode: per-row
+    /// model governs (manifest cross-check or row field).
+    pub model: Option<String>,
+    /// Configured config string. Must equal the table config for the model.
+    pub config: Option<String>,
+    /// Configured dims. 0 = unset (mixed mode). Must equal the table dims.
+    pub dims: usize,
+    /// Creation timestamp (ISO-8601 UTC) stamped on every inserted row and
+    /// used as the receipt's started_at. Empty = fill with now() at resolve.
+    pub created_at: String,
+    /// Batch flush size (default 500, matching the Python loader).
+    pub batch_size: usize,
+    /// Boundary manifest path (FB7). None = derive at load time for
+    /// embed6-shaped files; row-field/configured provenance otherwise.
+    pub manifest_path: Option<PathBuf>,
+    /// Directory for rejected-model rows (<basename>.rejected.jsonl).
+    /// Empty = <db_parent>/rejected at resolve.
+    pub rejected_dir: PathBuf,
+}
+
+impl LoadConfig {
+    /// Fill model/config/dims from the provider table by provider name.
+    /// Paths still required; call `resolve_defaults` before `validate`.
+    pub fn for_provider(provider: &str) -> Result<Self, ConfigError> {
+        let entry = lookup_provider(provider)
+            .ok_or_else(|| ConfigError::UnknownProvider(provider.to_string()))?;
+        Ok(Self::from_entry(entry))
+    }
+
+    /// Fill model/config/dims from the provider table by model string.
+    /// This is the only way to select nemotron-3 or a non-default CF model
+    /// as the configured model.
+    pub fn for_model(model: &str) -> Result<Self, ConfigError> {
+        let entry = lookup_provider_by_model(model)
+            .ok_or_else(|| ConfigError::UnknownModel(model.to_string()))?;
+        Ok(Self::from_entry(entry))
+    }
+
+    fn from_entry(entry: ProviderEntry) -> Self {
+        LoadConfig {
+            db_path: PathBuf::new(),
+            input_files: Vec::new(),
+            input_text_files: Vec::new(),
+            model: Some(entry.model),
+            config: Some(entry.config),
+            dims: entry.dims,
+            created_at: String::new(),
+            batch_size: 500,
+            manifest_path: None,
+            rejected_dir: PathBuf::new(),
+        }
+    }
+
+    /// Mixed-mode config: no configured identity.
+    pub fn mixed() -> Self {
+        LoadConfig {
+            db_path: PathBuf::new(),
+            input_files: Vec::new(),
+            input_text_files: Vec::new(),
+            model: None,
+            config: None,
+            dims: 0,
+            created_at: String::new(),
+            batch_size: 500,
+            manifest_path: None,
+            rejected_dir: PathBuf::new(),
+        }
+    }
+
+    /// Fill empty `created_at` with now() and empty `rejected_dir` with
+    /// <db_parent>/rejected. Idempotent.
+    pub fn resolve_defaults(&mut self) {
+        if self.created_at.is_empty() {
+            self.created_at = now_iso();
+        }
+        if self.rejected_dir.as_os_str().is_empty() {
+            let parent = self
+                .db_path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            self.rejected_dir = parent.join("rejected");
+        }
+    }
+
+    /// Validate the configuration. Fail closed: an unknown model, a config
+    /// that disagrees with the table, or a partial identity is an error.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !self.db_path.exists() {
+            return Err(ConfigError::DbMissing(self.db_path.display().to_string()));
+        }
+        if self.input_files.is_empty() {
+            return Err(ConfigError::NoInputs);
+        }
+        for f in &self.input_files {
+            if !f.exists() {
+                return Err(ConfigError::InputMissing(f.display().to_string()));
+            }
+        }
+        for f in &self.input_text_files {
+            if !f.exists() {
+                return Err(ConfigError::InputTextMissing(f.display().to_string()));
+            }
+        }
+        if let Some(m) = &self.manifest_path {
+            if !m.exists() {
+                return Err(ConfigError::ManifestMissing(m.display().to_string()));
+            }
+        }
+        if self.batch_size == 0 {
+            return Err(ConfigError::BatchSizeZero(0));
+        }
+        // Identity: all set or all unset.
+        match (&self.model, &self.config, self.dims) {
+            (None, None, 0) => Ok(()),
+            (Some(model), Some(config), dims) => {
+                if model.is_empty() || config.is_empty() {
+                    return Err(ConfigError::PartialIdentity);
+                }
+                if dims == 0 {
+                    return Err(ConfigError::DimsZero(0));
+                }
+                let entry = lookup_provider_by_model(model)
+                    .ok_or_else(|| ConfigError::UnknownModel(model.clone()))?;
+                if *config != entry.config {
+                    return Err(ConfigError::ConfigMismatch {
+                        model: model.clone(),
+                        expected: entry.config.clone(),
+                        got: config.clone(),
+                    });
+                }
+                if dims != entry.dims {
+                    return Err(ConfigError::DimsBlobMismatch {
+                        dims_times_4: dims.saturating_mul(4),
+                        blob_bytes: entry.blob_bytes,
+                    });
+                }
+                Ok(())
+            }
+            _ => Err(ConfigError::PartialIdentity),
+        }
+    }
+}
+
+/// Per-run statistics (FB3-U2 shape, Python key order).
+/// `already_present` is dead in the Python original but preserved (value 0)
+/// for a byte-identical report shape. `nonfinite_sample` is omitted when
+/// empty (Python only creates the key via setdefault when a nonfinite vector
+/// is sampled).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LoadStats {
+    pub lines: u64,
+    pub inserted: u64,
+    pub orphan: u64,
+    pub dupe: u64,
+    pub bad_dims: u64,
+    /// WO-FB9-U1: rows whose vector length disagrees with their own
+    /// model's expected dims (or with their own explicit `"dims"` field).
+    /// Distinct from `bad_dims` (malformed / missing vector / missing
+    /// chunk_id). Each is written to the rejected file with the
+    /// (model, expected, actual) triple named; never deduped.
+    pub rejected_dims_mismatch: u64,
+    pub already_present: u64,
+    pub dupe_vector_mismatch: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nonfinite_sample: Vec<String>,
+}
+
+/// Lowercase hex encode (local — NO hex dep, as in etl-exchange).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+/// SHA-256 of a file's bytes (streaming).
+pub fn sha256_file(path: &std::path::Path) -> Result<String, std::io::Error> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(sha256_hex(&hasher.finalize()))
+}
+
+/// UTC ISO-8601 timestamp, Python `datetime.now(timezone.utc).isoformat()`
+/// shape: `2026-11-19T05:30:00.123456+00:00`.
+pub fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, false)
+}
+
+/// One part of a `catalogue.key()` input: a string, or a nested list of
+/// strings (the sorted file hashes ride as a nested list — Python calls
+/// `key('embedding-load', MODEL, CONFIG, sorted(file_hashes.values()))`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyPart {
+    Str(String),
+    List(Vec<String>),
+}
+
+/// Python `catalogue.key()` byte-exact: `sha256(json.dumps(p,
+/// ensure_ascii=False).encode()).hexdigest()`.
+///
+/// CRITICAL: Python's `json.dumps` uses default separators `(", ", ": ")` —
+/// `["a", "b"]`, with a space after each comma. serde_json emits no spaces,
+/// so this is a manual serializer. The FB3-U6 `receipt_key` (colon-join) was
+/// WRONG on two counts (separator + flattened nested list); this function is
+/// the fix, verified against Python in the differential test.
+pub fn catalogue_key(parts: &[KeyPart]) -> String {
+    fn escape(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    out.push_str(&format!("\\u{:04x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+    let mut rendered: Vec<String> = Vec::with_capacity(parts.len());
+    for p in parts {
+        match p {
+            KeyPart::Str(s) => rendered.push(escape(s)),
+            KeyPart::List(items) => {
+                let inner: Vec<String> = items.iter().map(|s| escape(s)).collect();
+                rendered.push(format!("[{}]", inner.join(", ")));
+            }
+        }
+    }
+    let json = format!("[{}]", rendered.join(", "));
+    let mut hasher = Sha256::new();
+    hasher.update(json.as_bytes());
+    sha256_hex(&hasher.finalize())
+}
+
+/// Receipt key for a single-model run — Python-exact:
+/// `key('embedding-load', MODEL, CONFIG, sorted(file_hashes.values()))`.
+pub fn receipt_key_single(model: &str, config: &str, sorted_hashes: &[String]) -> String {
+    catalogue_key(&[
+        KeyPart::Str("embedding-load".to_string()),
+        KeyPart::Str(model.to_string()),
+        KeyPart::Str(config.to_string()),
+        KeyPart::List(sorted_hashes.to_vec()),
+    ])
+}
+
+/// Receipt key for a mixed-model run. Generalization of the single-model key:
+/// the (model, config) pairs actually loaded, sorted, ride as a nested list
+/// of `model|config` strings in the MODEL position. Single-model runs MUST
+/// use [`receipt_key_single`] (Python-exact); this shape is only for runs
+/// where more than one model loaded.
+pub fn receipt_key_mixed(pairs: &[(String, String)], sorted_hashes: &[String]) -> String {
+    let mut pair_strs: Vec<String> = pairs
+        .iter()
+        .map(|(m, c)| format!("{}|{}", m, c))
+        .collect();
+    pair_strs.sort();
+    catalogue_key(&[
+        KeyPart::Str("embedding-load".to_string()),
+        KeyPart::List(pair_strs),
+        KeyPart::List(sorted_hashes.to_vec()),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_table_pinned() {
+        let t = provider_table();
+        assert_eq!(t.len(), 10);
+
+        let g = lookup_provider("gemini").unwrap();
+        assert_eq!(g.model, "gemini-embedding-001");
+        assert_eq!(g.config, "gemini-embedding-001/passage/float32");
+        assert_eq!(g.dims, 3072);
+        assert_eq!(g.blob_bytes, 12288);
+
+        let m = lookup_provider("mistral").unwrap();
+        assert_eq!(m.model, "mistral-embed");
+        assert_eq!(m.dims, 1024);
+
+        let c = lookup_provider("cohere").unwrap();
+        assert_eq!(c.model, "embed-english-v3.0");
+        assert_eq!(c.config, "embed-english-v3.0/search_document/float32");
+
+        // nvidia resolves to the canonical 3.5; nemotron-3 by model string.
+        let n = lookup_provider("nvidia").unwrap();
+        assert_eq!(n.model, "nvidia/nemotron-3.5-embed-1b");
+        let n3 = lookup_provider_by_model("nvidia/nemotron-3-embed-1b").unwrap();
+        assert_eq!(n3.config, "nemotron-3-embed-1b/passage/float32");
+        assert_eq!(n3.dims, 2048);
+
+        // CF: cloudflare resolves to m3 (default); all five by model string.
+        let cf = lookup_provider("cloudflare").unwrap();
+        assert_eq!(cf.model, "@cf/baai/bge-m3");
+        assert_eq!(
+            lookup_provider_by_model("@cf/baai/bge-base-en-v1.5")
+                .unwrap()
+                .dims,
+            768
+        );
+        assert_eq!(
+            lookup_provider_by_model("@cf/baai/bge-small-en-v1.5")
+                .unwrap()
+                .dims,
+            384
+        );
+        assert_eq!(
+            lookup_provider_by_model("@cf/baai/bge-large-en-v1.5")
+                .unwrap()
+                .dims,
+            1024
+        );
+        assert_eq!(
+            lookup_provider_by_model("@cf/qwen/qwen3-embedding-0.6b")
+                .unwrap()
+                .dims,
+            1024
+        );
+
+        // The dead/wrong strings are NOT in the table.
+        assert!(lookup_provider_by_model("gemini/text-embedding-004").is_none());
+        assert!(lookup_provider_by_model("nvidia/nv-embed-v1").is_none());
+        assert!(lookup_provider_by_model("cohere-embed-english-v3.0").is_none());
+        assert!(lookup_provider_by_model("cohere/embed-english-v3.0").is_none());
+    }
+
+    #[test]
+    fn catalogue_key_matches_python_json_dumps() {
+        // Python: json.dumps(["embedding-load", "m", "c", ["h1", "h2"]])
+        //   == '["embedding-load", "m", "c", ["h1", "h2"]]'
+        // (default separators ", " — note the spaces). Verify the hash equals
+        // the sha256 of that exact byte string.
+        let key = receipt_key_single("m", "c", &["h1".to_string(), "h2".to_string()]);
+        let mut hasher = Sha256::new();
+        hasher.update(b"[\"embedding-load\", \"m\", \"c\", [\"h1\", \"h2\"]]");
+        assert_eq!(key, sha256_hex(&hasher.finalize()));
+
+        // And it must NOT equal the colon-join (FB3-U6's wrong shape) nor the
+        // no-space serde_json shape.
+        let mut h2 = Sha256::new();
+        h2.update(b"embedding-load:m:c:h1:h2");
+        assert_ne!(key, sha256_hex(&h2.finalize()));
+        let mut h3 = Sha256::new();
+        h3.update(b"[\"embedding-load\",\"m\",\"c\",[\"h1\",\"h2\"]]");
+        assert_ne!(key, sha256_hex(&h3.finalize()));
+    }
+
+    #[test]
+    fn validate_rejects_unknown_model_and_config_mismatch() {
+        let tmp = std::env::temp_dir();
+        let db = tmp.join("etl_load_cfg_test.sqlite");
+        std::fs::write(&db, b"").unwrap();
+        let mut cfg = LoadConfig::mixed();
+        cfg.db_path = db.clone();
+        cfg.input_files = vec![db.clone()];
+        // Mixed mode validates (no identity).
+        assert!(cfg.validate().is_ok());
+
+        // Unknown model fails closed (U1 accepted it — WRONG).
+        cfg.model = Some("totally/unknown".to_string());
+        cfg.config = Some("x".to_string());
+        cfg.dims = 4;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::UnknownModel(_))
+        ));
+
+        // Config disagreeing with the table fails closed.
+        cfg.model = Some("mistral-embed".to_string());
+        cfg.config = Some("mistral-embed/wrong/float32".to_string());
+        cfg.dims = 1024;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::ConfigMismatch { .. })
+        ));
+
+        // Partial identity fails closed.
+        cfg.model = Some("mistral-embed".to_string());
+        cfg.config = None;
+        cfg.dims = 1024;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::PartialIdentity)
+        ));
+
+        // Correct configured identity validates.
+        cfg.config = Some("mistral-embed/passage/float32".to_string());
+        assert!(cfg.validate().is_ok());
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn for_model_selects_nemotron3_and_cf() {
+        let c = LoadConfig::for_model("nvidia/nemotron-3-embed-1b").unwrap();
+        assert_eq!(c.dims, 2048);
+        let c = LoadConfig::for_model("@cf/qwen/qwen3-embedding-0.6b").unwrap();
+        assert_eq!(c.dims, 1024);
+        assert!(LoadConfig::for_model("nope").is_err());
+    }
+
+    #[test]
+    fn now_iso_shape() {
+        let n = now_iso();
+        assert!(n.ends_with("+00:00"), "{n}");
+        assert!(n.contains('T'), "{n}");
+    }
+}

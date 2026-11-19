@@ -1,0 +1,10 @@
+[package]
+name = "organelle-contracts"
+version = "0.1.0"
+edition = "2021"
+description = "Shared typed intermediate values for the production ETL pipeline (integration programme §3)"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }

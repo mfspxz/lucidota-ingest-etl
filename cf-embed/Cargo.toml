@@ -1,0 +1,15 @@
+[package]
+name = "cf-embed"
+version = "0.1.0"
+edition = "2021"
+description = "Batch-embed chunk texts via the lucidota-ai Cloudflare Workers AI proxy (WO-FB6; built at integration — no binary existed before)"
+
+[[bin]]
+name = "cf-embed"
+path = "src/main.rs"
+
+[dependencies]
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

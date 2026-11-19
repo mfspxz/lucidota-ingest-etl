@@ -1,0 +1,27 @@
+[package]
+name = "etl-embed"
+version = "0.1.0"
+edition = "2021"
+
+# Phase D stage: the embed stage (phase 9) — embedding queue + provider
+# client — composing the wired phase-9 units through
+# organelle-core-adapter on the etl-host Host, with an injectable
+# provider (trait) so tests never touch the live NVIDIA endpoint
+# (currently in outage, HTTP 503/504). The real provider composes the
+# nv-embed Rust binary as a subprocess; it is never rewritten here.
+# See INTEGRATION-NOTE.md §1/§5 and this crate's module docs for the
+# per-unit flow roles (u1/u4/u8 are adapted but NOT called by the flow:
+# test-double vectors / simulated retry / simulated evaluation).
+
+[dependencies]
+organelle-core = { path = "../../organelle/core" }
+organelle-host = { path = "../../organelles/crates/organelle-host" }
+organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
+organelle-core-adapter = { path = "../organelle-core-adapter" }
+organelle-contracts = { path = "../organelle-contracts" }
+etl-host = { path = "../etl-host" }
+assembly = { package = "assembly-phase-9", path = "../../organelle/factory/jobs/etl-wire-phase-9/assembly" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }

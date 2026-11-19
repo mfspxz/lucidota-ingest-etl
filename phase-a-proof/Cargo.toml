@@ -1,0 +1,19 @@
+[package]
+name = "phase-a-proof"
+version = "0.1.0"
+edition = "2021"
+
+# Phase A acceptance harness (integration programme §5): converts the
+# etl-wire-phase-3 assembly (WO-040–045) end to end through
+# organelle-core-adapter and proves the wires connect. Library + tests
+# only; no binary.
+
+[dependencies]
+organelle-core = { path = "../../organelle/core" }
+organelle-host = { path = "../../organelles/crates/organelle-host" }
+organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
+organelle-core-adapter = { path = "../organelle-core-adapter" }
+organelle-contracts = { path = "../organelle-contracts" }
+assembly = { package = "assembly-phase-3", path = "../../organelle/factory/jobs/etl-wire-phase-3/assembly" }
+serde_json = { workspace = true }
+sha2 = { workspace = true }

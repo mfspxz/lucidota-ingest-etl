@@ -1,0 +1,15 @@
+[package]
+name = "nv-embed"
+version = "0.1.0"
+edition = "2021"
+description = "Batch-embed chunk texts via NVIDIA NIM (Rust port of bin/nv_embed.py; Phase E, 100% Rust)"
+
+[[bin]]
+name = "nv-embed"
+path = "src/main.rs"
+
+[dependencies]
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

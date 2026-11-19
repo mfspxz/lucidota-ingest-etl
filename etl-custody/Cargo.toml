@@ -1,0 +1,30 @@
+[package]
+name = "etl-custody"
+version = "0.1.0"
+edition = "2021"
+
+# Phase D keystone: the custody stage (phases 1-3) — discovery, landing,
+# verification, dedup, idempotency, deletion — composing the wired
+# phase-3 units through organelle-core-adapter on the etl-host Host,
+# with explicit mapper functions for the three divergent SourceDoc
+# schemas. See INTEGRATION-NOTE.md §3.
+
+[dependencies]
+organelle-core = { path = "../../organelle/core" }
+organelle-host = { path = "../../organelles/crates/organelle-host" }
+organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
+organelle-core-adapter = { path = "../organelle-core-adapter" }
+organelle-contracts = { path = "../organelle-contracts" }
+etl-host = { path = "../etl-host" }
+assembly = { package = "assembly-phase-3", path = "../../organelle/factory/jobs/etl-wire-phase-3/assembly" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# Phase-1 assembly (WO-012 SourceIdentity) pins the mapper's identity
+# formula. Works only because rename-assemblies.sh gave each assembly
+# a unique package name (cargo refuses two `assembly v0.1.0` path
+# packages in one lockfile).
+assembly-phase1 = { package = "assembly-phase-1", path = "../../organelle/factory/jobs/etl-wire-phase-1/assembly" }

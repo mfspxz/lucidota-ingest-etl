@@ -1,0 +1,16 @@
+[package]
+name = "etl-host"
+version = "0.1.0"
+edition = "2021"
+
+# The configured organelle-host Host for the ETL pipeline (integration
+# programme Phase D). Thin configuration over organelle_host::Host:
+# write roots, egress allowlist, ETL organelle registry, capability
+# constants. No from-scratch HostRef: the concrete Host already exists.
+
+[dependencies]
+organelle-host = { path = "../../organelles/crates/organelle-host" }
+organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
+ref-file-cas = { path = "../../organelles/crates/ref-file-cas" }
+krx-organelles = { path = "../../krampus-express/krx-organelles" }
+serde_json = { workspace = true }

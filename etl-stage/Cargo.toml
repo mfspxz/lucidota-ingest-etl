@@ -1,0 +1,32 @@
+[package]
+name = "etl-stage"
+version = "0.1.0"
+edition = "2021"
+
+# Phase D stage: the staging stage (phases 10-11) — search index +
+# FTS/graph state — composing the wired phase-10/11 units (plus
+# phase-9 u7 for post-write consistency) through organelle-core-adapter
+# on the etl-host Host, with explicit mapper functions and real SQLite
+# writes against the WORKING DB copy ONLY (never the canonical DB; see
+# db.rs for the fail-closed path guard). Batch validation ADOPTS the
+# krx-etl checks library (WO-111); the run receipt adopts the krx-etl
+# RunManifest DESIGN with SHA-256 (WO-113); health tracking adopts the
+# krx-health auto-disable design (WO-128). See INTEGRATION-NOTE.md §5/§6
+# and this crate's module docs for per-unit flow roles.
+
+[dependencies]
+organelle-core = { path = "../../organelle/core" }
+organelle-host = { path = "../../organelles/crates/organelle-host" }
+organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
+organelle-core-adapter = { path = "../organelle-core-adapter" }
+organelle-contracts = { path = "../organelle-contracts" }
+etl-host = { path = "../etl-host" }
+assembly-phase9 = { package = "assembly-phase-9", path = "../../organelle/factory/jobs/etl-wire-phase-9/assembly" }
+assembly-phase10 = { package = "assembly-phase-10", path = "../../organelle/factory/jobs/etl-wire-phase-10/assembly" }
+assembly-phase11 = { package = "assembly-phase-11", path = "../../organelle/factory/jobs/etl-wire-phase-11/assembly" }
+krx-etl = { path = "../../krampus-express/krx-etl" }
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }

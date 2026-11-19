@@ -1,0 +1,29 @@
+[package]
+name = "etl-extract"
+version = "0.1.0"
+edition = "2021"
+
+# Phase D stage: the extract stage (phases 6-8) — extraction (WO-070-077)
+# + entity resolution (WO-080-087) + bitemporal graph (WO-090-095) —
+# composing the wired phase-6, phase-7 and phase-8 units through
+# organelle-core-adapter on the etl-host Host, with explicit mapper
+# functions for the units' shape divergences (u6 phase 6 emits triples
+# in HashMap order; u3 phase 7 and u3 phase 8 smuggle reports in extra
+# JSON fields; u5 phase 7 takes a {candidates} wrapper; u5 phase 8
+# computes its provenance verdict but does not emit it). See
+# INTEGRATION-NOTE.md §3 and this crate's mappers.rs.
+
+[dependencies]
+organelle-core = { path = "../../organelle/core" }
+organelle-host = { path = "../../organelles/crates/organelle-host" }
+organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
+organelle-core-adapter = { path = "../organelle-core-adapter" }
+organelle-contracts = { path = "../organelle-contracts" }
+etl-host = { path = "../etl-host" }
+assembly-phase-6 = { package = "assembly-phase-6", path = "../../organelle/factory/jobs/etl-wire-phase-6/assembly" }
+assembly-phase-7 = { package = "assembly-phase-7", path = "../../organelle/factory/jobs/etl-wire-phase-7/assembly" }
+assembly-phase-8 = { package = "assembly-phase-8", path = "../../organelle/factory/jobs/etl-wire-phase-8/assembly" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
