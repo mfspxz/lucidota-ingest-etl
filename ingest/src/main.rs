@@ -93,7 +93,10 @@ fn main() {
     });
 
     if !root.is_dir() {
-        eprintln!("root is not a directory: {}", root.display());
+        eprintln!(
+            "root is not a directory: {}",
+            etl_scrub::scrub(&root.display().to_string())
+        );
         std::process::exit(2);
     }
 
@@ -144,16 +147,21 @@ fn main() {
     let manifest: RunManifest = match pipeline.run(&genesis) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("PIPELINE FAILED (fail-closed, no manifest sealed): {e}");
+            eprintln!(
+                "PIPELINE FAILED (fail-closed, no manifest sealed): {}",
+                etl_scrub::scrub(&e.to_string())
+            );
             std::process::exit(1);
         }
     };
     assert!(manifest.verify(), "sealed manifest must verify");
 
-    // manifest.json + run-summary.json
+    // manifest.json + run-summary.json — both scrubbed at write time
+    // (CHIMNEY 10/10 C1): run ids, corpus names, and paths are
+    // operator-supplied strings and can carry a secret.
     fs::write(
         out.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest).unwrap(),
+        etl_scrub::scrub(&serde_json::to_string_pretty(&manifest).unwrap()).into_owned(),
     )
     .expect("write manifest.json");
 
@@ -180,7 +188,11 @@ fn main() {
             "corpus-specific vendored/third-party dirs excluded from walk; \
              diogenes 01_REPOS = llama.cpp + claudecode + needle clones (not Zackary's work)"
         );
-        fs::write(&rp, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        fs::write(
+            &rp,
+            etl_scrub::scrub(&serde_json::to_string_pretty(&v).unwrap()).into_owned(),
+        )
+        .unwrap();
     }
 
     let summary = json!({
@@ -206,11 +218,14 @@ fn main() {
     });
     fs::write(
         out.join("run-summary.json"),
-        serde_json::to_string_pretty(&summary).unwrap(),
+        etl_scrub::scrub(&serde_json::to_string_pretty(&summary).unwrap()).into_owned(),
     )
     .expect("write run-summary.json");
 
-    println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    println!(
+        "{}",
+        etl_scrub::scrub(&serde_json::to_string_pretty(&summary).unwrap())
+    );
 }
 
 /// Count data lines in a chained JSONL output file.

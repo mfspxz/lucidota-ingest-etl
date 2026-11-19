@@ -21,6 +21,7 @@ members = [
     "etl-exchange",
     "cf-embed",
     "etl-load-embeddings",
+    "etl-scrub",
 ]
 
 [workspace.dependencies]

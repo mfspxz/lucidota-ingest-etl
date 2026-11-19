@@ -33,8 +33,10 @@
 //! model, unreadable files — the provider classifies these Permanent
 //! WITHOUT bisection, so the stderr text must NOT contain "400");
 //! 1 anything else (HTTP/transport/parse failures — stderr carries
-//! the upstream status + body verbatim so the provider's stderr
-//! classifier sees 401/400/3036/5xx).
+//! the upstream status + scrubbed body so the provider's stderr
+//! classifier sees 401/400/3036/5xx; the body is scrubbed with
+//! etl-scrub first, never verbatim — a provider error body can echo
+//! a secret).
 //!
 //! Retries: transport errors and HTTP 5xx retry up to 3 attempts
 //! (2s, 4s backoff) inside the binary; 4xx never retries (a 400 is a
@@ -109,6 +111,27 @@ struct PostError {
     message: String,
 }
 
+impl PostError {
+    // Scrubbing constructors (CHIMNEY 10/10 C1): the proxy's error body
+    // can echo a secret, so it is scrubbed with etl-scrub before it
+    // reaches stderr. The HTTP status stays in the message — the
+    // provider classifier sniffs the code digits, which scrubbing
+    // preserves. Scrub-then-truncate: a secret cut short by truncation
+    // might no longer match a pattern, so the full body is scrubbed
+    // first.
+    fn http(status: u16, body: &str) -> Self {
+        PostError {
+            message: format!("HTTP {status}: {}", truncate(&etl_scrub::scrub(body), 400)),
+        }
+    }
+
+    fn transport(msg: String) -> Self {
+        PostError {
+            message: etl_scrub::scrub(&msg).into_owned(),
+        }
+    }
+}
+
 /// The HTTP post, injectable so tests run without a network.
 trait PostFn {
     fn post(&self, model: &str, texts: &[String]) -> Result<PostResponse, PostError>;
@@ -150,24 +173,25 @@ impl PostFn for ReqwestPost {
                     if status.is_success() {
                         return parse_success(&text, texts.len());
                     }
-                    // HTTP error: body passes through verbatim (the
-                    // provider sniffs 401/400/3036 in it).
-                    let msg = format!("HTTP {}: {}", status.as_u16(), truncate(&text, 400));
+                    // HTTP error: the body is scrubbed, then the status +
+                    // scrubbed body go to stderr (the provider sniffs
+                    // 401/400/3036 in the status prefix).
+                    let err = PostError::http(status.as_u16(), &text);
                     if status.is_server_error() && attempt < MAX_ATTEMPTS {
-                        last_err = Some(PostError { message: msg });
+                        last_err = Some(err);
                         std::thread::sleep(Duration::from_secs(2u64.pow(attempt)));
                         continue;
                     }
-                    return Err(PostError { message: msg });
+                    return Err(err);
                 }
                 Err(e) => {
-                    let msg = format!("transport failure: {e}");
+                    let msg = PostError::transport(format!("transport failure: {e}"));
                     if attempt < MAX_ATTEMPTS {
-                        last_err = Some(PostError { message: msg });
+                        last_err = Some(msg);
                         std::thread::sleep(Duration::from_secs(2u64.pow(attempt)));
                         continue;
                     }
-                    return Err(PostError { message: msg });
+                    return Err(msg);
                 }
             }
         }
@@ -543,6 +567,26 @@ mod tests {
         let post = FakePost::ok(7, None);
         let err = run(&input, &out, &model, &post).unwrap_err();
         assert!(err.contains("has length 7"), "{err}");
+    }
+
+    #[test]
+    fn post_error_http_scrubs_seeded_secrets() {
+        let sk = "sk-proj-abcDEF1234567890ABCDEF1234567890abcdef1234567890";
+        let pw = "hunter2-hunter2";
+        let body = format!("upstream echoed {sk} and https://u:{pw}@h.example/x");
+        let err = PostError::http(400, &body);
+        assert!(!err.message.contains(sk), "secret survived: {}", err.message);
+        assert!(!err.message.contains(pw), "secret survived: {}", err.message);
+        assert!(err.message.contains(etl_scrub::REDACTED), "no redaction: {}", err.message);
+        // The classifier still sees the status code.
+        assert!(err.message.starts_with("HTTP 400: "), "{}", err.message);
+    }
+
+    #[test]
+    fn post_error_transport_scrubs() {
+        let sk = "sk-proj-abcDEF1234567890ABCDEF1234567890abcdef1234567890";
+        let err = PostError::transport(format!("transport failure: dial https://key:{sk}@h/x"));
+        assert!(!err.message.contains(sk), "secret survived: {}", err.message);
     }
 
     #[test]

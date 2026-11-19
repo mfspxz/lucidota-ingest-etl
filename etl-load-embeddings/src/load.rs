@@ -539,7 +539,10 @@ pub fn load_embeddings(
                 let rej_path = cfg
                     .rejected_dir
                     .join(format!("{}.file-rejected.json", basename));
-                std::fs::write(&rej_path, serde_json::to_string_pretty(&rej)?)?;
+                // Scrubbed at write time (C1): the reason quotes the
+                // provenance error, which quotes input-file content.
+                let rej_json = serde_json::to_string_pretty(&rej)?;
+                std::fs::write(&rej_path, etl_scrub::scrub(&rej_json).as_ref())?;
                 return Err(e.into());
             }
         };
@@ -569,7 +572,10 @@ pub fn load_embeddings(
                     let rej_path = cfg
                         .rejected_dir
                         .join(format!("{}.file-rejected.json", basename));
-                    std::fs::write(&rej_path, serde_json::to_string_pretty(&rej)?)?;
+                    // Scrubbed at write time (C1): the reason quotes
+                    // model strings from the input file + sidecar.
+                    let rej_json = serde_json::to_string_pretty(&rej)?;
+                    std::fs::write(&rej_path, etl_scrub::scrub(&rej_json).as_ref())?;
                     return Err(LoadError::Provenance(format!(
                         "model file mismatch for {}: sidecar says {}, rows say {} — refusing to load",
                         basename, file_model, rm
@@ -1284,6 +1290,9 @@ fn reject_row(
     }
     let w = writers.get_mut(basename).expect("writer just created");
     // FB7-U1's rejected-row shape: {chunk_id, model, line, reject_reason, row}.
+    // The record is scrubbed at write time (CHIMNEY 10/10 C1): the raw
+    // row and the reason quote input-file content, which can carry a
+    // secret. Hashes (chunk_id) survive scrubbing by design.
     let record = serde_json::json!({
         "chunk_id": chunk_id,
         "model": row_model,
@@ -1291,7 +1300,7 @@ fn reject_row(
         "reject_reason": reason,
         "row": raw_line,
     });
-    writeln!(w, "{}", record)?;
+    writeln!(w, "{}", etl_scrub::scrub(&record.to_string()))?;
     provenance_report.rows_rejected += 1;
     if provenance_report.rejected_model.len() < REJECTED_REPORT_CAP {
         provenance_report.rejected_model.push(RejectedModelRow {

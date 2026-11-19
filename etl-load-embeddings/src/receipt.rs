@@ -151,7 +151,14 @@ pub fn write_receipt(
         receipt_key_mixed(pairs, &key_hashes)
     };
 
-    let evidence_path = format!("drive-archive-embed/work/{}", filenames.join("+"));
+    // Scrubbed (CHIMNEY 10/10 C1): filenames come from CLI args and
+    // can carry a secret-looking string. The receipt_id is NOT scrubbed:
+    // it is a Python-exact key over model/config names + file hashes.
+    let evidence_path = etl_scrub::scrub(&format!(
+        "drive-archive-embed/work/{}",
+        filenames.join("+")
+    ))
+    .into_owned();
     // Evidence sha: the hash of the alphabetically-FIRST FILE (Python:
     // file_hashes[sorted(file_hashes)[0]]) — NOT the first hash by value.
     let first_hash = filenames

@@ -5,6 +5,11 @@
 //!   set; fixed size cap. Same tree -> same record order.
 //! - Normalize: Unicode NFC, CRLF/CR -> LF, trailing whitespace stripped per
 //!   line, 3+ blank lines collapsed to one blank line, single trailing LF.
+//!   Secret-scrub runs on the normalized text BEFORE content_id is
+//!   computed (etl-scrub): API keys, bearer tokens, URL passwords,
+//!   key=value secrets, PEM keys, high-entropy tokens -> `[REDACTED]`.
+//!   Stored text is scrubbed text; raw bytes are never stored, only
+//!   hashed (sha256_raw).
 //! - Chunk: 2000 chars / 200 char overlap, greedy paragraph-boundary splits
 //!   (paragraphs split on blank lines); overlong paragraphs hard-split.
 //! - Content IDs: SHA-256 hex of the normalized text (`content_id`) and of
@@ -510,7 +515,20 @@ impl Stage for NormalizeStage {
             }
             let text = p["text"].as_str().unwrap_or("");
             let norm = normalize_text(text);
+            // Secret-scrub (CHIMNEY 10/10 C1): the scrub runs HERE, on the
+            // canonical text, BEFORE content_id is computed — so every
+            // downstream artifact (chunks, entities, embeddings input,
+            // stored files) carries scrubbed text only, and all hashes
+            // and the coverage check stay consistent over the scrubbed
+            // text. sha256_raw still hashes the pre-scrub raw bytes: a
+            // hash is not a leak. Frontmatter values are scrubbed too
+            // (a share_url or extra key can carry a password/token).
+            let norm = etl_scrub::scrub(&norm).into_owned();
             let (meta, _body) = parse_frontmatter(&norm);
+            let meta: BTreeMap<String, String> = meta
+                .into_iter()
+                .map(|(k, v)| (k, etl_scrub::scrub(&v).into_owned()))
+                .collect();
             let content_id = sha256_hex(norm.as_bytes());
             let mut payload = json!({
                 "kind": "file",
@@ -1155,6 +1173,7 @@ impl Stage for LoadStage {
             "entity_scanners": ["email","url","uuid","ipv4","date(YYYY-MM-DD)","hexhash(40/64)","semver","filepath"],
             "max_entities_per_chunk": MAX_ENTITIES_PER_CHUNK,
             "frontmatter": "--- fenced flat key: value; created/published/share_url preserved as source timestamps",
+            "secret_scrub": "etl-scrub at normalize (before content_id): API keys, bearer/basic tokens, JWTs, URL passwords, key=value secrets, PEM private keys, high-entropy tokens redacted to [REDACTED]; sha256 hex digests, UUIDs, and URLs without passwords preserved; sha256_raw still hashes pre-scrub raw bytes",
         });
         fs::write(self.out_dir.join("run-params.json"), serde_json::to_string_pretty(&params).unwrap())
             .map_err(|e| StageError::Failed("load".into(), format!("write run-params: {e}")))?;
@@ -1272,6 +1291,47 @@ printf '{"model":"stub","dims":3}\n' > "$3"
         );
     }
 
+
+    /// Seeded secrets must not survive NormalizeStage; hashes and UUIDs
+    /// (identifiers, not secrets) must survive intact.
+    #[test]
+    fn normalize_stage_scrubs_seeded_secrets() {
+        let secret_sk = "sk-proj-abcDEF1234567890ABCDEF1234567890abcdef1234567890";
+        let secret_url_pw = "hunter2-hunter2";
+        let secret_token = "aB3xK9mQ2vL7nR4tY8wZ1pD6sF0hJ5cN";
+        let hash = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        let uuid = "123e4567-e89b-12d3-a456-426614174000";
+        let text = format!(
+            "# Notes\n\nkey {secret_sk}\nlogin https://alice:{secret_url_pw}@internal.example.com/x\nstandalone {secret_token}\nref {hash}\nref {uuid}\n"
+        );
+        let input = vec![Record::new(json!({
+            "kind": "file", "corpus": "test", "rel_path": "n.md",
+            "size_bytes": text.len(), "mtime_unix": 0,
+            "sha256_raw": sha256_hex(text.as_bytes()), "text": text,
+        }))];
+        let out = NormalizeStage.run(&input).expect("normalize runs");
+        assert_eq!(out.records.len(), 1);
+        let norm = out.records[0].payload["text_norm"]
+            .as_str()
+            .expect("text_norm present");
+        for secret in [secret_sk, secret_url_pw, secret_token] {
+            assert!(
+                !norm.contains(secret),
+                "seeded secret {secret:?} survived normalize: {norm:?}"
+            );
+        }
+        assert!(norm.contains(etl_scrub::REDACTED), "no redaction happened");
+        // Identifiers survive: scrubbing must not eat hashes or UUIDs.
+        assert!(norm.contains(hash), "sha256 hash must survive scrubbing");
+        assert!(norm.contains(uuid), "UUID must survive scrubbing");
+        // content_id covers the SCRUBBED text (scrub runs before hashing).
+        assert_eq!(
+            out.records[0].payload["content_id"].as_str().unwrap(),
+            sha256_hex(norm.as_bytes()),
+            "content_id must hash the scrubbed text"
+        );
+    }
+
     #[test]
     fn no_python_spawn_on_production_path() {
         // The production embed path is ingest-etl/src/ingest_stages.rs
@@ -1355,5 +1415,22 @@ printf '{"model":"stub","dims":3}\n' > "$3"
         )
         .unwrap_err();
         assert!(err.contains("NV_EMBED_BIN"), "error must name the fix: {err}");
+    }
+
+    #[test]
+    fn normalize_stage_leaves_clean_text_byte_identical() {
+        let text = "# Clean\n\nNothing secret here, just prose and 12345.\n";
+        let input = vec![Record::new(json!({
+            "kind": "file", "corpus": "test", "rel_path": "c.md",
+            "size_bytes": text.len(), "mtime_unix": 0,
+            "sha256_raw": sha256_hex(text.as_bytes()), "text": text,
+        }))];
+        let out = NormalizeStage.run(&input).expect("normalize runs");
+        assert_eq!(
+            out.records[0].payload["text_norm"].as_str().unwrap(),
+            normalize_text(text),
+            "clean text must pass through scrubbing unchanged"
+        );
+        );
     }
 }
