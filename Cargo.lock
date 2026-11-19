@@ -839,6 +839,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "etl-digest"
+version = "0.1.0"
+dependencies = [
+ "etl-monitor",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "etl-embed"
 version = "0.1.0"
 dependencies = [
@@ -1013,6 +1023,7 @@ version = "0.1.0"
 dependencies = [
  "etl-bounded-io",
  "etl-custody",
+ "etl-digest",
  "etl-embed",
  "etl-exchange",
  "etl-extract",
@@ -1614,6 +1625,7 @@ dependencies = [
  "chrono",
  "clap",
  "digest 0.10.7",
+ "etl-digest",
  "etl-scrub",
  "ingest-etl",
  "serde",

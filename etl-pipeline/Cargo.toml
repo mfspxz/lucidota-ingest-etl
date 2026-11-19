@@ -16,6 +16,7 @@ edition = "2021"
 organelle-host = { path = "../../organelles/crates/organelle-host" }
 etl-bounded-io = { path = "../etl-bounded-io" }
 etl-monitor = { path = "../etl-monitor" }
+etl-digest = { path = "../etl-digest" }
 organelle-contracts = { path = "../organelle-contracts" }
 organelle-core-adapter = { path = "../organelle-core-adapter" }
 etl-custody = { path = "../etl-custody" }

@@ -2,8 +2,9 @@
 //!
 //! Runs the real `ingest` binary over a corpus seeded with fake
 //! secrets and asserts ZERO of them appear in ANY output: data files,
-//! receipts (manifest.json, run-summary.json, run-params.json),
-//! stdout, or stderr. Also asserts the scrub actually ran
+//! receipts (manifest.json, run-summary.json, run-params.json,
+//! digest.json, digest.txt), stdout, or stderr. Also asserts the
+//! scrub actually ran
 //! (`[REDACTED]` present) and that identifiers which are NOT secrets
 //! (a SHA-256 hex digest, a UUID, a long code identifier) survive
 //! intact — scrubbing must not eat the receipts' hashes.
@@ -116,6 +117,10 @@ fn seeded_secrets_appear_in_zero_outputs() {
         "manifest.json",
         "run-params.json",
         "run-summary.json",
+        // B5 signed digest twins: sealed over pre-scrubbed inputs, so
+        // they must carry zero secrets too (and must exist).
+        "digest.json",
+        "digest.txt",
     ] {
         let text = std::fs::read_to_string(out.join(name))
             .unwrap_or_else(|_| panic!("missing output file {name}"));

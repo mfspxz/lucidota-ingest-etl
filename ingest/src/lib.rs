@@ -13,7 +13,8 @@
 //!
 //! Pipeline: walk -> normalize -> chunk -> embed -> graph -> validate -> load.
 //! Writes <out>/{files,chunks,entities,edges}.jsonl (hash-chained),
-//! run-params.json, manifest.json, run-summary.json.
+//! run-params.json, manifest.json, run-summary.json, and the signed run
+//! digest (B5): digest.txt + digest.json, printed to stdout at the end.
 //!
 //! This library is the single implementation behind both the `ingest`
 //! shim binary and the `chimney ingest` subcommand: same [`Args`],
@@ -258,11 +259,110 @@ pub fn run(args: Args) -> ExitCode {
     )
     .expect("write run-summary.json");
 
+    // Signed run digest (B5): digest.txt + digest.json next to
+    // run-summary.json. Inputs are scrubbed BEFORE sealing (C1) — the
+    // seal covers the values as given, so the sealed files are written
+    // verbatim, never scrubbed after the fact.
+    let digest = build_run_digest(&run_id, &manifest, &out, &count);
+    etl_digest::write_digest(&out, &digest).expect("write digest.txt/digest.json");
+
     println!(
         "{}",
         etl_scrub::scrub(&serde_json::to_string_pretty(&summary).unwrap())
     );
+    print!("{}", digest.to_text());
     ExitCode::SUCCESS
+}
+
+/// Build the signed run digest (B5) from the sealed manifest and the
+/// load stage's outputs. Operator-supplied strings (run id) and
+/// quarantine reasons are scrubbed here, before sealing (C1).
+/// Monitors ride along when the run was monitored (`manifest.monitors`
+/// — this binary does not attach a monitor, so that is `None` and the
+/// digest says so honestly; see the B5 report note).
+fn build_run_digest(
+    run_id: &str,
+    manifest: &RunManifest,
+    out: &std::path::Path,
+    count: &dyn Fn(&str) -> usize,
+) -> etl_digest::RunDigest {
+    use etl_digest::{DigestInput, LandedCount, StageCount};
+    let stages: Vec<StageCount> = manifest
+        .receipts
+        .iter()
+        .map(|r| StageCount {
+            stage: r.stage_id.clone(),
+            records_in: r.records_in as u64,
+            records_out: r.records_out as u64,
+            // Typed stages all pass Records — same unit in and out
+            // (pipeline.rs monitor hook).
+            comparable: true,
+        })
+        .collect();
+    let landed = vec![
+        LandedCount { label: "files".to_string(), count: count("files") as u64 },
+        LandedCount { label: "chunks".to_string(), count: count("chunks") as u64 },
+        LandedCount { label: "entities".to_string(), count: count("entities") as u64 },
+        LandedCount { label: "edges".to_string(), count: count("edges") as u64 },
+    ];
+    let (rejected_total, rejections, rejects_file) = quarantine_rejections(out);
+    etl_digest::RunDigest::seal(DigestInput {
+        run_id: etl_scrub::scrub(run_id).into_owned(),
+        manifest_id: manifest.manifest_id.clone(),
+        manifest_valid: manifest.verify(),
+        stages,
+        landed,
+        rejected_total,
+        rejections,
+        rejects_file,
+        monitors: manifest.monitors.clone(),
+    })
+}
+
+/// Quarantine counts + reasons from the load stage's `quarantine.jsonl`
+/// (hash-chained; each line's `payload` is a `QuarantinedRecord` with
+/// a `reason` and a `violation_kind`). Returns (total, reasons,
+/// rejects file). The file is always written, even when empty — if it
+/// is missing anyway, fall back to run-params.json's
+/// `quarantined_records` count with no reasons rather than claiming
+/// zero.
+fn quarantine_rejections(out: &std::path::Path) -> (u64, Vec<etl_digest::Rejection>, Option<String>) {
+    use etl_digest::Rejection;
+    use std::collections::BTreeMap;
+    let path = out.join("quarantine.jsonl");
+    let Ok(text) = fs::read_to_string(&path) else {
+        let total = fs::read_to_string(out.join("run-params.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v["quarantined_records"].as_u64())
+            .unwrap_or(0);
+        return (total, Vec::new(), None);
+    };
+    let mut by_reason: BTreeMap<String, u64> = BTreeMap::new();
+    let mut total = 0u64;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        total += 1;
+        let reason = v["payload"]["reason"]
+            .as_str()
+            .or_else(|| v["payload"]["violation_kind"].as_str())
+            .unwrap_or("unknown quarantine reason");
+        // Scrub before sealing (C1): reasons name fields, but a
+        // pathological payload could smuggle a secret into one.
+        *by_reason
+            .entry(etl_scrub::scrub(reason).into_owned())
+            .or_default() += 1;
+    }
+    let rejections = by_reason
+        .into_iter()
+        .map(|(reason, count)| Rejection { reason, count })
+        .collect();
+    (total, rejections, Some("quarantine.jsonl".to_string()))
 }
 
 /// Count data lines in a chained JSONL output file.

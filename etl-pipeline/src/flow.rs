@@ -21,13 +21,14 @@
 
 use crate::receipt::{PipelineReceipt, StageReceipt};
 use etl_custody::{run_custody, CustodyConfig, CustodyError, CustodyRun};
+use etl_digest::{DigestInput, LandedCount, Rejection, RunDigest};
 use etl_embed::{run_embed, EmbedConfig, EmbedError, EmbedProvider, EmbedRun};
 use etl_extract::{run_extract, ExtractConfig, ExtractError, ExtractRun};
 use etl_guard::{
     mappers::{live_db_path, Receipt, ReconciliationCounts},
     run_guard, GuardConfig, GuardError, GuardRun,
 };
-use etl_monitor::{Monitor, MonitorReport};
+use etl_monitor::{Monitor, MonitorReport, StageCount};
 use etl_parse::{run_parse, ParseConfig, ParseError, ParseRun};
 use etl_stage::{
     db::{stored_source_hashes, StageDb},
@@ -660,7 +661,7 @@ pub fn run_pipeline(
     monitor.finish(config.discovered_at);
     let monitors = monitor.report();
 
-    Ok(PipelineRun {
+    let run = PipelineRun {
         custody,
         parse,
         extract,
@@ -674,7 +675,13 @@ pub fn run_pipeline(
         docs_quarantined,
         docs_failed,
         monitors,
-    })
+    };
+    // Signed run digest (B5): digest.txt + digest.json in the run
+    // dir, next to the run's other outputs. Written at run completion,
+    // after the receipt is sealed — the digest binds to the sealed
+    // manifest id, so it must come last.
+    write_run_digest(&config.run_dir, &run)?;
+    Ok(run)
 }
 
 /// Initialize a missing DB with the stage's own schema (production
@@ -1015,6 +1022,100 @@ pub fn run_summary(run: &PipelineRun) -> Value {
     // run's own receipts and counts — no second summary file.
     summary["monitors"] = serde_json::to_value(&run.monitors).unwrap_or(Value::Null);
     summary
+}
+
+/// The signed run digest (B5): what landed, what was rejected, and
+/// what to do next — built from the run's own sealed receipts and its
+/// five-pillar monitor report (reused as-is, never recomputed).
+/// Sealed by the run's EXISTING seal: the digest binds to the sealed
+/// pipeline receipt's `manifest_id` and carries its own receipt-style
+/// content hash (`digest_id`, see `etl-digest`).
+///
+/// Rejections are doc-level, matching the partition and the quality
+/// pillar by construction: quarantined docs (reasons from the
+/// monitor's quality details — one per quarantined doc, the single
+/// source) plus failed docs (most common embed-failure reason).
+/// This path writes no quarantine file — the reasons in the digest
+/// are the audit trail — so `rejects_file` is `None`. Chunk-level
+/// embed quarantines stay in `run_summary` (`embed_quarantined`);
+/// folding chunk counts into a doc-level total would misstate it.
+pub fn run_digest(run: &PipelineRun) -> RunDigest {
+    let stages: Vec<StageCount> = run
+        .receipt
+        .receipts
+        .iter()
+        .map(|r| StageCount {
+            stage: r.stage.clone(),
+            records_in: r.records_in,
+            records_out: r.records_out,
+            // Custody's input is the filesystem, not records (in 0);
+            // every other stage's in/out are the same unit.
+            comparable: r.records_in > 0,
+        })
+        .collect();
+    let landed = vec![
+        LandedCount { label: "docs discovered".to_string(), count: run.custody.discovered },
+        LandedCount { label: "docs indexed".to_string(), count: run.docs_indexed },
+        LandedCount { label: "docs skipped".to_string(), count: run.docs_skipped },
+        LandedCount { label: "chunks".to_string(), count: run.parse.chunks_total },
+        LandedCount { label: "entities".to_string(), count: run.extract.entities.len() as u64 },
+        LandedCount { label: "triples".to_string(), count: run.extract.triples.len() as u64 },
+        LandedCount { label: "embedded".to_string(), count: run.embed.outcomes.len() as u64 },
+        LandedCount { label: "staged".to_string(), count: run.stage.outcomes.len() as u64 },
+    ];
+    // Quarantine reasons: the monitor's quality details, one per
+    // quarantined doc (partition_docs is the single source — the
+    // counts sum to docs_quarantined exactly).
+    let mut rejections: Vec<Rejection> = Vec::new();
+    if let Some(reasons) = run.monitors.pillars.quality.details.get("reasons") {
+        if let Some(map) = reasons.as_object() {
+            for (reason, count) in map {
+                if let Some(n) = count.as_u64() {
+                    rejections.push(Rejection { reason: reason.clone(), count: n });
+                }
+            }
+        }
+    }
+    // Failed docs: the most common embed-failure reason, counted in
+    // docs (the partition's unit), not chunks.
+    if run.docs_failed > 0 {
+        let mut by_reason: HashMap<&str, u64> = HashMap::new();
+        for f in &run.embed.failed {
+            *by_reason.entry(f.reason.as_str()).or_default() += 1;
+        }
+        let top = by_reason
+            .iter()
+            .max_by(|(ra, ca), (rb, cb)| ca.cmp(cb).then(rb.cmp(ra)))
+            .map(|(r, _)| *r)
+            .unwrap_or("unknown embed failure");
+        rejections.push(Rejection {
+            reason: format!("embed failed: {top}"),
+            count: run.docs_failed,
+        });
+    }
+    RunDigest::seal(DigestInput {
+        run_id: run.receipt.run_id.clone(),
+        manifest_id: run.receipt.manifest_id.clone(),
+        manifest_valid: run.receipt.verify(),
+        stages,
+        landed,
+        rejected_total: run.docs_quarantined + run.docs_failed,
+        rejections,
+        rejects_file: None,
+        monitors: Some(run.monitors.clone()),
+    })
+}
+
+/// Write the digest twins (`digest.txt` + `digest.json`) into `dir`
+/// and return the sealed digest.
+pub fn write_run_digest(
+    dir: &std::path::Path,
+    run: &PipelineRun,
+) -> Result<RunDigest, PipelineError> {
+    let digest = run_digest(run);
+    etl_digest::write_digest(dir, &digest)
+        .map_err(|e| PipelineError::Io(format!("write digest in {}: {e}", dir.display())))?;
+    Ok(digest)
 }
 
 #[cfg(test)]
@@ -1459,6 +1560,121 @@ mod tests {
             run.monitors.pillars.quality.reason.contains("no content markers"),
             "reason carries the quarantine reason: {}",
             run.monitors.pillars.quality.reason
+        );
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    // B5 signed digest: run_pipeline writes digest.txt + digest.json
+    // into the run dir at completion; the digest shows the quarantine
+    // the standard fixture genuinely produces, seals, and agrees
+    // between its text and JSON twins.
+
+    #[test]
+    fn digest_on_standard_fixture_shows_the_quarantine() {
+        let run_dir = unique_temp_dir("digest-dirty");
+        let src = fixture_corpus(&run_dir);
+        let config = test_config(&run_dir, &src, "pipe-digest-dirty");
+        let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
+        let provider = FakeProvider::new(8);
+        let _guard = CwdGuard::enter(&run_dir);
+        let run = run_pipeline(&host, &config, &organelle_core_adapter::flow_context(), &provider)
+            .expect("pipeline runs");
+        assert_eq!(run.docs_quarantined, 1, "fixture quarantines 1 of 2 docs");
+        // The twins exist in the run dir.
+        let text = std::fs::read_to_string(run_dir.join("digest.txt"))
+            .expect("digest.txt written at run completion");
+        let json_text = std::fs::read_to_string(run_dir.join("digest.json"))
+            .expect("digest.json written at run completion");
+        let json: Value = serde_json::from_str(&json_text).expect("digest.json parses");
+        // The quarantine is in the digest, with its real reason.
+        assert_eq!(json["rejected_total"], 1);
+        assert_eq!(json["rejections"].as_array().expect("reasons").len(), 1);
+        assert!(
+            json["rejections"][0]["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no content markers"),
+            "reason: {}",
+            json["rejections"][0]["reason"]
+        );
+        assert_eq!(json["rejections"][0]["count"], 1);
+        assert_eq!(json["landed"][0]["label"], "docs discovered");
+        assert_eq!(json["landed"][0]["count"], 2);
+        assert_eq!(json["landed"][1]["label"], "docs indexed");
+        assert_eq!(json["landed"][1]["count"], 1);
+        // The digest is sealed by the run's seal: bound to the sealed
+        // manifest id, and its own content hash verifies.
+        assert_eq!(json["manifest_id"], run.receipt.manifest_id);
+        assert_eq!(json["manifest_valid"], true);
+        assert!(RunDigest::verify_json(&json), "digest seal verifies");
+        assert_eq!(json["worst"], "fail");
+        assert_eq!(json["monitors"]["pillars"]["quality"]["status"], "fail");
+        // The text twin shows the same quarantine, and the twins agree.
+        assert!(text.contains("total rejected: 1"), "{text}");
+        assert!(text.contains("unknown (no content markers) (x1)"), "{text}");
+        assert!(text.contains("docs discovered: 2"), "{text}");
+        assert!(text.contains("docs indexed: 1"), "{text}");
+        assert!(
+            etl_digest::verify_twins(&text, &json),
+            "text and JSON twins must carry the same numbers:\n{text}"
+        );
+        // Next steps name the quarantine.
+        assert!(
+            json["next_steps"]
+                .as_array()
+                .expect("next steps")
+                .iter()
+                .any(|s| s.as_str().unwrap_or("").contains("1 record rejected")),
+            "next steps: {}",
+            json["next_steps"]
+        );
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn digest_on_clean_run_shows_zero_rejections() {
+        let run_dir = unique_temp_dir("digest-clean");
+        let src = fixture_clean_corpus(&run_dir);
+        let config = test_config(&run_dir, &src, "pipe-digest-clean");
+        let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
+        let provider = FakeProvider::new(8);
+        let _guard = CwdGuard::enter(&run_dir);
+        let run = run_pipeline(&host, &config, &organelle_core_adapter::flow_context(), &provider)
+            .expect("pipeline runs");
+        assert_eq!(run.docs_quarantined, 0, "clean fixture quarantines nothing");
+        let text = std::fs::read_to_string(run_dir.join("digest.txt")).expect("digest.txt");
+        let json: Value = serde_json::from_str(
+            &std::fs::read_to_string(run_dir.join("digest.json")).expect("digest.json"),
+        )
+        .expect("digest.json parses");
+        assert_eq!(json["rejected_total"], 0);
+        assert_eq!(json["rejections"].as_array().expect("reasons").len(), 0);
+        assert_eq!(json["landed"][1]["count"], 2, "both docs indexed");
+        assert!(RunDigest::verify_json(&json), "clean digest seal verifies");
+        assert!(text.contains("total rejected: 0"), "{text}");
+        assert!(
+            text.contains("none — nothing was rejected or quarantined"),
+            "{text}"
+        );
+        assert!(
+            etl_digest::verify_twins(&text, &json),
+            "clean twins must agree:\n{text}"
+        );
+        // No quarantine next step on a clean run (the schema WARN step
+        // is still there — no contract in force — which is honest).
+        assert!(
+            !json["next_steps"]
+                .as_array()
+                .expect("next steps")
+                .iter()
+                .any(|s| s
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("quarantined")),
+            "next steps: {}",
+            json["next_steps"]
         );
         drop(_guard);
         let _ = std::fs::remove_dir_all(&run_dir);
