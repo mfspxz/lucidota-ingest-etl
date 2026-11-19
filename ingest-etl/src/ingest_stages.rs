@@ -19,6 +19,9 @@
 //! data files. Data files are byte-deterministic for identical input trees.
 
 use crate::{Check, Metrics, Record, Stage, StageError, StageKind, StageOutput};
+use etl_bounded_io::{
+    read_file_to_string_capped, BoundedReadError, DEFAULT_MAX_PROVIDER_BYTES,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -688,7 +691,9 @@ impl Stage for EmbedStage {
         // Resume path: if a pre-computed embeddings file was supplied, skip
         // the glue entirely and read it directly.
         let out_text = if let Some(ref ef) = self.embeddings_file {
-            fs::read_to_string(ef).map_err(|e| {
+            // Bounded (C2): provider output is capped; an oversized
+            // embeddings file fails cleanly, never OOMs.
+            read_file_to_string_capped(ef, DEFAULT_MAX_PROVIDER_BYTES).map_err(|e| {
                 StageError::Failed("embed".into(), format!("read embeddings_file: {e}"))
             })?
         } else {
@@ -706,7 +711,8 @@ impl Stage for EmbedStage {
                     format!("glue exited {status} (see stderr); retry trail in run log"),
                 ));
             }
-            fs::read_to_string(&out_path).map_err(|e| {
+            // Bounded (C2): glue output is provider output; capped.
+            read_file_to_string_capped(&out_path, DEFAULT_MAX_PROVIDER_BYTES).map_err(|e| {
                 StageError::Failed("embed".into(), format!("read output: {e}"))
             })?
         };
@@ -731,10 +737,23 @@ impl Stage for EmbedStage {
                 ),
             );
         }
-        let model_info: Value = serde_json::from_str(
-            &fs::read_to_string(&model_path).unwrap_or_else(|_| "{}".into()),
-        )
-        .unwrap_or(json!({}));
+        // Bounded (C2): the model sidecar is a small file the glue
+        // wrote. Missing/unreadable still falls back to {} (legacy
+        // behavior), but an oversized file fails closed — never
+        // silently swallowed, never OOMing.
+        let model_info: Value = match read_file_to_string_capped(
+            &model_path,
+            DEFAULT_MAX_PROVIDER_BYTES,
+        ) {
+            Ok(t) => serde_json::from_str(&t).unwrap_or(json!({})),
+            Err(e @ BoundedReadError::TooLarge { .. }) => {
+                return Err(StageError::Failed(
+                    "embed".into(),
+                    format!("read model file: {e}"),
+                ));
+            }
+            Err(_) => json!({}),
+        };
         let _ = fs::remove_file(&in_path);
         let _ = fs::remove_file(&out_path);
         let _ = fs::remove_file(&model_path);

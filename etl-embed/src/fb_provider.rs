@@ -13,7 +13,7 @@
 //!   `ProviderError`. ALL dropped: this file uses the REAL
 //!   `crate::provider` types (`EmbedRequest`/`EmbedResponse`/
 //!   `BatchOutcome`/`ProviderRejection`/`ProviderError`, incl. the
-//!   3-variant error with `QuotaExhausted`).
+//!   4-variant error with `QuotaExhausted` + `ResponseTooLarge`).
 //! - `FallbackProviderConfig` is the U2 shape (provider/batch/pace/
 //!   workers/input_type + `live_defaults` + `validate`); U1's config
 //!   (`skip_file`/`model_json`, no provider/input_type) is DROPPED.
@@ -50,6 +50,10 @@
 //! done ids anyway gets no rows for them, and the flow's accounting
 //! will not hold for that call. This is by design, not a bug.
 
+use etl_bounded_io::{
+    capped_lines, capture_output_bounded, read_file_capped, read_file_to_string_capped,
+    BoundedReadError, DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_PROVIDER_BYTES,
+};
 use crate::provider::{
     BatchOutcome, EmbedProvider, EmbedRequest, EmbedResponse, ProviderError,
     ProviderRejection,
@@ -57,6 +61,7 @@ use crate::provider::{
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -120,6 +125,14 @@ pub struct FallbackProviderConfig {
     pub pace_secs: u64,
     pub workers: usize,
     pub input_type: String,
+    /// Max bytes for any single provider-output read (C2). Default
+    /// 64 MiB; 0 is rejected by `validate`.
+    #[serde(default = "default_max_provider_bytes")]
+    pub max_provider_bytes: u64,
+}
+
+fn default_max_provider_bytes() -> u64 {
+    DEFAULT_MAX_PROVIDER_BYTES
 }
 
 impl FallbackProviderConfig {
@@ -138,6 +151,7 @@ impl FallbackProviderConfig {
             pace_secs,
             workers: 1,
             input_type: input_type.to_string(),
+            max_provider_bytes: DEFAULT_MAX_PROVIDER_BYTES,
         }
     }
 
@@ -150,6 +164,9 @@ impl FallbackProviderConfig {
         }
         if self.input_type.is_empty() {
             return Err("input_type cannot be empty".into());
+        }
+        if self.max_provider_bytes == 0 {
+            return Err("max_provider_bytes must be > 0".into());
         }
         // pace_secs >= 0 is always true for u64
         Ok(())
@@ -214,14 +231,29 @@ impl RunScopedCheckpointState {
         let mut rejected_ids = BTreeSet::new();
 
         if run_skip_path.exists() {
-            let contents = std::fs::read_to_string(&run_skip_path).map_err(|e| {
+            // Streamed (C2): the skip file accumulates one line per
+            // embedded chunk across the whole run; a whole-file read
+            // is unbounded. The id sets are held in memory by design.
+            let f = std::fs::File::open(&run_skip_path).map_err(|e| {
                 permanent(format!(
                     "failed to read skip file {}: {}",
                     run_skip_path.display(),
                     e
                 ))
             })?;
-            for line in contents.lines() {
+            let lines = capped_lines(
+                BufReader::new(f),
+                DEFAULT_MAX_LINE_BYTES,
+                &run_skip_path.display().to_string(),
+            );
+            for line in lines {
+                let line = line.map_err(|e| match e {
+                    BoundedReadError::TooLarge { .. } => ProviderError::from(e),
+                    other => permanent(format!(
+                        "failed to read skip file {}: {other}",
+                        run_skip_path.display()
+                    )),
+                })?;
                 let line = line.trim();
                 if line.is_empty() {
                     continue;
@@ -425,6 +457,16 @@ pub fn classify_subprocess_failure(
     code: Option<i32>,
     stderr: &str,
 ) -> ProviderError {
+    // Bounded-read failure inside the binary (C2): the provider
+    // returned more than the cap. Permanent, never retried — and
+    // checked FIRST, before the 429 sniff: a byte count or a path in
+    // the message could contain those digits.
+    if stderr.contains("bounded-read limit") {
+        return permanent(format!(
+            "fb-embed bounded-read failure: {}",
+            stderr.trim()
+        ));
+    }
     if code == Some(2) {
         return permanent(format!(
             "fb-embed exit 2 (configuration error): {}",
@@ -482,6 +524,9 @@ pub struct FbEmbedProvider {
     scratch_dir: PathBuf,
     call_seq: AtomicU64,
     checkpoint: Mutex<RunScopedCheckpointState>,
+    /// Max bytes for any single provider-output read (C2), from
+    /// [`FallbackProviderConfig::max_provider_bytes`].
+    max_provider_bytes: u64,
 }
 
 impl FbEmbedProvider {
@@ -538,6 +583,7 @@ impl FbEmbedProvider {
             scratch_dir,
             call_seq: AtomicU64::new(0),
             checkpoint: Mutex::new(checkpoint),
+            max_provider_bytes: cfg.max_provider_bytes,
         })
     }
 
@@ -590,15 +636,11 @@ impl FbEmbedProvider {
         PathBuf::from(format!("{}.rejected.jsonl", out_path.display()))
     }
 
-    /// Read the model.json dims field.
-    fn read_model_dims(model_json: &Path) -> Result<usize, ProviderError> {
-        let raw = std::fs::read_to_string(model_json).map_err(|e| {
-            permanent(format!(
-                "cannot read model.json {}: {}",
-                model_json.display(),
-                e
-            ))
-        })?;
+    /// Read the model.json dims field. Bounded (C2): model.json is a
+    /// small file the binary wrote; an oversized one is a broken
+    /// provider client.
+    fn read_model_dims(model_json: &Path, limit: u64) -> Result<usize, ProviderError> {
+        let raw = read_file_to_string_capped(model_json, limit)?;
         let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
             permanent(format!(
                 "model.json {} is not valid JSON: {}",
@@ -619,17 +661,15 @@ impl FbEmbedProvider {
     ///
     /// BUG FIX vs U1: reads the `"embedding"` key (what fb-embed
     /// actually emits), NOT `"vector"`.
+    ///
+    /// Bounded (C2): the output file is provider data; an oversized
+    /// one fails with `ResponseTooLarge`, never OOMs the stage.
     fn parse_out_file(
         out_path: &Path,
         default_model: &str,
+        limit: u64,
     ) -> Result<HashMap<String, EmbedResponse>, ProviderError> {
-        let raw = std::fs::read_to_string(out_path).map_err(|e| {
-            permanent(format!(
-                "cannot read fb-embed output {}: {}",
-                out_path.display(),
-                e
-            ))
-        })?;
+        let raw = read_file_to_string_capped(out_path, limit)?;
         let mut map: HashMap<String, EmbedResponse> = HashMap::new();
         for (lineno, line) in raw.lines().enumerate() {
             let line = line.trim();
@@ -713,22 +753,23 @@ impl FbEmbedProvider {
 
     /// Parse the rejected JSONL file into a map chunk_id -> rejection.
     /// Reasons pass through VERBATIM (G10: never substitute the 422 default).
+    /// Bounded (C2) like the output file.
     fn parse_rejected_file(
         rejected_path: &Path,
+        limit: u64,
     ) -> Result<HashMap<String, ProviderRejection>, ProviderError> {
         // A missing rejected file is treated as "no rejections" — but the
         // stub MUST write to `<out>.rejected.jsonl` so a wrong path fails the
         // set-equality check rather than silently reading "no rejections".
-        let raw = match std::fs::read_to_string(rejected_path) {
+        // An oversized file is fatal, never "no rejections".
+        let raw = match read_file_to_string_capped(rejected_path, limit) {
             Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
-            Err(e) => {
-                return Err(permanent(format!(
-                    "cannot read fb-embed rejected file {}: {}",
-                    rejected_path.display(),
-                    e
-                )))
+            Err(BoundedReadError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(HashMap::new())
             }
+            Err(e) => return Err(e.into()),
         };
         let mut map: HashMap<String, ProviderRejection> = HashMap::new();
         for (lineno, line) in raw.lines().enumerate() {
@@ -779,20 +820,18 @@ impl FbEmbedProvider {
     }
 
     /// Append the raw lines of `src` to `dst` (byte-preserving).
-    /// A missing `src` appends nothing.
-    fn append_file(src: &Path, dst: &Path) -> Result<(), ProviderError> {
+    /// A missing `src` appends nothing. Bounded (C2): `src` is a
+    /// per-call provider output file.
+    fn append_file(src: &Path, dst: &Path, limit: u64) -> Result<(), ProviderError> {
         use std::io::Write;
-        let raw = match std::fs::read(src) {
+        let raw = match read_file_capped(src, limit) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => {
-                return Err(permanent(format!(
-                    "cannot read {} to accumulate into {}: {}",
-                    src.display(),
-                    dst.display(),
-                    e
-                )))
+            Err(BoundedReadError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(())
             }
+            Err(e) => return Err(e.into()),
         };
         if raw.is_empty() {
             return Ok(());
@@ -906,13 +945,24 @@ impl EmbedProvider for FbEmbedProvider {
         // process-global.
         cmd.env("FB_EMBED_WORKERS", self.workers.to_string());
 
-        let output = cmd.output().map_err(|e| ProviderError::Retryable {
-            status: None,
-            detail: format!(
-                "failed to spawn fb-embed binary {}: {}",
-                self.binary.display(),
-                e
-            ),
+        let output = capture_output_bounded(
+            &mut cmd,
+            self.max_provider_bytes,
+            &format!("fb-embed {}", self.binary.display()),
+        )
+        .map_err(|e| match e {
+            // Bounded (C2): the child's stdout/stderr are provider
+            // output; Command::output() would buffer them unbounded.
+            // A flooding child fails with the named error, never OOMs.
+            BoundedReadError::TooLarge { .. } => ProviderError::from(e),
+            other => ProviderError::Retryable {
+                status: None,
+                detail: format!(
+                    "failed to spawn fb-embed binary {}: {}",
+                    self.binary.display(),
+                    other
+                ),
+            },
         })?;
 
         if !output.status.success() {
@@ -925,8 +975,8 @@ impl EmbedProvider for FbEmbedProvider {
         }
 
         // Exit 0 but unreadable output -> Permanent.
-        let out_map = Self::parse_out_file(&out_path, self.model)?;
-        let rejected_map = Self::parse_rejected_file(&rejected_path)?;
+        let out_map = Self::parse_out_file(&out_path, self.model, self.max_provider_bytes)?;
+        let rejected_map = Self::parse_rejected_file(&rejected_path, self.max_provider_bytes)?;
 
         // Set-equality check over SUBMITTED ids only: every submitted
         // chunk embedded or rejected, no unrequested chunk. Mismatch ->
@@ -968,7 +1018,7 @@ impl EmbedProvider for FbEmbedProvider {
         }
 
         // Verify per-call model.json dims against every returned vector.
-        let dims = Self::read_model_dims(&model_path)?;
+        let dims = Self::read_model_dims(&model_path, self.max_provider_bytes)?;
         for emb in out_map.values() {
             if emb.vector.len() != dims {
                 return Err(permanent(format!(
@@ -985,8 +1035,8 @@ impl EmbedProvider for FbEmbedProvider {
         // are durably in run_out_path.
         let run_out = checkpoint.run_out_path.clone();
         let run_rejected = Self::rejected_path(&run_out);
-        Self::append_file(&out_path, &run_out)?;
-        Self::append_file(&rejected_path, &run_rejected)?;
+        Self::append_file(&out_path, &run_out, self.max_provider_bytes)?;
+        Self::append_file(&rejected_path, &run_rejected, self.max_provider_bytes)?;
 
         // Record ids in the checkpoint (appends to the skip file).
         let embedded_ids: Vec<String> = out_map.keys().cloned().collect();
@@ -1084,6 +1134,7 @@ mod tests {
             pace_secs: 0,
             workers: 2,
             input_type: "passage".to_string(),
+            max_provider_bytes: DEFAULT_MAX_PROVIDER_BYTES,
         }
     }
 
@@ -1171,6 +1222,25 @@ exit 2
     const STUB_EXIT_429: &str = r#"#!/bin/sh
 echo "[fb_embed] attempt 6: HTTP 429 Too Many Requests" >&2
 exit 1
+"#;
+
+    // Stub that writes an oversized output file (C2): 4 KiB of padding
+    // where the test cap is 1 KiB. The provider must fail cleanly with
+    // ResponseTooLarge, never OOM.
+    const STUB_OVERSIZED_OUT: &str = r#"#!/bin/sh
+set -e
+OUT="$3"
+MODEL_JSON="$4"
+printf '{"provider":"gemini","model":"gemini-embedding-001","dims":3}' > "$MODEL_JSON"
+: > "$OUT.rejected.jsonl"
+head -c 4096 /dev/zero | tr '\0' 'x' > "$OUT"
+"#;
+
+    // Stub that floods stderr forever (C2): the bounded capture must
+    // kill it and fail cleanly instead of buffering forever.
+    const STUB_FLOOD_STDERR: &str = r#"#!/bin/sh
+yes "flooding stderr" | head -c 100000 >&2
+exit 0
 "#;
 
     // Stub that omits one chunk (set-equality failure).
@@ -1343,6 +1413,55 @@ done < "$IN"
             other => panic!("expected Permanent, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_provider_output_fails_cleanly() {
+        // REQUIRED (C2): a provider returning more than the cap fails
+        // with the named ResponseTooLarge error, not a crash and not
+        // an OOM. The stub writes 4 KiB; the cap is 1 KiB.
+        let dir = tmpdir("oversized-out");
+        let stub = write_stub(&dir, "fb-embed", STUB_OVERSIZED_OUT);
+        let mut cfg = make_cfg();
+        cfg.max_provider_bytes = 1024;
+        let p = make_provider(&dir, &stub, cfg);
+        match p.embed_batch(&make_items()) {
+            Err(ProviderError::ResponseTooLarge { what, limit }) => {
+                assert_eq!(limit, 1024);
+                assert!(what.contains("out.jsonl"), "what names the file: {what}");
+            }
+            other => panic!("expected ResponseTooLarge, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flooding_child_stderr_fails_cleanly() {
+        // C2: a child flooding stderr is killed at the cap and fails
+        // with the named error instead of buffering forever.
+        let dir = tmpdir("flood-stderr");
+        let stub = write_stub(&dir, "fb-embed", STUB_FLOOD_STDERR);
+        let mut cfg = make_cfg();
+        cfg.max_provider_bytes = 1024;
+        let p = make_provider(&dir, &stub, cfg);
+        assert!(matches!(
+            p.embed_batch(&make_items()),
+            Err(ProviderError::ResponseTooLarge { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_read_stderr_classifies_permanent_not_retryable() {
+        // C2: a TooLarge failure inside the binary must not be
+        // retried, and must not be misread as a 429/400 by the
+        // substring classifier.
+        let err = classify_subprocess_failure(
+            FallbackProviderKind::Gemini,
+            Some(1),
+            "[fb_embed] FATAL: bounded read: provider response exceeds the 67108864-byte bounded-read limit",
+        );
+        assert!(matches!(err, ProviderError::Permanent { .. }));
     }
 
     #[test]

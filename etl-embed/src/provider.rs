@@ -43,9 +43,10 @@
 //! attempt — the retry budget lives in ONE place per provider, never
 //! multiplied across layers.
 
+use etl_bounded_io::{read_file_to_string_capped, DEFAULT_MAX_PROVIDER_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
 
@@ -146,6 +147,27 @@ pub enum ProviderError {
         detail: String,
         provider: String,
     },
+    /// A provider output file (or subprocess stream) exceeded the
+    /// bounded-read cap (C2 / R6 W6). Never retried: the same
+    /// provider returns the same oversized output. `what` names the
+    /// thing read; `limit` is the cap in bytes.
+    #[error("{what} exceeds the {limit}-byte bounded-read limit")]
+    ResponseTooLarge { what: String, limit: u64 },
+}
+
+impl From<etl_bounded_io::BoundedReadError> for ProviderError {
+    fn from(e: etl_bounded_io::BoundedReadError) -> Self {
+        match e {
+            etl_bounded_io::BoundedReadError::TooLarge { what, limit } => {
+                ProviderError::ResponseTooLarge { what, limit }
+            }
+            // A plain I/O or UTF-8 failure reading provider output is
+            // a broken provider client, not a transient failure.
+            other => ProviderError::Permanent {
+                detail: format!("bounded read failed: {other}"),
+            },
+        }
+    }
 }
 
 impl ProviderError {
@@ -273,6 +295,9 @@ pub struct NvEmbedProvider {
     /// collision-proof regardless).
     scratch_dir: PathBuf,
     call_seq: std::sync::atomic::AtomicU64,
+    /// Max bytes for any single provider-output read (C2). Default
+    /// 64 MiB; override with [`NvEmbedProvider::with_max_provider_bytes`].
+    max_provider_bytes: u64,
 }
 
 impl NvEmbedProvider {
@@ -294,7 +319,16 @@ impl NvEmbedProvider {
             input_type: input_type.to_string(),
             scratch_dir,
             call_seq: std::sync::atomic::AtomicU64::new(0),
+            max_provider_bytes: DEFAULT_MAX_PROVIDER_BYTES,
         }
+    }
+
+    /// Override the bounded-read cap for provider output files
+    /// (default 64 MiB). Primarily for tests; production keeps the
+    /// default.
+    pub fn with_max_provider_bytes(mut self, limit: u64) -> Self {
+        self.max_provider_bytes = limit;
+        self
     }
 
     /// Build from the environment: `NV_EMBED_BIN` must name the binary.
@@ -373,12 +407,10 @@ impl EmbedProvider for NvEmbedProvider {
             )));
         }
 
-        // Output file: one line per embedded chunk.
-        let out_text = std::fs::read_to_string(&out_path).map_err(|e| {
-            ProviderError::Permanent {
-                detail: format!("nv-embed exited 0 but {} is unreadable: {e}", out_path.display()),
-            }
-        })?;
+        // Output file: one line per embedded chunk. Bounded (C2):
+        // the binary's output is provider data; a malfunctioning
+        // binary must not OOM the stage.
+        let out_text = read_file_to_string_capped(&out_path, self.max_provider_bytes)?;
         let mut embedded = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for line in out_text.lines() {
@@ -413,30 +445,38 @@ impl EmbedProvider for NvEmbedProvider {
         }
 
         // Rejects file: 422 rows (may not exist when nothing rejected).
+        // Bounded (C2) like the output file; a missing file still
+        // means "no rejections", but an oversized one fails loudly.
         let mut rejected = Vec::new();
-        if let Ok(rej_text) = std::fs::read_to_string(&rejects_path) {
-            for line in rej_text.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
+        match read_file_to_string_capped(Path::new(&rejects_path), self.max_provider_bytes) {
+            Ok(rej_text) => {
+                for line in rej_text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let v: serde_json::Value =
+                        serde_json::from_str(line).map_err(|e| ProviderError::Permanent {
+                            detail: format!("nv-embed rejects line is not JSON: {e}"),
+                        })?;
+                    let chunk_id = v
+                        .get("chunk_id")
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let reason = v
+                        .get("reason")
+                        .and_then(|r| r.as_str())
+                        .unwrap_or("HTTP 422 content safety screening")
+                        .to_string();
+                    seen.insert(chunk_id.clone());
+                    rejected.push(ProviderRejection { chunk_id, reason });
                 }
-                let v: serde_json::Value =
-                    serde_json::from_str(line).map_err(|e| ProviderError::Permanent {
-                        detail: format!("nv-embed rejects line is not JSON: {e}"),
-                    })?;
-                let chunk_id = v
-                    .get("chunk_id")
-                    .and_then(|c| c.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let reason = v
-                    .get("reason")
-                    .and_then(|r| r.as_str())
-                    .unwrap_or("HTTP 422 content safety screening")
-                    .to_string();
-                seen.insert(chunk_id.clone());
-                rejected.push(ProviderRejection { chunk_id, reason });
             }
+            Err(e) if e.is_too_large() => return Err(e.into()),
+            // A missing (or otherwise unreadable) rejects file still
+            // means "no rejections" — only an oversized one is fatal.
+            Err(_) => {}
         }
 
         // Set-equality check: every requested chunk must be embedded or

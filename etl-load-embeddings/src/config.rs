@@ -22,6 +22,7 @@
 //! so this is a manual serializer), [`now_iso`] (UTC ISO-8601, Python
 //! `datetime.now(timezone.utc).isoformat()` shape).
 
+use etl_bounded_io::{BoundedReadError, DEFAULT_MAX_PROVIDER_BYTES};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -207,6 +208,8 @@ pub enum LoadError {
     Dedup(String),
     #[error("audit error: {0}")]
     Audit(String),
+    #[error("bounded read: {0}")]
+    BoundedRead(#[from] BoundedReadError),
     #[error("{0}")]
     Other(String),
 }
@@ -241,6 +244,16 @@ pub struct LoadConfig {
     /// Directory for rejected-model rows (<basename>.rejected.jsonl).
     /// Empty = <db_parent>/rejected at resolve.
     pub rejected_dir: PathBuf,
+    /// Max bytes for any single provider-output read (C2): a whole
+    /// manifest/model file, or a single line of a provider output
+    /// file. Default 64 MiB; 0 = use the default (normalized by
+    /// `resolve_defaults` and by `load_embeddings`).
+    #[serde(default = "default_max_provider_bytes")]
+    pub max_provider_bytes: u64,
+}
+
+fn default_max_provider_bytes() -> u64 {
+    DEFAULT_MAX_PROVIDER_BYTES
 }
 
 impl LoadConfig {
@@ -273,6 +286,7 @@ impl LoadConfig {
             batch_size: 500,
             manifest_path: None,
             rejected_dir: PathBuf::new(),
+            max_provider_bytes: DEFAULT_MAX_PROVIDER_BYTES,
         }
     }
 
@@ -289,6 +303,7 @@ impl LoadConfig {
             batch_size: 500,
             manifest_path: None,
             rejected_dir: PathBuf::new(),
+            max_provider_bytes: DEFAULT_MAX_PROVIDER_BYTES,
         }
     }
 
@@ -297,6 +312,9 @@ impl LoadConfig {
     pub fn resolve_defaults(&mut self) {
         if self.created_at.is_empty() {
             self.created_at = now_iso();
+        }
+        if self.max_provider_bytes == 0 {
+            self.max_provider_bytes = DEFAULT_MAX_PROVIDER_BYTES;
         }
         if self.rejected_dir.as_os_str().is_empty() {
             let parent = self

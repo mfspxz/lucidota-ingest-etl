@@ -75,10 +75,11 @@ use crate::provenance::{
     OutModelProvenance, ProvenanceReport, RejectedModelRow,
 };
 use crate::receipt::{file_hashes_for, write_receipt, DupeExample, ReceiptData};
+use etl_bounded_io::{capped_lines, DEFAULT_MAX_PROVIDER_BYTES};
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
@@ -269,12 +270,14 @@ fn resolve_line_model(
 }
 
 /// The first row model found in a file (scan at most 100 non-empty lines).
-/// Used by the pre-flight model-file cross-check.
-fn first_row_model(path: &Path) -> Result<Option<String>, LoadError> {
+/// Used by the pre-flight model-file cross-check. Lines are capped at
+/// `limit` bytes (C2): a single oversized provider-output line fails
+/// cleanly instead of OOMing.
+fn first_row_model(path: &Path, limit: u64) -> Result<Option<String>, LoadError> {
     let f = std::fs::File::open(path)?;
     let reader = BufReader::new(f);
     let mut scanned = 0;
-    for line in reader.lines() {
+    for line in capped_lines(reader, limit, &path.display().to_string()) {
         let line = line?;
         if line.trim().is_empty() {
             continue;
@@ -385,13 +388,15 @@ fn dedup_pre_pass(
     configured_model: Option<&str>,
     table: &HashMap<String, ProviderEntry>,
     conn: &rusqlite::Connection,
+    limit: u64,
 ) -> Result<PrePass, LoadError> {
     let mut incoming: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for ctx in file_ctxs {
         let f = std::fs::File::open(&ctx.path)?;
         let reader = BufReader::new(f);
         let mut line_no: u64 = 0;
-        for line in reader.lines() {
+        // Bounded (C2): per-line cap on provider output.
+        for line in capped_lines(reader, limit, &ctx.path.display().to_string()) {
             let line = line?;
             let this_line = line_no;
             line_no += 1;
@@ -473,6 +478,14 @@ pub fn load_embeddings(
     let mut check_order: Vec<String> = Vec::new();
     let table = provider_table_map();
     let configured_model = cfg.model.as_deref();
+    // Bounded reads (C2): a single cap for every provider-output read in
+    // this run — whole manifest/model files and one line of a provider
+    // output file. Zero (unset) means the 64 MiB default.
+    let max_bytes = if cfg.max_provider_bytes == 0 {
+        DEFAULT_MAX_PROVIDER_BYTES
+    } else {
+        cfg.max_provider_bytes
+    };
 
     // ---- manifest resolution (part of preflight) ----
     // --manifest given: load + validate. Absent: derive at load time for
@@ -480,7 +493,7 @@ pub fn load_embeddings(
     let manifest_path: Option<PathBuf> = cfg.manifest_path.clone();
     let mut derived_manifest_path: Option<PathBuf> = None;
     let manifest: Option<BoundaryManifest> = match &manifest_path {
-        Some(p) => Some(BoundaryManifest::load(p)?),
+        Some(p) => Some(BoundaryManifest::load(p, max_bytes)?),
         None => {
             let mut frozen: Vec<(PathBuf, u64)> = Vec::new();
             let mut fallback: Vec<PathBuf> = Vec::new();
@@ -505,7 +518,8 @@ pub fn load_embeddings(
                     .parent()
                     .map(|p| p.join("boundary-manifest-derived.json"))
                     .unwrap_or_else(|| PathBuf::from("boundary-manifest-derived.json"));
-                let (m, _) = derive_boundary_manifest(&frozen, &fallback, Some(&out))?;
+                let (m, _) =
+                    derive_boundary_manifest(&frozen, &fallback, Some(&out), max_bytes)?;
                 derived_manifest_path = Some(out);
                 Some(m)
             }
@@ -530,6 +544,7 @@ pub fn load_embeddings(
             path,
             manifest.as_ref(),
             configured_model,
+            max_bytes,
         ) {
             Ok(p) => p,
             Err((e, rej)) => {
@@ -545,8 +560,8 @@ pub fn load_embeddings(
         };
         // Sidecar model-file cross-check (fb files only, when the first row
         // model is known). A mismatch REJECTS the file (fail-closed).
-        if let Some(rows_model) = first_row_model(path)? {
-            if let Some(verdict) = check_model_files(path, &rows_model)
+        if let Some(rows_model) = first_row_model(path, max_bytes)? {
+            if let Some(verdict) = check_model_files(path, &rows_model, max_bytes)
                 .map_err(|e| LoadError::Provenance(e.to_string()))?
             {
                 if let ModelFileVerdict::PresentMismatch {
@@ -644,7 +659,10 @@ pub fn load_embeddings(
         for path in &cfg.input_text_files {
             let f = std::fs::File::open(path)?;
             let reader = BufReader::new(f);
-            for (i, line) in reader.lines().enumerate() {
+            // Bounded (C2): per-line cap on the input-text file.
+            for (i, line) in
+                capped_lines(reader, max_bytes, &path.display().to_string()).enumerate()
+            {
                 let line = line?;
                 if i % 500 != 0 {
                     continue;
@@ -697,6 +715,7 @@ pub fn load_embeddings(
         configured_model,
         &table,
         conn,
+        max_bytes,
     )?;
     let embeddings_before: u64 = prepass
         .existing
@@ -743,7 +762,8 @@ pub fn load_embeddings(
         let f = std::fs::File::open(&ctx.path)?;
         let reader = BufReader::new(f);
         let mut line_no: u64 = 0;
-        for line in reader.lines() {
+        // Bounded (C2): per-line cap on provider output.
+        for line in capped_lines(reader, max_bytes, &ctx.path.display().to_string()) {
             let line = line?;
             let this_line = line_no;
             line_no += 1;
@@ -1947,9 +1967,13 @@ mod tests {
         // Explicit manifest with N=2 (the loader's auto-derive would use
         // FROZEN_N[0]=2502 — wrong for this 5-line fixture).
         let manifest_path = dir.join("manifest.json");
-        let (manifest, _) =
-            derive_boundary_manifest(&[(shard.clone(), 2)], &[], Some(&manifest_path))
-                .unwrap();
+        let (manifest, _) = derive_boundary_manifest(
+            &[(shard.clone(), 2)],
+            &[],
+            Some(&manifest_path),
+            DEFAULT_MAX_PROVIDER_BYTES,
+        )
+        .unwrap();
         assert_eq!(manifest.files.len(), 1);
         let mut cfg = LoadConfig::mixed();
         cfg.db_path = db.clone();
@@ -2062,5 +2086,38 @@ mod tests {
         let o = ParametrizedLoad;
         assert_eq!(o.name(), "parametrized-load");
         assert_eq!(o.mutation_class(), MutationClass::Write);
+    }
+
+    #[test]
+    fn oversized_provider_line_fails_cleanly_not_oom() {
+        // C2: a 2 KiB provider-output line with a 1 KiB cap must fail
+        // with a named bounded-read error, not OOM and not a panic.
+        // With a configured model the preflight sample is skipped, so
+        // the cap trips in first_row_model (LoadError::BoundedRead).
+        let dir = tmpdir("oversize");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "hello");
+        let path = dir.join("in.jsonl");
+        // One line, ~2.1 KiB: a huge "text" field keeps it one JSON line.
+        let line = format!(
+            "{{\"chunk_id\":\"c1\",\"model\":\"{MISTRAL}\",\"embedding\":[1.0,0.0,0.0,0.0],\"text\":\"{}\"}}",
+            "x".repeat(2048)
+        );
+        write_jsonl(&path, &[line]);
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path];
+        cfg.max_provider_bytes = 1024;
+        let err = load_embeddings(&cfg, &mut conn).unwrap_err();
+        assert!(
+            err.to_string().contains("bounded-read limit"),
+            "expected a bounded-read error, got: {err}"
+        );
+        // Zero rows inserted: the cap trips before the load loop runs.
+        let count: i64 = conn
+            .query_row("select count(*) from embeddings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

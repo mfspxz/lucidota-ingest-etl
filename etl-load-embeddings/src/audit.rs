@@ -51,11 +51,12 @@ use crate::config::{provider_table, LoadError};
 use crate::dedup::DedupReport;
 use crate::manifest::BoundaryManifest;
 use crate::provenance::ModelFileVerdict;
+use etl_bounded_io::{capped_lines, read_file_capped, DEFAULT_MAX_PROVIDER_BYTES};
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 /// The authoritative audit SQL (corrected GROUP BY chunk_id, model).
@@ -282,11 +283,13 @@ pub fn audit_mixed_load(
 }
 
 /// Stream chunk_ids from a jsonl file (one {"chunk_id"} per line).
+/// Lines are capped at the default bounded-read limit (C2): the audit
+/// has no config, so the constant applies.
 fn read_chunk_ids(path: &Path) -> Result<Vec<String>, LoadError> {
     let f = std::fs::File::open(path)?;
     let reader = BufReader::new(f);
     let mut ids = Vec::new();
-    for line in reader.lines() {
+    for line in capped_lines(reader, DEFAULT_MAX_PROVIDER_BYTES, &path.display().to_string()) {
         let line = line?;
         let line = line.trim();
         if line.is_empty() {
@@ -465,7 +468,10 @@ pub fn write_dedup_report(report: &DedupAuditReport, path: &Path) -> Result<Stri
 }
 
 pub fn read_dedup_report(path: &Path) -> Result<DedupAuditReport, ReportError> {
-    let bytes = std::fs::read(path).map_err(|e| ReportError::Io(e.to_string()))?;
+    // Bounded (C2): the report is a small JSON file; an oversized one
+    // fails cleanly instead of OOMing.
+    let bytes = read_file_capped(path, DEFAULT_MAX_PROVIDER_BYTES)
+        .map_err(|e| ReportError::Io(e.to_string()))?;
     serde_json::from_slice(&bytes).map_err(|e| ReportError::Serde(e.to_string()))
 }
 
@@ -631,8 +637,9 @@ impl Organelle for MixedLoadAudit {
                     .collect()
             })
             .unwrap_or_default();
-        let manifest = BoundaryManifest::load(Path::new(manifest_path))
-            .map_err(|e| OrganelleError::ExecutionFailed(format!("manifest: {e}")))?;
+        let manifest =
+            BoundaryManifest::load(Path::new(manifest_path), DEFAULT_MAX_PROVIDER_BYTES)
+                .map_err(|e| OrganelleError::ExecutionFailed(format!("manifest: {e}")))?;
         let conn = rusqlite::Connection::open(db_path)
             .map_err(|e| OrganelleError::ExecutionFailed(format!("open db: {e}")))?;
         let data = audit_mixed_load(&conn, &shard_files, &manifest)

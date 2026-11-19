@@ -52,10 +52,13 @@
 
 use crate::config::{lookup_provider_by_model, sha256_file};
 use crate::manifest::BoundaryManifest;
+use etl_bounded_io::{
+    read_file_to_string_capped, read_line_capped, BoundedReadError, DEFAULT_MAX_PROVIDER_BYTES,
+};
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Provenance of the per-row model for an .out/.tmp file.
@@ -90,6 +93,8 @@ pub enum ProvenanceError {
     ModelFileCorruption(String),
     #[error("io error: {0}")]
     Io(String),
+    #[error("bounded read: {0}")]
+    BoundedRead(#[from] BoundedReadError),
 }
 
 impl From<ProvenanceError> for crate::config::LoadError {
@@ -184,7 +189,9 @@ fn keys_of(raw: &str) -> Option<Vec<String>> {
 /// Never reads the whole file: first = the first non-empty line; middle =
 /// seek to size/2, discard the partial line, read the next full line; last =
 /// seek to size-1MB, read to end, take the last complete line.
-pub fn sample_row_keys(path: &Path) -> Result<SampledKeys, ProvenanceError> {
+/// Every line read is capped at `limit` bytes (C2): a single
+/// oversized provider-output line fails cleanly instead of OOMing.
+pub fn sample_row_keys(path: &Path, limit: u64) -> Result<SampledKeys, ProvenanceError> {
     let file_str = path.display().to_string();
     let map_err = |e: std::io::Error| ProvenanceError::OutRead {
         file: file_str.clone(),
@@ -204,7 +211,7 @@ pub fn sample_row_keys(path: &Path) -> Result<SampledKeys, ProvenanceError> {
         let mut line = String::new();
         for _ in 0..100 {
             line.clear();
-            let n = reader.read_line(&mut line).map_err(map_err)?;
+            let n = read_line_capped(&mut reader, &mut line, limit, &file_str)?;
             if n == 0 {
                 break;
             }
@@ -222,11 +229,11 @@ pub fn sample_row_keys(path: &Path) -> Result<SampledKeys, ProvenanceError> {
         f.seek(SeekFrom::Start(size / 2)).map_err(map_err)?;
         let mut reader = BufReader::new(f.try_clone().map_err(map_err)?);
         let mut discard = String::new();
-        reader.read_line(&mut discard).map_err(map_err)?;
+        read_line_capped(&mut reader, &mut discard, limit, &file_str)?;
         let mut line = String::new();
         for _ in 0..10 {
             line.clear();
-            let n = reader.read_line(&mut line).map_err(map_err)?;
+            let n = read_line_capped(&mut reader, &mut line, limit, &file_str)?;
             if n == 0 {
                 break;
             }
@@ -241,6 +248,8 @@ pub fn sample_row_keys(path: &Path) -> Result<SampledKeys, ProvenanceError> {
     // LAST: seek to size-1MB (or 0), read to end, take the last complete line.
     // (If the seek landed mid-file, the first line read is a fragment — skip
     // it; if it landed at 0, all lines are complete.)
+    // Bounded by construction (C2): the seek window is TAIL_WINDOW, so
+    // at most 1 MiB past the seek point is ever read here.
     let mut last: Option<Vec<String>> = None;
     {
         const TAIL_WINDOW: u64 = 1024 * 1024;
@@ -276,6 +285,7 @@ pub fn check_out_provenance(
     out_path: &Path,
     manifest: Option<&BoundaryManifest>,
     configured_model: Option<&str>,
+    limit: u64,
 ) -> Result<OutModelProvenance, ProvenanceError> {
     let basename = out_path
         .file_name()
@@ -290,7 +300,7 @@ pub fn check_out_provenance(
     if configured_model.is_some() {
         return Ok(OutModelProvenance::ConfiguredModel);
     }
-    let samples = sample_row_keys(out_path)?;
+    let samples = sample_row_keys(out_path, limit)?;
     if samples.any_has_model() {
         Ok(OutModelProvenance::RowField)
     } else {
@@ -308,12 +318,13 @@ pub fn check_out_provenance_with_rejection(
     out_path: &Path,
     manifest: Option<&BoundaryManifest>,
     configured_model: Option<&str>,
+    limit: u64,
 ) -> Result<OutModelProvenance, (ProvenanceError, FileRejection)> {
-    match check_out_provenance(out_path, manifest, configured_model) {
+    match check_out_provenance(out_path, manifest, configured_model, limit) {
         Ok(p) => Ok(p),
         Err(e) => {
             let sha = sha256_file(out_path).unwrap_or_default();
-            let samples = sample_row_keys(out_path).unwrap_or_default();
+            let samples = sample_row_keys(out_path, limit).unwrap_or_default();
             let rej = FileRejection {
                 path: out_path.display().to_string(),
                 sha256: sha,
@@ -353,6 +364,8 @@ pub enum ModelFileError {
     Corruption(String),
     #[error("Invalid model: {0} not in provider table")]
     InvalidModel(String),
+    #[error("bounded read: {0}")]
+    BoundedRead(#[from] BoundedReadError),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -391,8 +404,10 @@ impl ModelFileTolerance {
     pub fn cross_check_model_file(
         model_file: &Path,
         rows_model: &str,
+        limit: u64,
     ) -> Result<ModelFileVerdict, ModelFileError> {
-        let content = std::fs::read_to_string(model_file)?;
+        // Bounded (C2): model.json is a small file the binary wrote.
+        let content = read_file_to_string_capped(model_file, limit)?;
         let json: ModelFileContent = serde_json::from_str(&content)?;
         if json.model == rows_model {
             Ok(ModelFileVerdict::PresentMatch {
@@ -440,6 +455,7 @@ pub fn shard_of(basename: &str) -> Option<String> {
 pub fn check_model_files(
     input_path: &Path,
     rows_model: &str,
+    limit: u64,
 ) -> Result<Option<ModelFileVerdict>, ModelFileError> {
     let basename = input_path
         .file_name()
@@ -458,9 +474,10 @@ pub fn check_model_files(
         return Ok(Some(ModelFileVerdict::Absent));
     }
     // Read ALL candidates: disagreement between model files is corruption.
+    // Bounded (C2): model files are small files the binary wrote.
     let mut models: Vec<(PathBuf, String)> = Vec::new();
     for c in &candidates {
-        let content = std::fs::read_to_string(c)?;
+        let content = read_file_to_string_capped(c, limit)?;
         let json: ModelFileContent = serde_json::from_str(&content)?;
         models.push((c.clone(), json.model));
     }
@@ -477,7 +494,7 @@ pub fn check_model_files(
         }
     }
     let verdict =
-        ModelFileTolerance::cross_check_model_file(&models[0].0, rows_model)?;
+        ModelFileTolerance::cross_check_model_file(&models[0].0, rows_model, limit)?;
     Ok(Some(verdict))
 }
 
@@ -518,7 +535,7 @@ impl Organelle for ForwardModelRule {
             .ok_or_else(|| OrganelleError::ExecutionFailed("missing out_path".into()))?;
         let manifest = match req.get("manifest_path").and_then(|v| v.as_str()) {
             Some(mp) => Some(
-                BoundaryManifest::load(Path::new(mp))
+                BoundaryManifest::load(Path::new(mp), DEFAULT_MAX_PROVIDER_BYTES)
                     .map_err(|e| OrganelleError::ExecutionFailed(format!("manifest: {e}")))?,
             ),
             None => None,
@@ -529,6 +546,7 @@ impl Organelle for ForwardModelRule {
             out_p,
             manifest.as_ref(),
             configured_model,
+            DEFAULT_MAX_PROVIDER_BYTES,
         ) {
             Ok(p) => serde_json::json!({
                 "rule": FORWARD_RULE_VERBATIM,
@@ -587,14 +605,19 @@ mod tests {
             "a.out",
             "{\"text\":\"x\"}\n{\"text\":\"y\"}\n{\"text\":\"z\"}\n",
         );
-        let err = check_out_provenance(&out, None, None).unwrap_err();
+        let err = check_out_provenance(&out, None, None, DEFAULT_MAX_PROVIDER_BYTES).unwrap_err();
         assert!(matches!(
             err,
             ProvenanceError::NoModelNoManifest { .. }
         ));
         // The rejection record is RETURNED (FB8-U4 dropped it).
-        let (_, rej) = check_out_provenance_with_rejection(&out, None, None)
-            .unwrap_err();
+        let (_, rej) = check_out_provenance_with_rejection(
+            &out,
+            None,
+            None,
+            DEFAULT_MAX_PROVIDER_BYTES,
+        )
+        .unwrap_err();
         assert!(rej.path.contains("a.out"));
         assert!(!rej.sha256.is_empty());
         assert_eq!(rej.sampled_row_keys.len(), 3);
@@ -610,7 +633,7 @@ mod tests {
             "b.out",
             "{\"model\":\"embed-english-v3.0\",\"text\":\"x\"}\n{\"model\":\"gemini-embedding-001\",\"text\":\"y\"}\n{\"model\":\"gemini-embedding-001\",\"text\":\"z\"}\n",
         );
-        let prov = check_out_provenance(&out, None, None).unwrap();
+        let prov = check_out_provenance(&out, None, None, DEFAULT_MAX_PROVIDER_BYTES).unwrap();
         assert_eq!(prov, OutModelProvenance::RowField);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -619,7 +642,9 @@ mod tests {
     fn configured_model_beats_sampling() {
         let dir = tmpdir("cfgmodel");
         let out = write_file(&dir, "c.out", "{\"text\":\"x\"}\n{\"text\":\"y\"}\n");
-        let prov = check_out_provenance(&out, None, Some("mistral-embed")).unwrap();
+        let prov =
+            check_out_provenance(&out, None, Some("mistral-embed"), DEFAULT_MAX_PROVIDER_BYTES)
+                .unwrap();
         assert_eq!(prov, OutModelProvenance::ConfiguredModel);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -659,11 +684,13 @@ mod tests {
             "fb.out",
             "{\"model\":\"mistral-embed\",\"text\":\"x\"}\n",
         );
-        let prov = check_out_provenance(&out, Some(&manifest), None).unwrap();
+        let prov =
+            check_out_provenance(&out, Some(&manifest), None, DEFAULT_MAX_PROVIDER_BYTES).unwrap();
         assert_eq!(prov, OutModelProvenance::RowField);
         // And a covered file resolves to PerFileManifest.
         let out2 = write_file(&dir, "other.out", "{\"text\":\"x\"}\n");
-        let prov2 = check_out_provenance(&out2, Some(&manifest), None).unwrap();
+        let prov2 =
+            check_out_provenance(&out2, Some(&manifest), None, DEFAULT_MAX_PROVIDER_BYTES).unwrap();
         assert_eq!(prov2, OutModelProvenance::PerFileManifest);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -683,7 +710,7 @@ mod tests {
             }
         }
         let out = write_file(&dir, "d.out", &content);
-        let samples = sample_row_keys(&out).unwrap();
+        let samples = sample_row_keys(&out, DEFAULT_MAX_PROVIDER_BYTES).unwrap();
         assert!(samples.any_has_model());
         assert!(samples.middle.is_some_and(|k| k.contains(&"model".to_string())));
         let _ = std::fs::remove_dir_all(&dir);
@@ -710,16 +737,18 @@ mod tests {
         writeln!(f, r#"{{"model": "mistral-embed"}}"#).unwrap();
         let input = dir.join("embed6_fb_out2.jsonl.tmp");
         std::fs::write(&input, b"").unwrap();
-        let v = check_model_files(&input, "mistral-embed").unwrap().unwrap();
+        let v = check_model_files(&input, "mistral-embed", DEFAULT_MAX_PROVIDER_BYTES)
+            .unwrap()
+            .unwrap();
         assert!(matches!(v, ModelFileVerdict::PresentMatch { .. }));
-        let v = check_model_files(&input, "gemini-embedding-001")
+        let v = check_model_files(&input, "gemini-embedding-001", DEFAULT_MAX_PROVIDER_BYTES)
             .unwrap()
             .unwrap();
         assert!(matches!(v, ModelFileVerdict::PresentMismatch { .. }));
         // No model file for shard 5 -> Absent.
         let input5 = dir.join("embed6_fb_out5.jsonl.tmp");
         std::fs::write(&input5, b"").unwrap();
-        let v = check_model_files(&input5, "gemini-embedding-001")
+        let v = check_model_files(&input5, "gemini-embedding-001", DEFAULT_MAX_PROVIDER_BYTES)
             .unwrap()
             .unwrap();
         assert!(matches!(v, ModelFileVerdict::Absent));
@@ -741,7 +770,7 @@ mod tests {
         .unwrap();
         let input = dir.join("embed6_fb_out2.jsonl.tmp");
         std::fs::write(&input, b"").unwrap();
-        let r = check_model_files(&input, "mistral-embed");
+        let r = check_model_files(&input, "mistral-embed", DEFAULT_MAX_PROVIDER_BYTES);
         assert!(matches!(r, Err(ModelFileError::Corruption(_))));
         let _ = std::fs::remove_dir_all(&dir);
     }

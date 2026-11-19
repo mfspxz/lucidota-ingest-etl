@@ -15,6 +15,7 @@ edition = "2021"
 
 [dependencies]
 organelle-core = { path = "../../organelle/core" }
+etl-bounded-io = { path = "../etl-bounded-io" }
 organelle-host = { path = "../../organelles/crates/organelle-host" }
 organelle-manifest = { path = "../../organelles/crates/organelle-manifest" }
 organelle-core-adapter = { path = "../organelle-core-adapter" }

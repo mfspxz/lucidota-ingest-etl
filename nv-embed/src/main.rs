@@ -24,13 +24,17 @@
 //! the batch is bisected recursively, offending singles are recorded
 //! to `<out>.rejected.jsonl` and never resubmitted.
 
+use etl_bounded_io::{
+    capped_lines, limit_from_env, read_to_end_capped, BoundedReadError, DEFAULT_MAX_LINE_BYTES,
+    DEFAULT_MAX_PROVIDER_BYTES,
+};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::ExitCode;
@@ -72,6 +76,36 @@ enum EmbedError {
     Io(#[from] std::io::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    /// A provider response (or a provider output file) exceeded the
+    /// bounded-read cap (C2). Fails the run cleanly — never retried
+    /// (the same provider returns the same oversized output).
+    #[error("bounded read: {0}")]
+    BoundedRead(#[from] BoundedReadError),
+}
+
+/// Max bytes for any single provider read (HTTP response, socket
+/// reply, file, line). Default 64 MiB; override with
+/// `NV_EMBED_MAX_RESPONSE_BYTES`.
+fn max_response_bytes() -> u64 {
+    limit_from_env(
+        "NV_EMBED_MAX_RESPONSE_BYTES",
+        DEFAULT_MAX_PROVIDER_BYTES,
+    )
+}
+
+/// Read an error response body, capped. A body that fails mid-read
+/// degrades to an empty body (the status code is the signal; the body
+/// is only diagnostic) — but an oversized body fails the call: the
+/// provider is malfunctioning and a retry would fetch the same body.
+fn error_body_text(resp: reqwest::blocking::Response) -> Result<String, EmbedError> {
+    match read_to_end_capped(resp, max_response_bytes(), "provider error response") {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes)
+            .chars()
+            .take(400)
+            .collect()),
+        Err(e) if e.is_too_large() => Err(e.into()),
+        Err(_) => Ok(String::new()),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -107,9 +141,15 @@ fn fetch_surrogate() -> Result<(String, Value), EmbedError> {
         .map_err(|e| EmbedError::Surrogate(format!("socket timeout: {e}")))?;
     conn.write_all(request.as_bytes())
         .map_err(|e| EmbedError::Surrogate(format!("socket write: {e}")))?;
-    let mut raw = Vec::new();
-    conn.read_to_end(&mut raw)
-        .map_err(|e| EmbedError::Surrogate(format!("socket read: {e}")))?;
+    // Bounded (C2): a malfunctioning authd must not OOM the embedder
+    // through an unbounded socket read.
+    let raw = read_to_end_capped(&mut conn, max_response_bytes(), "authd surrogate response")
+        .map_err(|e| match e {
+            BoundedReadError::Io { source, .. } => {
+                EmbedError::Surrogate(format!("socket read: {source}"))
+            }
+            other => EmbedError::BoundedRead(other),
+        })?;
     let text = String::from_utf8_lossy(&raw);
     let (_head, body) = text
         .split_once("\r\n\r\n")
@@ -209,18 +249,17 @@ fn call_with_retries(
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {
-                    let body: Value = resp.json().map_err(|e| {
+                    // Bounded (C2): read the body capped, then parse —
+                    // resp.json() would buffer an unbounded body.
+                    let bytes =
+                        read_to_end_capped(resp, max_response_bytes(), "provider response")?;
+                    let body: Value = serde_json::from_slice(&bytes).map_err(|e| {
                         EmbedError::BadResponse(format!("provider response was not valid JSON: {e}"))
                     })?;
                     return Ok((body, failed_attempts));
                 }
                 let code = status.as_u16();
-                let body_text = resp
-                    .text()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(400)
-                    .collect::<String>();
+                let body_text = error_body_text(resp)?;
                 eprintln!("[nv_embed] attempt {attempt}: HTTP {code}");
                 failed_attempts += 1;
                 if code == 422 {
@@ -271,11 +310,12 @@ fn pick_model(client: &Client) -> Result<String, EmbedError> {
         return Err(EmbedError::HttpAfterRetries {
             code: resp.status().as_u16(),
             attempts: 1,
-            body: resp.text().unwrap_or_default().chars().take(400).collect(),
+            body: error_body_text(resp)?,
         });
     }
-    let models: Value = resp
-        .json()
+    // Bounded (C2): read the body capped, then parse.
+    let bytes = read_to_end_capped(resp, max_response_bytes(), "models response")?;
+    let models: Value = serde_json::from_slice(&bytes)
         .map_err(|e| EmbedError::BadResponse(format!("models response not JSON: {e}")))?;
     let mut ids: Vec<String> = models
         .get("data")
@@ -429,22 +469,34 @@ struct BatchResult {
     retries: u32,
 }
 
-fn load_done_ids(path: &Path) -> HashSet<String> {
+/// Chunk ids already embedded in a `.tmp` / `.rejected.jsonl` file.
+/// Streams line-by-line with a per-line cap (C2): these files hold
+/// provider output and grow with the run, so a whole-file read is
+/// unbounded. A missing file means nothing done yet; an oversized line
+/// fails loudly — silently returning "nothing done" would resubmit
+/// every chunk and append duplicates to the checkpoint.
+fn load_done_ids(path: &Path) -> Result<HashSet<String>, EmbedError> {
     let mut ids = HashSet::new();
-    if let Ok(text) = fs::read_to_string(path) {
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(line) {
-                if let Some(id) = v.get("chunk_id").and_then(|c| c.as_str()) {
-                    ids.insert(id.to_string());
-                }
+    let Ok(f) = fs::File::open(path) else {
+        return Ok(ids);
+    };
+    for line in capped_lines(
+        BufReader::new(f),
+        DEFAULT_MAX_LINE_BYTES,
+        &path.display().to_string(),
+    ) {
+        let line = line?;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            if let Some(id) = v.get("chunk_id").and_then(|c| c.as_str()) {
+                ids.insert(id.to_string());
             }
         }
     }
-    ids
+    Ok(ids)
 }
 
 fn run() -> Result<(), EmbedError> {
@@ -477,8 +529,13 @@ fn run() -> Result<(), EmbedError> {
     };
     eprintln!("[nv_embed] model={model} batch_size={batch_size}");
 
+    // Streamed (C2): the input file holds every chunk to embed and
+    // grows with the corpus; a whole-file read doubles peak memory
+    // (the items vec already holds all chunks by design, for batching).
     let mut items: Vec<Item> = Vec::new();
-    for line in fs::read_to_string(&in_path)?.lines() {
+    let in_file = fs::File::open(&in_path)?;
+    for line in capped_lines(BufReader::new(in_file), DEFAULT_MAX_LINE_BYTES, &in_path) {
+        let line = line?;
         let line = line.trim();
         if !line.is_empty() {
             items.push(serde_json::from_str(line)?);
@@ -493,7 +550,7 @@ fn run() -> Result<(), EmbedError> {
 
     let tmp_path = format!("{out_path}.tmp");
     let rejects_path = format!("{out_path}.rejected.jsonl");
-    let mut done_ids = load_done_ids(Path::new(&tmp_path));
+    let mut done_ids = load_done_ids(Path::new(&tmp_path))?;
     if !done_ids.is_empty() {
         eprintln!(
             "[nv_embed] resuming: {} chunks already done",
@@ -501,7 +558,7 @@ fn run() -> Result<(), EmbedError> {
         );
     }
     // Already-rejected chunk_ids are never resubmitted.
-    done_ids.extend(load_done_ids(Path::new(&rejects_path)));
+    done_ids.extend(load_done_ids(Path::new(&rejects_path))?);
 
     let mut pending: Vec<(usize, Vec<Item>)> = Vec::new();
     for (bi, batch) in splits.iter().enumerate() {
@@ -627,10 +684,20 @@ fn run() -> Result<(), EmbedError> {
     }
     // All done: atomic rename to final path.
     fs::rename(&tmp_path, &out_path)?;
-    let out_text = fs::read_to_string(&out_path)?;
-    let out_lines: Vec<&str> = out_text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let dims = out_lines
-        .first()
+    // First non-empty line only (C2): the output file holds every
+    // embedding and can be gigabytes; only the first line's dims are
+    // needed here.
+    let out_file = fs::File::open(&out_path)?;
+    let mut first_line: Option<String> = None;
+    for line in capped_lines(BufReader::new(out_file), DEFAULT_MAX_LINE_BYTES, &out_path) {
+        let line = line?;
+        if !line.trim().is_empty() {
+            first_line = Some(line);
+            break;
+        }
+    }
+    let dims = first_line
+        .as_deref()
         .and_then(|l| serde_json::from_str::<Value>(l).ok())
         .and_then(|v| v.get("embedding")?.as_array().map(|a| a.len()))
         .unwrap_or(0);

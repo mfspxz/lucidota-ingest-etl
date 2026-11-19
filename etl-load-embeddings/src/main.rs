@@ -6,9 +6,14 @@
 //!   [--provider <name> | --model <model>] [--config <cfg>] [--dims <N>]
 //!   [--input-text <in.jsonl>...] [--created-at <ts>]
 //!   [--manifest <boundary-manifest.json>] [--rejected-dir <dir>]
-//!   [--batch-size <N>]
+//!   [--batch-size <N>] [--max-provider-bytes <N>]
 //!   <out1.jsonl> [out2.jsonl ...]
 //! ```
+//!
+//! - `--max-provider-bytes` caps any single provider-output read
+//!   (whole manifest/model file, or one line of a provider output
+//!   file). Default 64 MiB (67108864); an oversized read fails
+//!   cleanly with a bounded-read error, never OOMs (C2).
 //!
 //! - No `--provider`/`--model` = mixed mode: per-row model governs
 //!   (manifest cross-check or row field; FB7).
@@ -27,7 +32,7 @@ use etl_load_embeddings::{
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: etl-load-embeddings --db <working-copy.sqlite> [--provider <name> | --model <model>] [--config <cfg>] [--dims <N>] [--input-text <f>...] [--created-at <ts>] [--manifest <path>] [--rejected-dir <dir>] [--batch-size <N>] <out1.jsonl> [out2.jsonl ...]";
+const USAGE: &str = "usage: etl-load-embeddings --db <working-copy.sqlite> [--provider <name> | --model <model>] [--config <cfg>] [--dims <N>] [--input-text <f>...] [--created-at <ts>] [--manifest <path>] [--rejected-dir <dir>] [--batch-size <N>] [--max-provider-bytes <N>] <out1.jsonl> [out2.jsonl ...]";
 
 fn usage_error(msg: &str) -> ExitCode {
     eprintln!("error: {msg}\n{USAGE}");
@@ -46,6 +51,7 @@ fn main() -> ExitCode {
     let mut manifest: Option<PathBuf> = None;
     let mut rejected_dir: Option<PathBuf> = None;
     let mut batch_size: Option<usize> = None;
+    let mut max_provider_bytes: Option<u64> = None;
     let mut inputs: Vec<PathBuf> = Vec::new();
 
     let mut i = 0;
@@ -75,6 +81,14 @@ fn main() -> ExitCode {
             "--batch-size" => match take(&mut i).and_then(|v| v.parse().ok()) {
                 Some(n) => batch_size = Some(n),
                 None => return usage_error("--batch-size requires an integer value"),
+            },
+            "--max-provider-bytes" => match take(&mut i).and_then(|v| v.parse().ok()) {
+                Some(n) if n > 0 => max_provider_bytes = Some(n),
+                _ => {
+                    return usage_error(
+                        "--max-provider-bytes requires a positive integer value (bytes; default 67108864)",
+                    )
+                }
             },
             "--help" | "-h" => {
                 println!("{USAGE}");
@@ -143,6 +157,9 @@ fn main() -> ExitCode {
     }
     if let Some(n) = batch_size {
         cfg.batch_size = n;
+    }
+    if let Some(n) = max_provider_bytes {
+        cfg.max_provider_bytes = n;
     }
     cfg.resolve_defaults();
     if let Err(e) = cfg.validate() {

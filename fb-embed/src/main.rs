@@ -33,13 +33,17 @@
 //! output file (the `.tmp` checkpoint keeps completed batches for the
 //! next resume).
 
+use etl_bounded_io::{
+    capped_lines, limit_from_env, read_file_to_string_capped, read_to_end_capped,
+    BoundedReadError, DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_PROVIDER_BYTES,
+};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,6 +76,35 @@ enum EmbedError {
     Io(#[from] std::io::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    /// A provider response (or a provider output file) exceeded the
+    /// bounded-read cap (C2). Fails the run cleanly — never retried
+    /// (the same provider returns the same oversized output).
+    #[error("bounded read: {0}")]
+    BoundedRead(#[from] BoundedReadError),
+}
+
+/// Max bytes for any single provider read (HTTP response, file, line).
+/// Default 64 MiB; override with `FB_EMBED_MAX_RESPONSE_BYTES`.
+fn max_response_bytes() -> u64 {
+    limit_from_env(
+        "FB_EMBED_MAX_RESPONSE_BYTES",
+        DEFAULT_MAX_PROVIDER_BYTES,
+    )
+}
+
+/// Read an error response body, capped. A body that fails mid-read
+/// degrades to an empty body (the status code is the signal; the body
+/// is only diagnostic) — but an oversized body fails the call: the
+/// provider is malfunctioning and a retry would fetch the same body.
+fn error_body_text(resp: reqwest::blocking::Response) -> Result<String, EmbedError> {
+    match read_to_end_capped(resp, max_response_bytes(), "provider error response") {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes)
+            .chars()
+            .take(400)
+            .collect()),
+        Err(e) if e.is_too_large() => Err(e.into()),
+        Err(_) => Ok(String::new()),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -126,7 +159,9 @@ impl Provider {
         };
         let home = env::var("HOME").map_err(|_| EmbedError::Auth("HOME unset".into()))?;
         let key_path = format!("{home}/workspace/keys/{key_file}");
-        let key = fs::read_to_string(&key_path)
+        // Bounded (C2): a key file is small; an oversized one is a
+        // misconfiguration, not a key.
+        let key = read_file_to_string_capped(Path::new(&key_path), max_response_bytes())
             .map_err(|e| EmbedError::Auth(format!("cannot read {key_file}: {e}")))?
             .trim()
             .to_string();
@@ -248,18 +283,17 @@ fn call_with_retries(
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {
-                    let body: Value = resp.json().map_err(|e| {
+                    // Bounded (C2): read the body capped, then parse —
+                    // resp.json() would buffer an unbounded body.
+                    let bytes =
+                        read_to_end_capped(resp, max_response_bytes(), "provider response")?;
+                    let body: Value = serde_json::from_slice(&bytes).map_err(|e| {
                         EmbedError::BadResponse(format!("provider response was not valid JSON: {e}"))
                     })?;
                     return Ok((body, failed_attempts));
                 }
                 let code = status.as_u16();
-                let body_text = resp
-                    .text()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(400)
-                    .collect::<String>();
+                let body_text = error_body_text(resp)?;
                 eprintln!("[fb_embed:{}] attempt {attempt}: HTTP {code}", provider.model);
                 failed_attempts += 1;
                 if code == 400 {
@@ -391,22 +425,34 @@ struct BatchResult {
     retries: u32,
 }
 
-fn load_done_ids(path: &Path) -> HashSet<String> {
+/// Chunk ids already embedded in a `.tmp` / `.rejected.jsonl` /
+/// `--skip` file. Streams line-by-line with a per-line cap (C2):
+/// these files hold provider output and grow with the run, so a
+/// whole-file read is unbounded. A missing file means nothing done
+/// yet; an oversized line fails loudly — silently returning "nothing
+/// done" would resubmit every chunk and append duplicates.
+fn load_done_ids(path: &Path) -> Result<HashSet<String>, EmbedError> {
     let mut ids = HashSet::new();
-    if let Ok(text) = fs::read_to_string(path) {
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(line) {
-                if let Some(id) = v.get("chunk_id").and_then(|c| c.as_str()) {
-                    ids.insert(id.to_string());
-                }
+    let Ok(f) = fs::File::open(path) else {
+        return Ok(ids);
+    };
+    for line in capped_lines(
+        BufReader::new(f),
+        DEFAULT_MAX_LINE_BYTES,
+        &path.display().to_string(),
+    ) {
+        let line = line?;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            if let Some(id) = v.get("chunk_id").and_then(|c| c.as_str()) {
+                ids.insert(id.to_string());
             }
         }
     }
-    ids
+    Ok(ids)
 }
 
 fn run() -> Result<(), EmbedError> {
@@ -473,8 +519,13 @@ fn run() -> Result<(), EmbedError> {
         args[1], provider.model, batch_size, workers, skip_path
     );
 
+    // Streamed (C2): the input file holds every chunk to embed and
+    // grows with the corpus; a whole-file read doubles peak memory
+    // (the items vec already holds all chunks by design, for batching).
     let mut items: Vec<Item> = Vec::new();
-    for line in fs::read_to_string(&in_path)?.lines() {
+    let in_file = fs::File::open(&in_path)?;
+    for line in capped_lines(BufReader::new(in_file), DEFAULT_MAX_LINE_BYTES, &in_path) {
+        let line = line?;
         let line = line.trim();
         if !line.is_empty() {
             items.push(serde_json::from_str(line)?);
@@ -484,15 +535,15 @@ fn run() -> Result<(), EmbedError> {
 
     let tmp_path = format!("{out_path}.tmp");
     let rejects_path = format!("{out_path}.rejected.jsonl");
-    let mut done_ids = load_done_ids(Path::new(&tmp_path));
+    let mut done_ids = load_done_ids(Path::new(&tmp_path))?;
     if !done_ids.is_empty() {
         eprintln!("[fb_embed] resuming: {} chunks already done", done_ids.len());
     }
     // Already-rejected chunk_ids are never resubmitted.
-    done_ids.extend(load_done_ids(Path::new(&rejects_path)));
+    done_ids.extend(load_done_ids(Path::new(&rejects_path))?);
     // Chunk_ids already embedded by another provider are never resubmitted.
     if let Some(skip) = &skip_path {
-        let skipped = load_done_ids(Path::new(skip));
+        let skipped = load_done_ids(Path::new(skip))?;
         eprintln!("[fb_embed] skipping {} chunks from {skip}", skipped.len());
         done_ids.extend(skipped);
     }
@@ -615,10 +666,20 @@ fn run() -> Result<(), EmbedError> {
     }
     // All done: atomic rename to final path.
     fs::rename(&tmp_path, &out_path)?;
-    let out_text = fs::read_to_string(&out_path)?;
-    let out_lines: Vec<&str> = out_text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let dims = out_lines
-        .first()
+    // First non-empty line only (C2): the output file holds every
+    // embedding and can be gigabytes; only the first line's dims are
+    // needed here.
+    let out_file = fs::File::open(&out_path)?;
+    let mut first_line: Option<String> = None;
+    for line in capped_lines(BufReader::new(out_file), DEFAULT_MAX_LINE_BYTES, &out_path) {
+        let line = line?;
+        if !line.trim().is_empty() {
+            first_line = Some(line);
+            break;
+        }
+    }
+    let dims = first_line
+        .as_deref()
         .and_then(|l| serde_json::from_str::<Value>(l).ok())
         .and_then(|v| v.get("embedding")?.as_array().map(|a| a.len()))
         .unwrap_or(0);
