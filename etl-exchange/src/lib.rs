@@ -33,6 +33,7 @@ pub mod plan;
 pub mod providers;
 pub mod registry;
 pub mod registration;
+pub mod rpm;
 
 pub use availability::{
     AvailabilityEvent, AvailabilityLog, AvailabilityOutcome, AvailabilitySummary, LogError,
