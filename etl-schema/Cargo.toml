@@ -9,3 +9,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 thiserror = { workspace = true }
+# D5: sha256 for the per-batch content hash (egress.rs). Already in
+# the lock (workspace dep); no new external dependency.
+sha2 = { workspace = true }

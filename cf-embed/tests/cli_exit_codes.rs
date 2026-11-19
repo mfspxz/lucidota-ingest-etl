@@ -135,3 +135,41 @@ fn unwritable_output_exits_1() {
     ]);
     assert_eq!(out.status.code(), Some(1), "unwritable output must exit 1");
 }
+
+#[test]
+fn egress_gate_denies_without_opt_in() {
+    // D5: valid model + input + dummy key, no --allow-egress →
+    // exit 2 (usage) with the gate message — before any POST (the
+    // dummy key would 401 if a POST were attempted, so a 401 here
+    // would prove the gate did NOT fire). The output file is created
+    // but stays empty; no batches file is created.
+    let dir = tmpdir("gate");
+    let model = write_model(&dir, "@cf/baai/bge-m3", 1024);
+    let input = write_input(&dir);
+    let out_path = dir.join("out.jsonl");
+    let out = Command::new(bin())
+        .args([
+            input.to_str().unwrap(),
+            out_path.to_str().unwrap(),
+            model.to_str().unwrap(),
+        ])
+        .env("CF_AI_PROXY_KEY", "test-dummy-key")
+        .env_remove("CHIMNEY_ALLOW_EGRESS")
+        .output()
+        .expect("spawn cf-embed");
+    assert_eq!(out.status.code(), Some(2), "gate denial must exit 2");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("egress not allowed"), "{stderr:?}");
+    assert!(stderr.contains("Fix: "), "{stderr:?}");
+    assert!(stderr.contains("--allow-egress"), "{stderr:?}");
+    assert!(
+        !stderr.contains("400"),
+        "gate message must not trigger bisection: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("401"),
+        "a 401 would mean a POST was attempted: {stderr:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&out_path).unwrap(), "");
+    assert!(!dir.join("out.jsonl.batches.jsonl").exists());
+}

@@ -616,6 +616,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "etl-bounded-io",
+ "etl-schema",
  "etl-scrub",
  "reqwest",
  "serde",
@@ -1305,6 +1306,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
 ]
 
@@ -1356,6 +1358,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "etl-bounded-io",
+ "etl-schema",
  "etl-scrub",
  "reqwest",
  "serde",
@@ -2396,6 +2399,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "etl-bounded-io",
+ "etl-schema",
  "etl-scrub",
  "reqwest",
  "serde",

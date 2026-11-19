@@ -7,9 +7,25 @@
 //! binary and vice versa.
 //!
 //! CLI: `nv-embed <in.jsonl> <out.jsonl> <model.json> [model] [batch]
-//! [input_type]` — model defaults to `auto` (probe /v1/models),
-//! batch defaults to 24, input_type defaults to `passage`.
-//! Workers: `NV_EMBED_WORKERS` (default 6).
+//! [input_type] [--allow-egress]` — model defaults to `auto` (probe
+//! /v1/models), batch defaults to 24, input_type defaults to
+//! `passage`. Workers: `NV_EMBED_WORKERS` (default 6).
+//!
+//! Egress gate (CHIMNEY 10/10 D5): this binary sends chunk text
+//! off-box, so every run requires an explicit per-run opt-in —
+//! `--allow-egress`, or `CHIMNEY_ALLOW_EGRESS=1` in the environment.
+//! Without either, the run fails closed before any network call
+//! (before the model probe, before any credential is read), with a
+//! `Fix:` line naming the flag. There is no persistent allow.
+//!
+//! Per-batch receipts (D5): every batch sent records its provenance
+//! tuple — (provider, model revision, config, content hash) — in
+//! `model.json` (`egress_batches` array, plus `egress_opt_in`), checkpointed
+//! progressively to `<out>.batches.jsonl` (one line per completed
+//! batch, same discipline as the `.tmp` file) so a resumed run's
+//! `model.json` covers its failed predecessors' batches too. The
+//! tuple shape is the canonical [`etl_schema::egress::BatchProvenance`]
+//! (the loader's provenance shape at batch granularity).
 //!
 //! Auth: the NVIDIA key never touches this process. A surrogate token
 //! (`hsurr:*`) is fetched per attempt from authd over its Unix socket
@@ -34,10 +50,11 @@ use etl_bounded_io::{
     capped_lines, limit_from_env, read_to_end_capped, BoundedReadError, DEFAULT_MAX_LINE_BYTES,
     DEFAULT_MAX_PROVIDER_BYTES,
 };
+use etl_schema::{BatchProvenance, EgressBatch};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{BufReader, Write};
@@ -87,6 +104,14 @@ enum EmbedError {
     /// (the same provider returns the same oversized output).
     #[error("bounded read: {0}")]
     BoundedRead(#[from] BoundedReadError),
+    /// The per-run egress gate (D5): no `--allow-egress` and no
+    /// `CHIMNEY_ALLOW_EGRESS=1` — the run fails before any network
+    /// call. The message is the full denial text from
+    /// `etl_schema::egress::egress_denied_message` (what would have
+    /// left, where it would have gone, and a `Fix:` line naming the
+    /// flag); the Display is the message, verbatim.
+    #[error("{0}")]
+    EgressDenied(String),
 }
 
 /// Max bytes for any single provider read (HTTP response, socket
@@ -400,33 +425,67 @@ fn pick_model(client: &Client) -> Result<String, EmbedError> {
 // Batch embedding with 422 bisection (port of embed_texts)
 // ---------------------------------------------------------------------------
 
+/// The texts of a batch AS SENT to the provider: blank texts are sent
+/// as one space (the provider rejects empty strings). Shared by the
+/// send path and the provenance hash, so the hash covers exactly what
+/// left the box.
+fn sent_texts(batch: &[Item]) -> Vec<String> {
+    batch
+        .iter()
+        .map(|b| {
+            if b.text.trim().is_empty() {
+                " ".to_string()
+            } else {
+                b.text.clone()
+            }
+        })
+        .collect()
+}
+
 struct Embedder {
     // Owned clone: reqwest::Client is Arc-backed, cheap to clone, and
     // 'static so worker threads can hold it.
     client: Client,
     model: String,
     request_params: Value,
+    /// input_type sent to the API (passage/query) — also the
+    /// input_type in the batch provenance tuple's config string.
+    input_type: String,
 }
 
 impl Embedder {
     /// Embed one batch. On HTTP 422, bisect recursively until the
     /// offending text(s) are isolated; singles that 422 are rejected
     /// (recorded, not embedded) and the rest still embeds.
-    /// Returns (output lines, rejects, failed attempts).
+    /// Returns (output lines, rejects, failed attempts, provenance).
+    ///
+    /// The provenance tuple (D5) describes the batch AS QUEUED — its
+    /// content hash covers the full batch's texts as sent, even when
+    /// bisection re-sent them as smaller sub-batches — and its model
+    /// is the provider-returned revision from the first successful
+    /// response, or the requested model when every sub-batch was
+    /// rejected (no response arrived).
     fn embed_texts(
         &self,
         batch: &[Item],
-    ) -> Result<(Vec<String>, Vec<Reject>, u32), EmbedError> {
-        let texts: Vec<String> = batch
-            .iter()
-            .map(|b| {
-                if b.text.trim().is_empty() {
-                    " ".to_string()
-                } else {
-                    b.text.clone()
-                }
-            })
-            .collect();
+    ) -> Result<(Vec<String>, Vec<Reject>, u32, BatchProvenance), EmbedError> {
+        let texts = sent_texts(batch);
+        let (lines, rejects, retries, returned_model) = self.embed_inner(batch)?;
+        let model = returned_model.unwrap_or_else(|| self.model.clone());
+        let provenance =
+            BatchProvenance::for_batch("nvidia", &model, &self.input_type, &texts);
+        Ok((lines, rejects, retries, provenance))
+    }
+
+    /// The recursive worker: one provider call per (sub-)batch, with
+    /// 422 bisection. Returns the provider-returned model revision
+    /// from the first successful response (None when every sub-batch
+    /// was rejected).
+    fn embed_inner(
+        &self,
+        batch: &[Item],
+    ) -> Result<(Vec<String>, Vec<Reject>, u32, Option<String>), EmbedError> {
+        let texts = sent_texts(batch);
         let mut payload = self.request_params.clone();
         payload["input"] = json!(texts);
         match call_with_retries(&self.client, &format!("{BASE}/v1/embeddings"), &payload) {
@@ -441,16 +500,17 @@ impl Embedder {
                             model: self.model.clone(),
                         }],
                         0,
+                        None,
                     ));
                 }
                 let mid = batch.len() / 2;
-                let (l1, r1, t1) = self.embed_texts(&batch[..mid])?;
-                let (l2, r2, t2) = self.embed_texts(&batch[mid..])?;
+                let (l1, r1, t1, m1) = self.embed_inner(&batch[..mid])?;
+                let (l2, r2, t2, m2) = self.embed_inner(&batch[mid..])?;
                 let mut lines = l1;
                 lines.extend(l2);
                 let mut rejects = r1;
                 rejects.extend(r2);
-                return Ok((lines, rejects, t1 + t2));
+                return Ok((lines, rejects, t1 + t2, m1.or(m2)));
             }
             Err(e) => return Err(e),
         }
@@ -461,7 +521,7 @@ impl Embedder {
         batch: &[Item],
         resp: &Value,
         retries: u32,
-    ) -> Result<(Vec<String>, Vec<Reject>, u32), EmbedError> {
+    ) -> Result<(Vec<String>, Vec<Reject>, u32, Option<String>), EmbedError> {
         let data_owned = resp
             .get("data")
             .and_then(|d| d.as_array())
@@ -494,7 +554,7 @@ impl Embedder {
             );
         }
         thread::sleep(Duration::from_secs(PACE_SECONDS));
-        Ok((lines, vec![], retries))
+        Ok((lines, vec![], retries, Some(returned_model)))
     }
 }
 
@@ -503,9 +563,44 @@ impl Embedder {
 // ---------------------------------------------------------------------------
 
 struct BatchResult {
+    /// Zero-based index of the batch in the run's batching (input
+    /// order) — the envelope index for the provenance receipt.
+    batch_index: usize,
     lines: Vec<String>,
     rejects: Vec<Reject>,
     retries: u32,
+    /// The batch's provenance tuple (D5).
+    provenance: BatchProvenance,
+}
+
+/// Read the batches checkpoint back: one [`EgressBatch`] per line,
+/// deduped by batch_index (a re-sent batch overwrites — the later
+/// line wins), sorted by index. A corrupt line fails the run closed:
+/// the receipt is tampered with or the disk is failing, and silently
+/// dropping a batch's tuple would lie about what the run sent. The
+/// caller reads this BEFORE the `.tmp` rename, so the checkpoint
+/// stays resumable — the operator deletes the corrupt line (or the
+/// file; already-embedded batches are not re-sent, their tuples are
+/// lost) and re-runs.
+fn read_egress_batches(path: &Path) -> Result<Vec<EgressBatch>, EmbedError> {
+    let mut by_index: BTreeMap<usize, EgressBatch> = BTreeMap::new();
+    let f = fs::File::open(path)?;
+    for line in capped_lines(BufReader::new(f), DEFAULT_MAX_LINE_BYTES, &path.display().to_string())
+    {
+        let line = line?;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let entry: EgressBatch = serde_json::from_str(line).map_err(|e| {
+            EmbedError::Io(std::io::Error::other(format!(
+                "corrupt batches receipt {} line {line:?}: {e} Fix: delete the corrupt line (or the file — already-embedded batches are not re-sent, their tuples are lost) and re-run",
+                path.display()
+            )))
+        })?;
+        by_index.insert(entry.batch_index, entry);
+    }
+    Ok(by_index.into_values().collect())
 }
 
 /// Chunk ids already embedded in a `.tmp` / `.rejected.jsonl` file.
@@ -564,6 +659,11 @@ pub struct Args {
     /// input_type sent to the API (passage/query).
     #[arg(default_value = "passage")]
     pub input_type: String,
+    /// Per-run opt-in to send chunk text off-box (CHIMNEY 10/10 D5).
+    /// Without it (and without CHIMNEY_ALLOW_EGRESS=1) the run fails
+    /// closed before any network call. There is no persistent allow.
+    #[arg(long)]
+    pub allow_egress: bool,
 }
 
 /// CLI entry point shared by the `nv-embed` shim and `chimney nv-embed`.
@@ -591,6 +691,15 @@ fn take_job<T>(queue: &Mutex<VecDeque<T>>) -> Result<Option<T>, EmbedError> {
 }
 
 fn run(args: &Args) -> Result<(), EmbedError> {
+    // The egress gate (D5) is the FIRST check: no opt-in, no run —
+    // before the model probe, before any credential is read, before
+    // any file is touched. A run that fails here has made zero
+    // network calls by construction.
+    if !etl_schema::egress::egress_allowed(args.allow_egress) {
+        return Err(EmbedError::EgressDenied(
+            etl_schema::egress::egress_denied_message("nv-embed", "nvidia", HOST),
+        ));
+    }
     let in_path = args.in_path.clone();
     let out_path = args.out_path.clone();
     let model_path = args.model_path.clone();
@@ -634,7 +743,16 @@ fn run(args: &Args) -> Result<(), EmbedError> {
 
     let tmp_path = format!("{out_path}.tmp");
     let rejects_path = format!("{out_path}.rejected.jsonl");
-    let mut done_ids = load_done_ids(Path::new(&tmp_path))?;
+    let batches_path = format!("{out_path}.batches.jsonl");
+    let tmp_done = load_done_ids(Path::new(&tmp_path))?;
+    // Resume rule for the batches checkpoint (D5): a run resumes
+    // only when the `.tmp` holds completed batches. A fresh run to
+    // the same out path truncates a stale batches file from an
+    // earlier run — otherwise the new run's model.json would mix two
+    // runs' receipts. (A `.tmp` that exists but holds zero completed
+    // batches truncates a batches file that is empty anyway.)
+    let resuming = !tmp_done.is_empty();
+    let mut done_ids = tmp_done;
     if !done_ids.is_empty() {
         eprintln!(
             "[nv_embed] resuming: {} chunks already done",
@@ -674,6 +792,7 @@ fn run(args: &Args) -> Result<(), EmbedError> {
         client: client.clone(),
         model: model.clone(),
         request_params: request_params.clone(),
+        input_type: input_type.clone(),
     });
     let mut handles = Vec::new();
     for _ in 0..workers {
@@ -696,13 +815,15 @@ fn run(args: &Args) -> Result<(), EmbedError> {
                     return;
                 }
             };
-            let Some((_bi, batch)) = job else { return };
+            let Some((bi, batch)) = job else { return };
             let result = embedder
                 .embed_texts(&batch)
-                .map(|(lines, rejects, retries)| BatchResult {
+                .map(|(lines, rejects, retries, provenance)| BatchResult {
+                    batch_index: bi,
                     lines,
                     rejects,
                     retries,
+                    provenance,
                 });
             let fatal = result.is_err();
             if tx.send(result).is_err() {
@@ -724,6 +845,18 @@ fn run(args: &Args) -> Result<(), EmbedError> {
         .create(true)
         .append(true)
         .open(&rejects_path)?;
+    // Batches checkpoint (D5): one receipt line per completed batch,
+    // appended as batches complete — same progressive discipline as
+    // the `.tmp` file, so a killed run keeps its completed batches'
+    // receipts and a resumed run's model.json covers them.
+    let mut batches_f = if resuming {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&batches_path)?
+    } else {
+        fs::File::create(&batches_path)?
+    };
     let mut total_retries = 0u32;
     let mut total_rejects = 0usize;
     let mut completed = 0usize;
@@ -747,6 +880,16 @@ fn run(args: &Args) -> Result<(), EmbedError> {
                     writeln!(rej_f, "{}", serde_json::to_string(rej)?)?;
                 }
                 rej_f.flush()?;
+                // Every text the batch sent is either embedded or
+                // deterministically rejected — lines + rejects is the
+                // batch size, and the tuple covers all of it.
+                let entry = EgressBatch {
+                    batch_index: r.batch_index,
+                    chunks: r.lines.len() + r.rejects.len(),
+                    provenance: r.provenance,
+                };
+                writeln!(batches_f, "{}", serde_json::to_string(&entry)?)?;
+                batches_f.flush()?;
                 total_retries += r.retries;
                 total_rejects += r.rejects.len();
                 completed += 1;
@@ -771,11 +914,17 @@ fn run(args: &Args) -> Result<(), EmbedError> {
     }
     drop(out_f);
     drop(rej_f);
+    drop(batches_f);
     if let Some(e) = first_error {
         // Fail-closed: no rename, no model.json. The .tmp keeps every
-        // completed batch for the next resume.
+        // completed batch for the next resume, and the batches file
+        // keeps their receipts.
         return Err(e);
     }
+    // The batches receipt (this run's appends + any resumed batches)
+    // is read back BEFORE the rename: a corrupt receipt fails the run
+    // with the .tmp checkpoint still resumable.
+    let batches = read_egress_batches(Path::new(&batches_path))?;
     // All done: atomic rename to final path.
     fs::rename(&tmp_path, &out_path)?;
     // First non-empty line only (C2): the output file holds every
@@ -806,6 +955,11 @@ fn run(args: &Args) -> Result<(), EmbedError> {
         "retries": total_retries,
         "rejected": total_rejects,
         "request_params": request_params,
+        // D5: how this run opted into egress ("flag" / "env"), and
+        // one provenance tuple per batch sent (this run's batches +
+        // any resumed from the batches checkpoint).
+        "egress_opt_in": etl_schema::egress::egress_opt_in_source(args.allow_egress),
+        "egress_batches": batches,
     });
     fs::write(&model_path, serde_json::to_string_pretty(&model_info)? + "\n")?;
     eprintln!(
@@ -877,5 +1031,114 @@ mod tests {
         assert_eq!(take_job(&fresh).unwrap(), Some(7));
         assert_eq!(take_job(&fresh).unwrap(), Some(8));
         assert_eq!(take_job(&fresh).unwrap(), None);
+    }
+
+    // -- D5: egress gate + per-batch receipts ----------------------
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "nv_embed_d5_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn gate_denies_before_any_network_or_file_access() {
+        // D5: no opt-in → EgressDenied, before the model probe (auto
+        // would dial /v1/models), before any credential is read,
+        // before any file is touched. The error variant IS the proof:
+        // had the gate not fired, this run (model=auto) would have
+        // attempted the model probe and failed with a transport/auth
+        // error instead — and only after real network I/O.
+        // Precondition: the ambient environment must not set
+        // CHIMNEY_ALLOW_EGRESS (no test in this workspace sets it;
+        // the integration tests in tests/gate.rs control env
+        // explicitly per child process).
+        let dir = tmpdir("gate");
+        let args = Args {
+            // The input file need not exist: the gate fires first.
+            in_path: dir.join("in.jsonl").display().to_string(),
+            out_path: dir.join("out.jsonl").display().to_string(),
+            model_path: dir.join("model.json").display().to_string(),
+            model: "auto".to_string(),
+            batch: 24,
+            input_type: "passage".to_string(),
+            allow_egress: false,
+        };
+        let err = run(&args).unwrap_err();
+        assert!(matches!(err, EmbedError::EgressDenied(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("egress not allowed"), "{msg}");
+        assert!(msg.contains("integrate.api.nvidia.com"), "{msg}");
+        assert!(msg.contains("Fix: "), "{msg}");
+        assert!(msg.contains("--allow-egress"), "{msg}");
+        // Zero side effects: no output, no checkpoint, no receipts.
+        assert!(!dir.join("out.jsonl").exists());
+        assert!(!dir.join("out.jsonl.tmp").exists());
+        assert!(!dir.join("out.jsonl.batches.jsonl").exists());
+        assert!(!dir.join("model.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sent_texts_normalizes_blank_texts() {
+        let batch = vec![
+            Item {
+                chunk_id: "a".into(),
+                text: "hello".into(),
+            },
+            Item {
+                chunk_id: "b".into(),
+                text: "".into(),
+            },
+            Item {
+                chunk_id: "c".into(),
+                text: "   \n".into(),
+            },
+        ];
+        assert_eq!(sent_texts(&batch), vec!["hello", " ", " "]);
+    }
+
+    #[test]
+    fn batches_checkpoint_dedupes_and_sorts_by_index() {
+        let dir = tmpdir("batches");
+        let path = dir.join("out.batches.jsonl");
+        let entry = |i: usize, h: &str| EgressBatch {
+            batch_index: i,
+            chunks: 2,
+            provenance: BatchProvenance {
+                provider: "nvidia".into(),
+                model: "m".into(),
+                config: "m/passage/float32".into(),
+                content_hash: h.into(),
+            },
+        };
+        // Out of order + a duplicate index (the later line wins).
+        let lines = [entry(2, "c"), entry(0, "a"), entry(1, "b1"), entry(1, "b2")];
+        let mut text = String::new();
+        for e in &lines {
+            text.push_str(&serde_json::to_string(e).unwrap());
+            text.push('\n');
+        }
+        fs::write(&path, text).unwrap();
+        let back = read_egress_batches(&path).unwrap();
+        assert_eq!(back.len(), 3);
+        assert_eq!(back[0].batch_index, 0);
+        assert_eq!(back[1].batch_index, 1);
+        assert_eq!(back[1].provenance.content_hash, "b2");
+        assert_eq!(back[2].batch_index, 2);
+        // A corrupt line fails closed, with a recovery Fix.
+        fs::write(&path, "{not json\n").unwrap();
+        let err = read_egress_batches(&path).unwrap_err();
+        assert!(err.to_string().contains("corrupt batches receipt"), "{err}");
+        assert!(err.to_string().contains("Fix: "), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

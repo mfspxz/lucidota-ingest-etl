@@ -5,6 +5,19 @@
 //!          [--embed-bin <path>] [--model <nvidia-model|auto>]
 //!          [--max-file-bytes N] [--run-id ID] [--seed N]
 //!          [--exclude-dir <a,b>] [--embeddings-file <path>]
+//!          [--allow-egress]
+//!
+//! Egress gate (CHIMNEY 10/10 D5): embedding sends chunk text to
+//! NVIDIA, so an embed-enabled run requires an explicit per-run
+//! opt-in — `--allow-egress`, or `CHIMNEY_ALLOW_EGRESS=1` in the
+//! environment. Without either, the run fails closed before the
+//! pipeline starts (exit 2, with a `Fix:` line naming the flag).
+//! `--no-embed` runs and `--embeddings-file` runs send nothing
+//! off-box and never need the gate. The opt-in is forwarded to the
+//! spawned `nv-embed` as `--allow-egress` (its own gate would fail
+//! the run otherwise), and the per-batch provenance tuples the child
+//! reports land in `run-summary.json` (`egress_batches` +
+//! `egress_opt_in`, run-summary contract v1.1.0).
 //!
 //! Deterministic run-ids (CHIMNEY 10/10 D1): with no `--run-id`,
 //! the run-id is derived from the run inputs — canonical corpus
@@ -42,6 +55,7 @@
 //! same [`run`], so the two invocations cannot drift apart.
 
 use clap::Parser;
+use etl_schema::EgressBatch;
 use ingest_etl::ingest_stages::{
     resolve_nv_embed_bin, ChunkStage, EmbedStage, GraphStage, LoadStage, NormalizeStage,
     ValidateStage, WalkStage, CHUNK_OVERLAP, CHUNK_SIZE, MAX_FILE_BYTES,
@@ -51,6 +65,7 @@ use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use thiserror::Error;
 
@@ -142,6 +157,15 @@ pub struct Args {
     /// Pre-computed embeddings file to attach instead of embedding.
     #[arg(long)]
     pub embeddings_file: Option<PathBuf>,
+
+    /// Per-run opt-in to send chunk text off-box (CHIMNEY 10/10 D5).
+    /// Required when embedding is enabled (unless
+    /// CHIMNEY_ALLOW_EGRESS=1 is set); without either, the run fails
+    /// closed before the pipeline starts. `--no-embed` and
+    /// `--embeddings-file` runs never need it. There is no persistent
+    /// allow.
+    #[arg(long)]
+    pub allow_egress: bool,
 }
 
 /// Inputs to the deterministic run-id derivation (CHIMNEY 10/10
@@ -285,7 +309,28 @@ pub fn run(args: Args) -> ExitCode {
         seed,
         exclude_dir,
         embeddings_file,
+        allow_egress,
     } = args;
+    // The egress gate (D5) is the FIRST check: an embed-enabled run
+    // sends chunk text to NVIDIA, so it needs a per-run opt-in —
+    // `--allow-egress` or `CHIMNEY_ALLOW_EGRESS=1` — before the
+    // pipeline starts, before any file is touched. `--no-embed` runs
+    // and `--embeddings-file` runs send nothing off-box and never
+    // need the gate. The destination host is pinned to nv-embed's
+    // `BASE` (same rule as `chimney plan`'s endpoint table).
+    let needs_egress = !no_embed && embeddings_file.is_none();
+    let egress_opt_in = etl_schema::egress::egress_opt_in_source(allow_egress);
+    if needs_egress && egress_opt_in.is_none() {
+        eprintln!(
+            "{}",
+            etl_schema::egress::egress_denied_message(
+                "ingest",
+                "nvidia",
+                "integrate.api.nvidia.com"
+            )
+        );
+        return ExitCode::from(2);
+    }
     // The embed binary is resolved only when embedding is on: a
     // --no-embed run must not fail for want of nv-embed. An explicit
     // --embed-bin must be an existing file (same fail-closed rule as
@@ -368,6 +413,10 @@ pub fn run(args: Args) -> ExitCode {
     monitor.set_expected_order(&[
         "walk", "normalize", "chunk", "graph", "embed", "validate", "load",
     ]);
+    // D5: the per-batch egress tuples the embed stage collects from
+    // the child nv-embed's model.json, read after the pipeline and
+    // recorded in run-summary.json.
+    let egress_sink = Arc::new(Mutex::new(Vec::new()));
     let pipeline = Pipeline::new(&run_id)
         .monitored(monitor)
         .add(WalkStage {
@@ -389,6 +438,12 @@ pub fn run(args: Args) -> ExitCode {
             model: model.clone(),
             enabled: !no_embed,
             embeddings_file,
+            // The driver's gate decision, forwarded to the child as
+            // --allow-egress (D5). False on --no-embed /
+            // --embeddings-file runs — but the child is never spawned
+            // there anyway.
+            allow_egress: egress_opt_in.is_some(),
+            egress_sink: Some(Arc::clone(&egress_sink)),
         })
         .add(ValidateStage {
             embed_enabled: !no_embed,
@@ -424,6 +479,15 @@ pub fn run(args: Args) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // D5: the per-batch egress tuples the embed stage collected (empty
+    // when embedding was off or the resume path ran). A poisoned lock
+    // means a stage panicked while holding it — the pipeline would
+    // have failed already, so this is unreachable in practice; an
+    // empty receipt is the honest fallback, never a panic.
+    let egress_batches = egress_sink
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     // Post-pipeline outputs (manifest.json, run-params patch,
     // run-summary.json, signed digest, stdout): every failure here is
     // a typed IngestError (C9), never a panic, and exits 1.
@@ -437,6 +501,8 @@ pub fn run(args: Args) -> ExitCode {
         no_embed,
         &model,
         seed,
+        &egress_batches,
+        egress_opt_in,
         t0,
     ) {
         Ok(()) => ExitCode::SUCCESS,
@@ -464,6 +530,8 @@ fn finish(
     no_embed: bool,
     model: &str,
     seed: u64,
+    egress_batches: &[EgressBatch],
+    egress_opt_in: Option<&str>,
     t0: Instant,
 ) -> Result<(), IngestError> {
     if !manifest.verify() {
@@ -551,6 +619,11 @@ fn finish(
         "manifest_valid": manifest.verify(),
         "embed_enabled": !no_embed,
         "embed_model_requested": model,
+        // D5: how this run opted into egress ("flag" / "env" / null
+        // when nothing was sent), and one provenance tuple per batch
+        // of chunk text sent to the provider (run-summary v1.1.0).
+        "egress_opt_in": egress_opt_in,
+        "egress_batches": egress_batches,
         "files": count("files"),
         "chunks": count("chunks"),
         "entities": count("entities"),
@@ -737,6 +810,8 @@ mod tests {
             true,
             "auto",
             0,
+            &[],
+            None,
             Instant::now(),
         );
         assert!(out.is_ok(), "{out:?}");
@@ -759,6 +834,61 @@ mod tests {
                 .unwrap();
         assert_eq!(summary["manifest_valid"], true);
         assert_eq!(summary["run_id"], "run");
+        // D5: a --no-embed run sends nothing — null opt-in, no batches.
+        assert!(summary["egress_opt_in"].is_null(), "{summary}");
+        assert_eq!(summary["egress_batches"], json!([]), "{summary}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_records_egress_batches_in_run_summary() {
+        // D5: an embed-enabled run's per-batch tuples land in
+        // run-summary.json — and finish()'s own contract gate
+        // (run-summary v1.1.0) accepts them, or this errors.
+        let dir = unique_temp_dir("egress");
+        std::fs::write(dir.join("run-params.json"), "{}").unwrap();
+        let manifest = sealed_manifest();
+        let batches = vec![etl_schema::EgressBatch {
+            batch_index: 0,
+            chunks: 2,
+            provenance: etl_schema::BatchProvenance::for_batch(
+                "nvidia",
+                "nvidia/nemotron-3.5-embed-1b",
+                "passage",
+                &["hello".to_string(), "world".to_string()],
+            ),
+        }];
+        let out = finish(
+            "run",
+            "corpus",
+            Path::new("/root"),
+            &dir,
+            &manifest,
+            &[],
+            false,
+            "auto",
+            0,
+            &batches,
+            Some("flag"),
+            Instant::now(),
+        );
+        assert!(out.is_ok(), "{out:?}");
+        let summary: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("run-summary.json")).unwrap())
+                .unwrap();
+        assert_eq!(summary["egress_opt_in"], "flag");
+        assert_eq!(summary["embed_enabled"], true);
+        let eb = summary["egress_batches"].as_array().unwrap();
+        assert_eq!(eb.len(), 1);
+        assert_eq!(eb[0]["batch_index"], 0);
+        assert_eq!(eb[0]["chunks"], 2);
+        assert_eq!(eb[0]["provenance"]["provider"], "nvidia");
+        assert_eq!(eb[0]["provenance"]["model"], "nvidia/nemotron-3.5-embed-1b");
+        assert_eq!(eb[0]["provenance"]["config"], "nemotron-3.5-embed-1b/passage/float32");
+        assert_eq!(
+            eb[0]["provenance"]["content_hash"],
+            etl_schema::egress::batch_content_hash(&["hello", "world"])
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -780,6 +910,8 @@ mod tests {
             true,
             "auto",
             0,
+            &[],
+            None,
             Instant::now(),
         )
         .unwrap_err();
@@ -806,6 +938,8 @@ mod tests {
             true,
             "auto",
             0,
+            &[],
+            None,
             Instant::now(),
         )
         .unwrap_err();
@@ -830,6 +964,8 @@ mod tests {
             true,
             "auto",
             0,
+            &[],
+            None,
             Instant::now(),
         )
         .unwrap_err();
