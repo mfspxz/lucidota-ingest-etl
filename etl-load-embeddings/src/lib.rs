@@ -18,6 +18,9 @@
 //!   FB8-U2 model-file tolerance.
 //! - [`dedup`]: FB8 cross-model dedup (`plan_rank`, winner selection,
 //!   [`DedupReport`]).
+//! - [`per_row_dims`]: WO-FB9-U1 per-row dims rule (the row's own vector
+//!   length, validated against the provider table; model.json `dims` is
+//!   never an input).
 //! - [`checks`]: FB3-U4 scoped post-load checks (H9).
 //! - [`drain`]: FB3-U5 queue drain (writes the `config` column — the ONE
 //!   intentional DB divergence from the Python loader) + tasks verify.
@@ -38,6 +41,7 @@ pub mod dedup;
 pub mod drain;
 pub mod load;
 pub mod manifest;
+pub mod per_row_dims;
 pub mod provenance;
 pub mod receipt;
 
@@ -48,6 +52,7 @@ pub use dedup::*;
 pub use drain::*;
 pub use load::*;
 pub use manifest::*;
+pub use per_row_dims::*;
 pub use provenance::*;
 pub use receipt::*;
 

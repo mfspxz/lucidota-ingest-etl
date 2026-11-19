@@ -14,7 +14,7 @@
 //!   - [`FileBoundary`] { sha256, total_lines, ranges } (frozen files).
 //!   - [`GrowingFileEntry`] (fallback files: single model, growing).
 //!   - [`BoundaryManifest`] { version u32, derived_from, files,
-//!     fallback_single_model } — U1's shapes + U2's `derived_from` +
+//!     fallback_files } — U1's shapes + U2's `derived_from` +
 //!     fallback map.
 //!
 //! RECONCILIATION vs the factory units:
@@ -86,7 +86,10 @@ pub struct FileBoundary {
     pub ranges: Vec<ModelRange>,
 }
 
-/// A fallback (single-model, growing) file's entry.
+/// A fallback (growing) file's entry. `model`/`config`/`dims` are the
+/// FIRST segment's model (nominal — the entry's identity for single-model
+/// files); `ranges` are authoritative for per-line resolution and may
+/// hold several segments for a mixed file (WO-FB9-U3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrowingFileEntry {
     pub model: String,
@@ -103,7 +106,11 @@ pub struct BoundaryManifest {
     pub version: u32,
     pub derived_from: DerivedFrom,
     pub files: BTreeMap<String, FileBoundary>,
-    pub fallback_single_model: BTreeMap<String, GrowingFileEntry>,
+    /// Fallback files (growing, any model mix — one range per segment).
+    /// Renamed from `fallback_single_model` in WO-FB9-U3; the old name
+    /// is kept as a serde alias so FB7-era manifests still load.
+    #[serde(alias = "fallback_single_model")]
+    pub fallback_files: BTreeMap<String, GrowingFileEntry>,
 }
 
 /// Manifest errors.
@@ -253,7 +260,7 @@ impl BoundaryManifest {
             f.validate()
                 .map_err(|e| ManifestError::Mismatch(format!("{}: {}", name, e)))?;
         }
-        for (name, g) in &self.fallback_single_model {
+        for (name, g) in &self.fallback_files {
             let b = FileBoundary {
                 sha256: String::new(),
                 total_lines: g.total_lines,
@@ -271,7 +278,7 @@ impl BoundaryManifest {
         if let Some(f) = self.files.get(basename) {
             return f.model_for_line(line);
         }
-        if let Some(g) = self.fallback_single_model.get(basename) {
+        if let Some(g) = self.fallback_files.get(basename) {
             return g
                 .ranges
                 .iter()
@@ -283,7 +290,7 @@ impl BoundaryManifest {
     /// Does this manifest cover this file (by basename)?
     pub fn covers(&self, basename: &str) -> bool {
         self.files.contains_key(basename)
-            || self.fallback_single_model.contains_key(basename)
+            || self.fallback_files.contains_key(basename)
     }
 
     /// Load a manifest from a JSON file + validate it.
@@ -341,9 +348,12 @@ pub fn resolve_row_model(
 ///
 /// `frozen_files`: (path, frozen N) per NVIDIA shard. Checks: model_a rows ==
 /// N; a+b == total (re-derived); boundary lines N-1/N are (3.5, 3).
-/// `fallback_files`: single-model fb files. The model is derived from the
-/// FIRST row carrying a model field, else the basename hint; dims/config come
-/// from the canonical provider table per derived model.
+/// `fallback_files`: fb files of any model mix. The entry holds ONE
+/// [`ModelRange`] per per-row model segment (WO-FB9-U3 multi-range); a
+/// single range for a mixed file is a defect, never a derivation. The
+/// model is derived from the per-row segments, else the basename hint
+/// when the file carries no model field; dims/config come from the
+/// canonical provider table per segment model.
 /// `out`: if Some, the manifest JSON is written there (pretty-printed).
 pub fn derive_boundary_manifest(
     frozen_files: &[(PathBuf, u64)],
@@ -358,7 +368,7 @@ pub fn derive_boundary_manifest(
             model_strings_source: "per-row model fields (primary) + canonical provider table (config/dims)".into(),
         },
         files: BTreeMap::new(),
-        fallback_single_model: BTreeMap::new(),
+        fallback_files: BTreeMap::new(),
     };
     let mut per_file: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
     let mut file_names: Vec<String> = Vec::new();
@@ -428,8 +438,12 @@ pub fn derive_boundary_manifest(
             .and_then(|s| s.to_str())
             .ok_or_else(|| ManifestError::Missing(format!("bad filename: {}", path.display())))?
             .to_string();
-        let (total, derived) = scan_fallback_file(path)?;
-        let model = match derived {
+        // Multi-range (WO-FB9-U3): one range per per-row model segment.
+        // A single range for a mixed file would replicate the model0.json
+        // lie; the scan below derives segments from transitions.
+        let scan = scan_fallback_file(path)?;
+        let first_model = scan.segments.first().map(|s| s.model.clone());
+        let model = match first_model {
             Some(m) => m,
             None => match fallback_hint(&name) {
                 Some(h) => h.to_string(),
@@ -441,27 +455,39 @@ pub fn derive_boundary_manifest(
                 }
             },
         };
+        // Every segment model must be in the provider table.
+        for seg in &scan.segments {
+            lookup_provider_by_model(&seg.model).ok_or_else(|| {
+                ManifestError::Mismatch(format!(
+                    "{}: segment model {} not in provider table",
+                    name, seg.model
+                ))
+            })?;
+        }
         let entry = lookup_provider_by_model(&model).ok_or_else(|| {
             ManifestError::Mismatch(format!(
                 "{}: derived model {} not in provider table",
                 name, model
             ))
         })?;
-        manifest.fallback_single_model.insert(
+        let ranges = derive_ranges_from_scan(
+            &scan,
+            |m| {
+                lookup_provider_by_model(m)
+                    .map(|e| e.config.clone())
+                    .unwrap_or_default()
+            },
+            |m| lookup_provider_by_model(m).map(|e| e.dims as u64).unwrap_or(0),
+        );
+        manifest.fallback_files.insert(
             name.clone(),
             GrowingFileEntry {
                 model: model.clone(),
                 config: entry.config.clone(),
                 dims: entry.dims as u64,
-                total_lines: total,
+                total_lines: scan.total_lines,
                 growing_file: true,
-                ranges: vec![ModelRange {
-                    model,
-                    config: entry.config.clone(),
-                    dims: entry.dims as u64,
-                    line_start: 0,
-                    line_end: total,
-                }],
+                ranges,
             },
         );
         file_names.push(name);
@@ -532,20 +558,265 @@ fn scan_frozen_file(
     ))
 }
 
-/// Stream one fallback file: (total_lines, first row model if any).
-fn scan_fallback_file(path: &Path) -> Result<(u64, Option<String>), ManifestError> {
-    let f = std::fs::File::open(path)?;
-    let reader = BufReader::new(f);
-    let mut total: u64 = 0;
-    let mut derived: Option<String> = None;
-    for line in reader.lines() {
-        let line = line?;
-        total += 1;
-        if derived.is_none() {
-            derived = row_model(&line);
+/// A single contiguous run of one model within a fallback file.
+/// Line numbers are 0-indexed, half-open [line_start, line_end) per
+/// WO-FB7 U3. (WO-FB9-U3: the pure core of `scan_fallback_file`.)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSegment {
+    pub model: String,
+    pub line_start: u64,
+    pub line_end: u64,
+}
+
+impl ModelSegment {
+    pub fn len(&self) -> u64 {
+        self.line_end.saturating_sub(self.line_start)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.line_end <= self.line_start
+    }
+}
+
+/// Result of scanning a fallback file once (streaming — never reads the
+/// whole file into memory). Replaces the old first-row-only scan, which
+/// replicated the model0.json lie for a mixed file (one range [0,total)
+/// under the first row's model).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FallbackScan {
+    pub total_lines: u64,
+    /// Maximal contiguous runs of one model, in file order.
+    pub segments: Vec<ModelSegment>,
+    /// Distinct models in first-appearance order.
+    pub distinct_models: Vec<String>,
+    /// 0-indexed line numbers where the model changes (== each segment
+    /// start except the first).
+    pub transition_lines: Vec<u64>,
+}
+
+impl FallbackScan {
+    pub fn is_mixed(&self) -> bool {
+        self.distinct_models.len() >= 2
+    }
+}
+
+/// Pure core of the fallback scan: maximal contiguous model segments
+/// from a sequence of per-row models (in file order). A transition is a
+/// row whose model differs from the previous row's model.
+pub fn scan_segments(models: &[String]) -> FallbackScan {
+    let total_lines = models.len() as u64;
+    let mut segments: Vec<ModelSegment> = Vec::new();
+    let mut distinct: Vec<String> = Vec::new();
+    let mut transitions: Vec<u64> = Vec::new();
+    let mut current_model: Option<String> = None;
+    let mut current_start: u64 = 0;
+    for (idx, model) in models.iter().enumerate() {
+        let i = idx as u64;
+        match &current_model {
+            None => {
+                current_model = Some(model.clone());
+                current_start = i;
+                if !distinct.iter().any(|m| m == model) {
+                    distinct.push(model.clone());
+                }
+            }
+            Some(m) if m == model => {}
+            Some(m) => {
+                segments.push(ModelSegment {
+                    model: m.clone(),
+                    line_start: current_start,
+                    line_end: i,
+                });
+                transitions.push(i);
+                if !distinct.iter().any(|d| d == model) {
+                    distinct.push(model.clone());
+                }
+                current_model = Some(model.clone());
+                current_start = i;
+            }
         }
     }
-    Ok((total, derived))
+    if let Some(m) = current_model {
+        segments.push(ModelSegment {
+            model: m,
+            line_start: current_start,
+            line_end: total_lines,
+        });
+    }
+    FallbackScan {
+        total_lines,
+        segments,
+        distinct_models: distinct,
+        transition_lines: transitions,
+    }
+}
+
+/// Build one [`ModelRange`] per segment (same ModelRange shape — model /
+/// config / dims / line_start / line_end — no new struct). The old lie
+/// was a single range [0,total) using the first row's model.
+pub fn derive_ranges_from_scan(
+    scan: &FallbackScan,
+    config_for: impl Fn(&str) -> String,
+    dims_for: impl Fn(&str) -> u64,
+) -> Vec<ModelRange> {
+    scan.segments
+        .iter()
+        .map(|seg| ModelRange {
+            model: seg.model.clone(),
+            config: config_for(&seg.model),
+            dims: dims_for(&seg.model),
+            line_start: seg.line_start,
+            line_end: seg.line_end,
+        })
+        .collect()
+}
+
+/// Verification result for a manifest's ranges against a scan.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RangesVerification {
+    pub ok: bool,
+    pub file: String,
+    pub defects: Vec<String>,
+}
+
+/// Verify a manifest entry's ranges against a scan of the actual file.
+/// Fails loud when a single range is claimed for a mixed file (the old
+/// lie). Checks per-range model counts + boundary lines instead of the
+/// first-row model only.
+pub fn verify_ranges(file: &str, ranges: &[ModelRange], scan: &FallbackScan) -> RangesVerification {
+    let mut defects: Vec<String> = Vec::new();
+    if ranges.is_empty() {
+        defects.push(format!("{file}: manifest has no ranges"));
+        return RangesVerification {
+            ok: false,
+            file: file.to_string(),
+            defects,
+        };
+    }
+    // The old lie: single range for a mixed file.
+    if ranges.len() == 1 && scan.is_mixed() {
+        defects.push(format!(
+            "{file}: DEFECT single-range manifest for mixed file; distinct models {:?}; transition lines {:?}",
+            scan.distinct_models, scan.transition_lines
+        ));
+    }
+    // Per-range model + boundary checks.
+    for r in ranges {
+        if r.line_end <= r.line_start {
+            defects.push(format!(
+                "{file}: range [{},{}) for model {} is empty or inverted",
+                r.line_start, r.line_end, r.model
+            ));
+            continue;
+        }
+        if r.line_end > scan.total_lines {
+            defects.push(format!(
+                "{file}: range [{},{}) for model {} exceeds total_lines {}",
+                r.line_start, r.line_end, r.model, scan.total_lines
+            ));
+            continue;
+        }
+        let seg = scan
+            .segments
+            .iter()
+            .find(|s| s.line_start == r.line_start && s.line_end == r.line_end);
+        match seg {
+            Some(s) if s.model == r.model => {}
+            Some(s) => defects.push(format!(
+                "{file}: range [{},{}) claims model {} but scan says {}",
+                r.line_start, r.line_end, r.model, s.model
+            )),
+            None => defects.push(format!(
+                "{file}: range [{},{}) for model {} does not match any scan segment",
+                r.line_start, r.line_end, r.model
+            )),
+        }
+    }
+    // Boundary-line assertions: for each transition line t, the previous
+    // segment ends at t and the next starts at t.
+    for (i, t) in scan.transition_lines.iter().enumerate() {
+        let prev = &scan.segments[i];
+        let next = &scan.segments[i + 1];
+        if prev.line_end != *t {
+            defects.push(format!(
+                "{file}: transition line {} does not match prev segment end {}",
+                t, prev.line_end
+            ));
+        }
+        if next.line_start != *t {
+            defects.push(format!(
+                "{file}: transition line {} does not match next segment start {}",
+                t, next.line_start
+            ));
+        }
+    }
+    RangesVerification {
+        ok: defects.is_empty(),
+        file: file.to_string(),
+        defects,
+    }
+}
+
+/// Stream one fallback file into a [`FallbackScan`]: total lines + the
+/// per-row model segments (maximal contiguous runs) + distinct models +
+/// transition lines. One pass, never loads the file into memory. Segment
+/// boundaries are PHYSICAL line numbers (0-indexed, half-open). A row
+/// without a model field carries no model evidence: it creates no
+/// transition and does not close the current segment (the load loop
+/// rejects it per-row under the forward rule); the final segment's
+/// line_end is total_lines.
+pub fn scan_fallback_file(path: &Path) -> Result<FallbackScan, ManifestError> {
+    let f = std::fs::File::open(path)?;
+    let reader = BufReader::new(f);
+    let mut segments: Vec<ModelSegment> = Vec::new();
+    let mut distinct: Vec<String> = Vec::new();
+    let mut transitions: Vec<u64> = Vec::new();
+    let mut current_model: Option<String> = None;
+    let mut current_start: u64 = 0;
+    let mut total: u64 = 0;
+    for line in reader.lines() {
+        let line = line?;
+        let i = total;
+        total += 1;
+        let Some(model) = row_model(&line) else {
+            continue;
+        };
+        match &current_model {
+            None => {
+                current_model = Some(model.clone());
+                current_start = i;
+                if !distinct.iter().any(|m| m == &model) {
+                    distinct.push(model);
+                }
+            }
+            Some(m) if *m == model => {}
+            Some(m) => {
+                segments.push(ModelSegment {
+                    model: m.clone(),
+                    line_start: current_start,
+                    line_end: i,
+                });
+                transitions.push(i);
+                if !distinct.iter().any(|d| d == &model) {
+                    distinct.push(model.clone());
+                }
+                current_model = Some(model);
+                current_start = i;
+            }
+        }
+    }
+    if let Some(m) = current_model {
+        segments.push(ModelSegment {
+            model: m,
+            line_start: current_start,
+            line_end: total,
+        });
+    }
+    Ok(FallbackScan {
+        total_lines: total,
+        segments,
+        distinct_models: distinct,
+        transition_lines: transitions,
+    })
 }
 
 /// Verify a manifest against live files (streaming).
@@ -637,21 +908,23 @@ pub fn verify_boundary_manifest(
                 boundary_ok,
                 growing_file: false,
             });
-        } else if let Some(entry) = manifest.fallback_single_model.get(&name) {
-            // Fallback: model verification only (growing file).
-            let (actual_total, derived) = scan_fallback_file(path)?;
-            if let Some(m) = derived {
-                if m != entry.model {
-                    return Err(ManifestError::Mismatch(format!(
-                        "{}: first-row model {} != manifest {}",
-                        name, m, entry.model
-                    )));
-                }
+        } else if let Some(entry) = manifest.fallback_files.get(&name) {
+            // Fallback: segment verification (growing file — sha/total
+            // NOT checked). One range per segment; a single range for a
+            // mixed file fails loud naming the defect (WO-FB9-U3).
+            let scan = scan_fallback_file(path)?;
+            let res = verify_ranges(&name, &entry.ranges, &scan);
+            if !res.ok {
+                return Err(ManifestError::Mismatch(format!(
+                    "{}: {}",
+                    name,
+                    res.defects.join("; ")
+                )));
             }
-            grand_total += actual_total;
+            grand_total += scan.total_lines;
             per_file.push(FileVerification {
                 file: name,
-                total_lines: actual_total,
+                total_lines: scan.total_lines,
                 model_a_rows: 0,
                 model_b_rows: 0,
                 sha256_ok: false,
@@ -949,7 +1222,7 @@ mod tests {
         ];
         let p = write_lines(&dir, "embed6_fb_cohere_out0.jsonl.tmp", &lines);
         let (m, _) = derive_boundary_manifest(&[], &[p], None).unwrap();
-        let g = &m.fallback_single_model["embed6_fb_cohere_out0.jsonl.tmp"];
+        let g = &m.fallback_files["embed6_fb_cohere_out0.jsonl.tmp"];
         assert_eq!(g.model, "embed-english-v3.0");
         assert_eq!(g.dims, 1024);
         assert_eq!(g.config, "embed-english-v3.0/search_document/float32");
@@ -968,7 +1241,7 @@ mod tests {
         ];
         let p = write_lines(&dir, "embed6_fb_mistral_out2.jsonl", &lines);
         let (m, _) = derive_boundary_manifest(&[], &[p], None).unwrap();
-        let g = &m.fallback_single_model["embed6_fb_mistral_out2.jsonl"];
+        let g = &m.fallback_files["embed6_fb_mistral_out2.jsonl"];
         assert_eq!(g.model, "mistral-embed");
         assert_eq!(g.dims, 1024);
         let _ = std::fs::remove_dir_all(&dir);
@@ -988,5 +1261,118 @@ mod tests {
             }],
         };
         assert!(b.validate().is_err());
+    }
+
+    // --- WO-FB9-U3 multi-range segment tests ---
+
+    fn seg_models(models: &[&str]) -> Vec<String> {
+        models.iter().map(|m| m.to_string()).collect()
+    }
+
+    #[test]
+    fn scan_segments_aba_transitions() {
+        // A/B/A proves transitions, not just a head/tail split.
+        let mut models = seg_models(&["A"; 10]);
+        models.extend(seg_models(&["B"; 5]));
+        models.extend(seg_models(&["A"; 7]));
+        let scan = scan_segments(&models);
+        assert_eq!(scan.total_lines, 22);
+        assert_eq!(scan.segments.len(), 3);
+        assert_eq!(
+            scan.segments[0],
+            ModelSegment {
+                model: "A".into(),
+                line_start: 0,
+                line_end: 10
+            }
+        );
+        assert_eq!(
+            scan.segments[1],
+            ModelSegment {
+                model: "B".into(),
+                line_start: 10,
+                line_end: 15
+            }
+        );
+        assert_eq!(
+            scan.segments[2],
+            ModelSegment {
+                model: "A".into(),
+                line_start: 15,
+                line_end: 22
+            }
+        );
+        assert_eq!(scan.transition_lines, vec![10, 15]);
+        assert_eq!(scan.distinct_models, vec!["A".to_string(), "B".to_string()]);
+        assert!(scan.is_mixed());
+    }
+
+    #[test]
+    fn scan_segments_single_model() {
+        let models = seg_models(&["gemini-embedding-001"; 97]);
+        let scan = scan_segments(&models);
+        assert_eq!(scan.segments.len(), 1);
+        assert!(!scan.is_mixed());
+        assert!(scan.transition_lines.is_empty());
+    }
+
+    #[test]
+    fn derive_mixed_file_one_range_per_segment() {
+        let dir = tmpdir("fb9mix");
+        let mut lines: Vec<String> = (0..4)
+            .map(|i| row(&format!("g{}", i), "gemini-embedding-001"))
+            .collect();
+        lines.extend(
+            (0..3).map(|i| row(&format!("m{}", i), "mistral-embed")),
+        );
+        let p = write_lines(&dir, "embed6_fb_out0.jsonl", &lines);
+        let (m, _) = derive_boundary_manifest(&[], &[p], None).unwrap();
+        let g = &m.fallback_files["embed6_fb_out0.jsonl"];
+        assert_eq!(g.ranges.len(), 2);
+        assert_eq!(g.ranges[0].model, "gemini-embedding-001");
+        assert_eq!((g.ranges[0].line_start, g.ranges[0].line_end), (0, 4));
+        assert_eq!(g.ranges[0].dims, 3072);
+        assert_eq!(g.ranges[1].model, "mistral-embed");
+        assert_eq!((g.ranges[1].line_start, g.ranges[1].line_end), (4, 7));
+        assert_eq!(g.ranges[1].dims, 1024);
+        // The entry's nominal model is the first segment; ranges govern.
+        assert_eq!(g.model, "gemini-embedding-001");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_fails_on_single_range_for_mixed_file() {
+        let mut models = seg_models(&["gemini-embedding-001"; 4]);
+        models.extend(seg_models(&["mistral-embed"; 3]));
+        let scan = scan_segments(&models);
+        // The old lie: single range [0,total) using first row's model.
+        let lie = vec![ModelRange {
+            model: "gemini-embedding-001".into(),
+            config: "gemini-embedding-001/passage/float32".into(),
+            dims: 3072,
+            line_start: 0,
+            line_end: 7,
+        }];
+        let res = verify_ranges("embed6_fb_out0.jsonl", &lie, &scan);
+        assert!(!res.ok);
+        assert!(res
+            .defects
+            .iter()
+            .any(|d| d.contains("DEFECT single-range")));
+        assert!(res.defects.iter().any(|d| d.contains("mistral-embed")));
+    }
+
+    #[test]
+    fn verify_passes_on_multi_range() {
+        let mut models = seg_models(&["gemini-embedding-001"; 4]);
+        models.extend(seg_models(&["mistral-embed"; 3]));
+        let scan = scan_segments(&models);
+        let ranges = derive_ranges_from_scan(
+            &scan,
+            |m| format!("{m}/passage/float32"),
+            |m| if m.starts_with("gemini") { 3072 } else { 1024 },
+        );
+        let res = verify_ranges("embed6_fb_out0.jsonl", &ranges, &scan);
+        assert!(res.ok, "defects: {:?}", res.defects);
     }
 }

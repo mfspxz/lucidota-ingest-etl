@@ -180,6 +180,19 @@ mod pair_map {
     }
 }
 
+/// The joint-load scope (WO-FB9-U2): which files the dedup ran over, and
+/// how many pre-existing rows the snapshot held for the incoming chunk_ids.
+/// Dedup is computed over ALL files in ONE load invocation PLUS the
+/// pre-existing DB rows snapshotted before the load — never per-provider,
+/// never per-file, never per-model-file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JointScope {
+    /// Input file basenames, in load order.
+    pub files: Vec<String>,
+    /// Pre-existing DB rows for the incoming chunk_ids (snapshot size).
+    pub snapshot_rows: u64,
+}
+
 /// Dedup report — auditable per chunk, not just counted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DedupReport {
@@ -191,6 +204,18 @@ pub struct DedupReport {
     pub skipped_lower_priority: HashMap<(String, String), u64>,
     #[serde(with = "pair_map")]
     pub same_step_coexist: HashMap<(String, String), u64>,
+    /// WO-FB9-U2: per unordered FILE-pair overlapping-chunk_id counts
+    /// dropped by plan order (in-run file-vs-file drops only; snapshot
+    /// drops are counted in `dropped` by model pair). Pair keys are
+    /// (winner_file, loser_file) sorted alphabetically; a chunk whose
+    /// winner and loser arrive in the SAME file contributes no pair.
+    /// Deterministic (sorted pair_map serde) + load-order-independent
+    /// in its winner choice (plan rank only, never file order).
+    #[serde(with = "pair_map", default)]
+    pub file_pairs: HashMap<(String, String), u64>,
+    /// WO-FB9-U2: the joint scope this report was computed over.
+    #[serde(default)]
+    pub joint_scope: JointScope,
     pub final_per_model: HashMap<String, u64>,
     pub dropped_chunk_ids: Vec<String>,
     pub replaced_chunk_ids: Vec<String>,
@@ -245,6 +270,7 @@ impl DedupReport {
             && self.replaced.is_empty()
             && self.skipped_lower_priority.is_empty()
             && self.same_step_coexist.is_empty()
+            && self.file_pairs.is_empty()
             && self.dropped_chunk_ids.is_empty()
             && self.replaced_chunk_ids.is_empty()
             && self.skipped_chunk_ids.is_empty()
@@ -347,6 +373,66 @@ pub fn select_winners(
         );
     }
     Ok(out)
+}
+
+/// Compute the per-file-pair drop counts (WO-FB9-U2).
+///
+/// `arrivals` maps chunk_id -> the (file basename, model) pairs that
+/// arrived loadable for it this run, in load order (the dedup pre-pass
+/// records them alongside `incoming`). `winners` is the `select_winners`
+/// output. For each chunk, the winner file is the first arrival of any
+/// winning model; every arrival of a LOSING model in a DIFFERENT file
+/// contributes one drop to the (winner_file, loser_file) pair (keys
+/// sorted alphabetically). A chunk contributes at most one drop per
+/// file-pair (within-file dupes collapse; a winner and loser arriving
+/// in the SAME file contribute no pair — the drop is intra-file).
+///
+/// Adaptation note: the factory assembly's `joint_dedup_report` builds
+/// only zero-valued pair keys from the file list (it takes a
+/// `DedupReport` that carries no file information, so it cannot compute
+/// counts). The real computation lives here, on the pre-pass arrivals;
+/// `joint_dedup_report` is not integrated.
+pub fn compute_file_pairs(
+    arrivals: &BTreeMap<String, Vec<(String, String)>>,
+    winners: &HashMap<String, ChunkWinners>,
+) -> HashMap<(String, String), u64> {
+    let mut pairs: HashMap<(String, String), u64> = HashMap::new();
+    for (chunk_id, rows) in arrivals {
+        let Some(w) = winners.get(chunk_id) else {
+            continue;
+        };
+        if w.winner_models.is_empty() {
+            continue;
+        }
+        // First arrival of any winning model is the winner file.
+        let Some(winner_file) = rows
+            .iter()
+            .find(|(_, m)| w.winner_models.contains(m))
+            .map(|(f, _)| f.clone())
+        else {
+            continue;
+        };
+        // One drop per (winner_file, loser_file) pair per chunk.
+        let mut chunk_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+        for (file, model) in rows {
+            if w.winner_models.contains(model) {
+                continue;
+            }
+            if *file == winner_file {
+                continue;
+            }
+            let (a, b) = if winner_file <= *file {
+                (winner_file.clone(), file.clone())
+            } else {
+                (file.clone(), winner_file.clone())
+            };
+            chunk_pairs.insert((a, b));
+        }
+        for (a, b) in chunk_pairs {
+            *pairs.entry((a, b)).or_insert(0) += 1;
+        }
+    }
+    pairs
 }
 
 /// Decide one incoming row against its chunk's winners + pre-existing rows.
@@ -617,6 +703,94 @@ mod tests {
         r.record_drop("gemini-embedding-001", "embed-english-v3.0", "chunk-c");
         r.finalize();
         assert_eq!(r.dropped_chunk_ids, vec!["chunk-a", "chunk-b", "chunk-c"]);
+    }
+
+    fn arrivals(pairs: &[(&str, &str, &str)]) -> BTreeMap<String, Vec<(String, String)>> {
+        let mut m: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for (cid, file, model) in pairs {
+            m.entry(cid.to_string())
+                .or_default()
+                .push((file.to_string(), model.to_string()));
+        }
+        m
+    }
+
+    #[test]
+    fn file_pairs_nvidia_vs_fallback() {
+        // NVIDIA wins over gemini in a different file: one drop per chunk.
+        let inc = incoming(&[
+            ("c1", "nvidia/nemotron-3.5-embed-1b"),
+            ("c1", "gemini-embedding-001"),
+            ("c2", "nvidia/nemotron-3.5-embed-1b"),
+            ("c2", "gemini-embedding-001"),
+            ("c3", "gemini-embedding-001"),
+        ]);
+        let w = select_winners(&inc, &HashMap::new()).unwrap();
+        let arr = arrivals(&[
+            ("c1", "embed6_out0.jsonl.tmp", "nvidia/nemotron-3.5-embed-1b"),
+            ("c1", "embed6_fb_out0.jsonl", "gemini-embedding-001"),
+            ("c2", "embed6_out0.jsonl.tmp", "nvidia/nemotron-3.5-embed-1b"),
+            ("c2", "embed6_fb_out0.jsonl", "gemini-embedding-001"),
+            ("c3", "embed6_fb_out0.jsonl", "gemini-embedding-001"),
+        ]);
+        let pairs = compute_file_pairs(&arr, &w);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(
+            pairs.get(&(
+                "embed6_fb_out0.jsonl".to_string(),
+                "embed6_out0.jsonl.tmp".to_string()
+            )),
+            Some(&2)
+        );
+    }
+
+    #[test]
+    fn file_pairs_same_file_no_pair() {
+        // Winner + loser in the SAME (mixed) file: intra-file drop, no pair.
+        let inc = incoming(&[
+            ("c1", "gemini-embedding-001"),
+            ("c1", "mistral-embed"),
+        ]);
+        let w = select_winners(&inc, &HashMap::new()).unwrap();
+        let arr = arrivals(&[
+            ("c1", "embed6_fb_out0.jsonl", "gemini-embedding-001"),
+            ("c1", "embed6_fb_out0.jsonl", "mistral-embed"),
+        ]);
+        let pairs = compute_file_pairs(&arr, &w);
+        assert!(pairs.is_empty());
+    }
+
+    #[test]
+    fn file_pairs_mistral_beats_cohere_fixture() {
+        // 10 shared chunk_ids, mistral in one file, cohere in another.
+        let mut inc: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut arr: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for i in 0..10 {
+            let cid = format!("fix_{}", i);
+            inc.entry(cid.clone())
+                .or_default()
+                .insert("mistral-embed".to_string());
+            inc.entry(cid.clone())
+                .or_default()
+                .insert("embed-english-v3.0".to_string());
+            arr.entry(cid.clone()).or_default().push((
+                "embed6_fb_out0.jsonl".to_string(),
+                "mistral-embed".to_string(),
+            ));
+            arr.entry(cid).or_default().push((
+                "embed6_fb_cohere_out0.jsonl.tmp".to_string(),
+                "embed-english-v3.0".to_string(),
+            ));
+        }
+        let w = select_winners(&inc, &HashMap::new()).unwrap();
+        let pairs = compute_file_pairs(&arr, &w);
+        assert_eq!(
+            pairs.get(&(
+                "embed6_fb_cohere_out0.jsonl.tmp".to_string(),
+                "embed6_fb_out0.jsonl".to_string()
+            )),
+            Some(&10)
+        );
     }
 
     #[test]
