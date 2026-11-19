@@ -1,28 +1,32 @@
 //! `chimney` — the single CHIMNEY binary (CHIMNEY 10/10 B2).
 //!
-//! One binary, seven subcommands, one clap arg style:
+//! One binary, eight subcommands, one clap arg style:
 //! `ingest`, `nv-embed`, `fb-embed`, `cf-embed`,
-//! `merge-embeddings`, `etl-load-embeddings`, `etl-rpm-rs`.
+//! `merge-embeddings`, `etl-load-embeddings`, `etl-rpm-rs`, `plan`.
 //! `--help` / `--version` work on the binary and on every
 //! subcommand; exit codes follow the contract (0 ok / 1 failure /
 //! 2 usage).
 //!
-//! Each subcommand is also available as its own thin shim binary of
-//! the same name. A shim and its subcommand run the SAME library
-//! code (same `Args`, same `run`), so they cannot drift apart —
-//! every existing invocation keeps working unchanged.
+//! Each subcommand except `plan` is also available as its own thin
+//! shim binary of the same name. A shim and its subcommand run the
+//! SAME library code (same `Args`, same `run`), so they cannot drift
+//! apart — every existing invocation keeps working unchanged.
+//! `plan` is chimney-only (no shim): it is a dry-run preview, not a
+//! pipeline stage.
 
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
 
+mod plan;
+
 /// CHIMNEY: the Lucidota / Krampus Express ETL pipeline — one binary,
-/// seven subcommands.
+/// eight subcommands.
 #[derive(Parser)]
 #[command(
     name = "chimney",
     version,
     about,
-    after_help = "Each subcommand is also available as its own thin shim binary\n(ingest, nv-embed, fb-embed, cf-embed, merge-embeddings,\netl-load-embeddings, etl-rpm-rs) — same code, same flags.\n\nExample:\n  chimney ingest --corpus diogenes --root ./corpus --out ./out --no-embed"
+    after_help = "Each subcommand except `plan` is also available as its own thin shim binary\n(ingest, nv-embed, fb-embed, cf-embed, merge-embeddings,\netl-load-embeddings, etl-rpm-rs) — same code, same flags.\n\nExample:\n  chimney ingest --corpus diogenes --root ./corpus --out ./out --no-embed"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -75,6 +79,13 @@ enum Commands {
     /// Example: echo '{"op":"peek","state":"./rpm.json","rpm":39,"now":0}' | chimney etl-rpm-rs
     #[command(name = "etl-rpm-rs", version)]
     Rpm(etl_exchange::rpm::Args),
+
+    /// Dry-run preview of an ingest run: files, chunks, provider,
+    /// egress, contracts, state — zero writes, zero network.
+    ///
+    /// Example: chimney plan --corpus diogenes --root ./corpus --out ./out --provider nvidia
+    #[command(name = "plan", version)]
+    Plan(plan::PlanArgs),
 }
 
 fn main() -> ExitCode {
@@ -90,5 +101,6 @@ fn main() -> ExitCode {
             etl_exchange::rpm::run_stdin_loop();
             ExitCode::SUCCESS
         }
+        Commands::Plan(args) => plan::run_plan(args),
     }
 }
