@@ -118,7 +118,10 @@ impl FallbackProviderKind {
 /// Per-provider construction config (WO-FB1-U2, G12). Note: batch_size
 /// is a cost control, not a tuning knob. Cohere at batch 8 burned
 /// budget at 12x inefficiency (ledger 14829).
+///
+/// Strict parsing (C6): unknown keys ERROR at parse time.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct FallbackProviderConfig {
     pub provider: FallbackProviderKind,
     pub batch_size: usize,
@@ -1147,6 +1150,44 @@ mod tests {
 
     fn make_cfg_for(kind: FallbackProviderKind) -> FallbackProviderConfig {
         FallbackProviderConfig::live_defaults(kind)
+    }
+
+    // Strict parsing (C6): unknown keys error at parse time, missing
+    // required fields error, and a valid document parses (with
+    // `max_provider_bytes` defaulted when omitted).
+
+    fn valid_fallback_json() -> serde_json::Value {
+        serde_json::json!({
+            "provider": "Gemini",
+            "batch_size": 4,
+            "pace_secs": 0,
+            "workers": 2,
+            "input_type": "passage"
+        })
+    }
+
+    #[test]
+    fn fallback_config_strict_parse() {
+        let cfg: FallbackProviderConfig =
+            serde_json::from_value(valid_fallback_json()).expect("valid config parses");
+        assert_eq!(cfg.provider, FallbackProviderKind::Gemini);
+        assert_eq!(cfg.max_provider_bytes, DEFAULT_MAX_PROVIDER_BYTES);
+    }
+
+    #[test]
+    fn fallback_config_rejects_unknown_key() {
+        let mut v = valid_fallback_json();
+        v["provder"] = serde_json::json!("Gemini");
+        let err = serde_json::from_value::<FallbackProviderConfig>(v).unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "got: {err}");
+    }
+
+    #[test]
+    fn fallback_config_rejects_missing_field() {
+        let mut v = valid_fallback_json();
+        v.as_object_mut().unwrap().remove("workers");
+        let err = serde_json::from_value::<FallbackProviderConfig>(v).unwrap_err();
+        assert!(err.to_string().contains("missing field"), "got: {err}");
     }
 
     fn make_items() -> Vec<EmbedRequest> {

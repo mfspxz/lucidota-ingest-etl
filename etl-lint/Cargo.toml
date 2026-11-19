@@ -1,0 +1,14 @@
+[package]
+name = "etl-lint"
+version = "0.1.0"
+edition = "2021"
+
+# Local static analysis + strict parsing (CHIMNEY 10/10 lane C6, dbt steal
+# #3): validate pipeline config files (TOML / YAML / JSON) before any run
+# touches data. Reads only: zero network access, zero filesystem writes.
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+serde_yaml = { workspace = true }

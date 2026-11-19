@@ -35,6 +35,7 @@ use etl_stage::{
 use organelle_contracts::{Batch, Chunk, Stage as ContractStage};
 use organelle_contracts::limits::MAX_JSON_BYTES;
 use organelle_host::{CallContext, Host};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -113,7 +114,13 @@ impl PipelineError {
 /// timestamp is caller-supplied (deterministic replay — the driver
 /// never reads the wall clock, except through `sc.sign`'s
 /// `created_at`, which is checkpoint metadata, not pipeline state).
-#[derive(Debug, Clone)]
+///
+/// Strict parsing (C6): this struct is `Deserialize` so a run config
+/// file can be parsed into it, and `deny_unknown_fields` so a config
+/// typo errors at parse time instead of being silently ignored.
+/// (The `etl-lint` crate validates the same shape before parsing.)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PipelineConfig {
     /// Run directory. CWD MUST equal this (custody + guard relative
     /// paths). Created by `organelle_core_adapter::build_host`.
@@ -932,6 +939,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    // Strict parsing (C6): PipelineConfig is Deserialize so a run
+    // config file parses into it; unknown keys error at parse time
+    // and missing required fields error.
+
+    fn valid_pipeline_json() -> serde_json::Value {
+        serde_json::json!({
+            "run_dir": "/tmp/r",
+            "source_root": "/tmp/s",
+            "include_extensions": ["md"],
+            "exclude_dirs": [],
+            "max_depth": 8,
+            "discovered_at": 0,
+            "run_id": "run-001",
+            "db_path": "/tmp/x.sqlite",
+            "model": "nvidia/nemotron-3.5-embed-1b",
+            "model_config": "nemotron-3.5-embed-1b/passage/float32",
+            "created_at": "",
+            "embed_batch_size": 24,
+            "embed_max_attempts": 3,
+            "base_backoff_ms": 100,
+            "max_backoff_ms": 10000,
+            "max_items": 100
+        })
+    }
+
+    #[test]
+    fn pipeline_config_strict_parse() {
+        let cfg: PipelineConfig =
+            serde_json::from_value(valid_pipeline_json()).expect("valid config parses");
+        assert_eq!(cfg.run_id, "run-001");
+        assert_eq!(cfg.model, "nvidia/nemotron-3.5-embed-1b");
+        assert!(cfg.fail_after_stage.is_none());
+    }
+
+    #[test]
+    fn pipeline_config_rejects_unknown_key() {
+        let mut v = valid_pipeline_json();
+        v["modle"] = serde_json::json!("x");
+        let err = serde_json::from_value::<PipelineConfig>(v).unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "got: {err}");
+    }
+
+    #[test]
+    fn pipeline_config_rejects_missing_field() {
+        let mut v = valid_pipeline_json();
+        v.as_object_mut().unwrap().remove("max_items");
+        let err = serde_json::from_value::<PipelineConfig>(v).unwrap_err();
+        assert!(err.to_string().contains("missing field"), "got: {err}");
     }
 
     fn fixture_corpus(run_dir: &PathBuf) -> PathBuf {
