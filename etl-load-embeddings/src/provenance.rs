@@ -51,8 +51,8 @@
 //!     disagreeing sidecar means the run's provenance is inconsistent.
 //!
 //! WO-FB9-U3 CORRECTION (recorded, never edited into history): the
-//! "stale mistral partial" label for the gemini heads is WRONG. The
-//! gemini supervisor owned shards 0/1/2 (ledger seq 14924): the gate
+//! WO's label for the gemini heads (the "stale ... partial" wording
+//! in WO-FB9 §U3) is WRONG. The gemini supervisor owned shards 0/1/2 (ledger seq 14924): the gate
 //! stopped NEW gemini output, it did not erase the 989 gemini rows
 //! already written (794 + 98 + 97). The gemini heads of out0/out1
 //! are legitimate first segments of mixed files, handled by the
