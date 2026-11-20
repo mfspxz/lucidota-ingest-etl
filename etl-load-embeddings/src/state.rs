@@ -472,7 +472,7 @@ mod tests {
         )
         .unwrap();
         {
-            let mut db = SqliteLoadDbMut::borrowed(&mut conn);
+            let db = SqliteLoadDbMut::borrowed(&mut conn);
             assert!(db.read_watermark(&wm.source_id).unwrap().is_none());
             assert_eq!(rebuild_doc_watermark(&db, "doc-a").unwrap(), expected);
         }
@@ -506,7 +506,7 @@ mod tests {
         conn.execute("UPDATE chunks SET sha256='sha-1-new' WHERE id='c1'", [])
             .unwrap();
         {
-            let mut db = SqliteLoadDbMut::borrowed(&mut conn);
+            let db = SqliteLoadDbMut::borrowed(&mut conn);
             assert!(!verify_doc_watermark(&db, &wm).unwrap());
         }
         drop(conn);
