@@ -944,6 +944,7 @@ mod tests {
         drop(conn);
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
