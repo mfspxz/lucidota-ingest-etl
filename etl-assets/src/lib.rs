@@ -36,12 +36,13 @@
 //! (the no-timers doctrine — a cron-with-deps-ready condition needs
 //! a scheduler daemon, which is future work; the conditions are
 //! [`AutomationCondition::Eager`] and
-//! [`AutomationCondition::OnMissing`] only), no state persistence
-//! ([`AssetState`] is in-memory; sealing it to the destination DB
-//! is D4-shaped future work — the seal-after-success rule applies
-//! when it lands: record only after materialization succeeds), and
-//! no executor (this crate plans; running a plan through the
-//! driver is a later lane).
+//! [`AutomationCondition::OnMissing`] only), and no executor (this
+//! crate plans; running a plan through the driver is a later lane).
+//! State persistence lives in [`state_store`]: the in-memory
+//! [`AssetState`] sealed into a dedicated SQLite file, factory-built
+//! (job `chimney-e10-assets`) and lane-integrated.
+
+pub mod state_store;
 
 use etl_sources::ContractRef;
 use serde::{Deserialize, Serialize};
