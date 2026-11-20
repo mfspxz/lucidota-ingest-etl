@@ -35,6 +35,7 @@ members = [
     "etl-retrieve",
     "etl-graph",
     "etl-duck",
+    "etl-lancedb",
 ]
 
 [workspace.dependencies]

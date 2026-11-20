@@ -234,6 +234,8 @@ pub enum LoadError {
     Contract(String),
     #[error("embedding history error: {0} Fix: a history rebuild refuses while pre-E9 rows lack versions — load the rows through this loader (or backfill them) before rebuilding")]
     History(String),
+    #[error("lancedb mirror error: {0} Fix: check the LanceDB store directory is writable and has free space, then retry the load")]
+    LanceDb(String),
     #[error("arrow interchange: {0}")]
     Arrow(#[from] etl_arrow::EtlArrowError),
     #[error("bounded read: {0}")]
@@ -260,6 +262,7 @@ impl LoadError {
             LoadError::Audit(_) => "check the report path is writable, then re-run the loader",
             LoadError::Contract(_) => "inspect the rejected row against etl-schema/contracts/embedding-v1.yaml; fix the producer field, or add it as optional and bump the contract version",
             LoadError::History(_) => "a history rebuild refuses while pre-E9 rows lack versions — load the rows through this loader (or backfill them) before rebuilding",
+            LoadError::LanceDb(_) => "check the LanceDB store directory is writable and has free space, then retry the load",
             LoadError::Other(_) => "fix the reported fault, then re-run the loader",
             LoadError::Arrow(e) => return e.suggestion(),
             LoadError::BoundedRead(e) => return e.suggestion(),
@@ -272,6 +275,13 @@ impl From<ConfigError> for LoadError {
         LoadError::Config(e.to_string())
     }
 }
+
+/// Env var for the LanceDB mirror path (CHIMNEY 10/10 E3): when
+/// [`LoadConfig::lancedb_path`] is unset, [`LoadConfig::resolve_defaults`]
+/// fills it from here. Empty = unset. There is no CLI flag for the
+/// mirror path (the loader's `cli.rs` Args are owned by another lane
+/// this round) — config file or this env var are the two routes.
+pub const LANCEDB_PATH_ENV: &str = "CHIMNEY_LANCEDB_PATH";
 
 /// Loader configuration (FB3-U1 shape + manifest_path + rejected_dir).
 ///
@@ -317,6 +327,19 @@ pub struct LoadConfig {
     /// YAML on disk.
     #[serde(default)]
     pub drift_overrides: std::collections::HashMap<String, etl_schema::DriftMode>,
+    /// LanceDB mirror store directory (CHIMNEY 10/10 E3). `None`
+    /// (the default) = the mirror is disabled and the load is
+    /// SQLite-only — the hook is a no-op and loader behavior is
+    /// unchanged. `Some(dir)` = every batch commit also mirrors to
+    /// the LanceDB store at `dir` (created on first write) and
+    /// requires the `lancedb` cargo feature: a configured path on a
+    /// binary built without the feature fails the load closed at
+    /// mirror open (never a silent no-mirror). Filled from the
+    /// `CHIMNEY_LANCEDB_PATH` env var by `resolve_defaults` when
+    /// unset. `#[serde(default)]` keeps older serialized configs
+    /// deserializable.
+    #[serde(default)]
+    pub lancedb_path: Option<PathBuf>,
 }
 
 fn default_max_provider_bytes() -> u64 {
@@ -355,6 +378,7 @@ impl LoadConfig {
             rejected_dir: PathBuf::new(),
             max_provider_bytes: DEFAULT_MAX_PROVIDER_BYTES,
             drift_overrides: std::collections::HashMap::new(),
+            lancedb_path: None,
         }
     }
 
@@ -373,6 +397,7 @@ impl LoadConfig {
             rejected_dir: PathBuf::new(),
             max_provider_bytes: DEFAULT_MAX_PROVIDER_BYTES,
             drift_overrides: std::collections::HashMap::new(),
+            lancedb_path: None,
         }
     }
 
@@ -384,6 +409,16 @@ impl LoadConfig {
         }
         if self.max_provider_bytes == 0 {
             self.max_provider_bytes = DEFAULT_MAX_PROVIDER_BYTES;
+        }
+        // LanceDB mirror path (E3): the env var is the fallback when
+        // the config leaves it unset. An explicitly configured path
+        // always wins; an empty env value is unset.
+        if self.lancedb_path.is_none() {
+            if let Ok(v) = std::env::var(LANCEDB_PATH_ENV) {
+                if !v.trim().is_empty() {
+                    self.lancedb_path = Some(PathBuf::from(v));
+                }
+            }
         }
         if self.rejected_dir.as_os_str().is_empty() {
             let parent = self
@@ -817,6 +852,7 @@ mod suggestion_tests {
             LoadError::Dedup("bad dedup".to_string()),
             LoadError::Audit("bad audit".to_string()),
             LoadError::Contract("unknown field foo".to_string()),
+            LoadError::LanceDb("cannot connect to the LanceDB store".to_string()),
             LoadError::Arrow(etl_arrow::EtlArrowError::TooLarge {
                 what: "IPC stream".to_string(),
                 bytes: 2,

@@ -48,6 +48,14 @@
 //!   the loader applies them per contract via
 //!   [`LoadConfig::drift_overrides`] and records the run's drift in
 //!   [`LoadReport::drift`].
+//! - [`lancedb`]: the LanceDB vector mirror (CHIMNEY 10/10 E3) —
+//!   [`LanceMirror`] buffers each batch's inserts + dedup
+//!   replacements and flushes them to the LanceDB store at the
+//!   batch commit (deletes first, then adds grouped by dims,
+//!   `optimize()` + version tag per table). Disabled (no
+//!   `lancedb_path` configured) it is a pure no-op; the store
+//!   itself lives behind the crate's `lancedb` feature (default
+//!   off — see `etl-lancedb/MEASUREMENT.md`).
 //!
 //! The DB schema is FIXED (no schema change, no ALTER). `vector_id` is
 //! DROPPED at the DB boundary (no such column — coordinator decision,
@@ -65,6 +73,7 @@ pub mod db;
 pub mod dedup;
 pub mod drain;
 pub mod history;
+pub mod lancedb;
 pub mod load;
 pub mod manifest;
 pub mod provenance;
@@ -81,6 +90,7 @@ pub use db::{
 pub use dedup::*;
 pub use drain::*;
 pub use history::*;
+pub use lancedb::*;
 pub use load::*;
 pub use manifest::*;
 pub use provenance::*;

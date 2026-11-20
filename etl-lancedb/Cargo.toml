@@ -1,0 +1,31 @@
+[package]
+name = "etl-lancedb"
+version = "0.1.0"
+edition = "2021"
+description = "LanceDB vector store beside SQLite for the Lucidota system / Krampus Express CHIMNEY pipeline (CHIMNEY 10/10 Wave E, backlog E3 / R5 §3): a derived mirror of the loader's embeddings, one table per dims, every batch version-tagged at write with optimize() after every batch load. Sync API over an owned tokio runtime — the loader stays sync."
+
+[dependencies]
+# E3 pin: LanceDB pinned EXACT (=0.41.0). R5 verified 0.41.0
+# (2026-10-29); re-verified as the latest STABLE on crates.io
+# 2026-11-19 (`cargo search lancedb` — 0.42.0 exists only as
+# -beta.x pre-releases, never pinned). Never float this version:
+# the OSS/Enterprise feature line has moved before (R5 §3), LanceDB
+# storage formats churn across minors, and this crate's API surface
+# (Tags, OptimizeAction, merge_insert) is verified against 0.41.0
+# source only. Default features are empty upstream (verified in the
+# published manifest), so no cloud/remote/embedding features ride
+# along: local embedded directory only, no server, no network.
+lancedb = "=0.41.0"
+# Runtime for the sync wrapper: lancedb is async-only, the loader is
+# sync, so LanceStore owns one multi-thread runtime and block_on's.
+# Same major line lancedb itself uses (1.23+); features union with
+# lancedb's (rt-multi-thread, sync, io-util, net, time) — this crate
+# adds nothing beyond rt-multi-thread.
+tokio = { version = "1", features = ["rt-multi-thread"] }
+# Stream collection for query results (TryStreamExt::try_collect).
+# lancedb depends on futures 0.3 itself, so this adds no new crate
+# to the tree.
+futures = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

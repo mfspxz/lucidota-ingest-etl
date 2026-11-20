@@ -19,11 +19,22 @@ edition = "2021"
 # function in-process. NO DEFAULT_FILES (H6): zero positional inputs is a
 # usage error (exit 2).
 
+[features]
+default = []
+# E3: LanceDB vector mirror (etl-lancedb, lancedb =0.41.0). Default
+# OFF: the binary-size gate (etl-lancedb/MEASUREMENT.md) measured the
+# Rust-SDK link cost as large, so the mirror is opt-in — a configured
+# lancedb_path on a binary built without this feature fails the load
+# closed at mirror open, never silently. Enable with
+# --features etl-load-embeddings/lancedb (workspace) or --features lancedb.
+lancedb = ["dep:etl-lancedb"]
+
 [dependencies]
 organelle-core = { path = "../../organelle/core" }
 etl-arrow = { path = "../etl-arrow" }
 etl-bounded-io = { path = "../etl-bounded-io" }
 etl-duck = { path = "../etl-duck" }
+etl-lancedb = { path = "../etl-lancedb", optional = true }
 etl-lineage = { path = "../etl-lineage" }
 etl-schema = { path = "../etl-schema" }
 etl-scrub = { path = "../etl-scrub" }

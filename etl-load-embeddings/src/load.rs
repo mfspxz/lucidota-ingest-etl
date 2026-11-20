@@ -957,6 +957,16 @@ fn load_embeddings_inner(
         file_rejection_contract.reference(),
     ]);
 
+    // LanceDB mirror (CHIMNEY 10/10 E3): opened once per run,
+    // BEFORE any DB read or write — a store that cannot open fails
+    // the run before the first row moves. Disabled (no path
+    // configured) this is a pure no-op; a configured path on a
+    // binary built without the `lancedb` feature fails closed here.
+    // `lance_batch_index` counts SQLite batch commits (one mirror
+    // flush per commit).
+    let mut lance_mirror = crate::lancedb::LanceMirror::open(cfg)?;
+    let mut lance_batch_index: u64 = 0;
+
     // ---- incremental planning (CHIMNEY 10/10 D4) ----
     // Cursors live with the data: per-file watermarks in
     // `chimney_state` (the destination DB, never a sidecar file). A
@@ -1565,6 +1575,10 @@ fn load_embeddings_inner(
                                 "DELETE FROM embeddings WHERE chunk_id = ?1 AND model = ?2 AND config = ?3",
                                 rusqlite::params![cid, old_row.model, old_row.config],
                             )?;
+                            // LanceDB mirror (E3): the replaced row
+                            // leaves the mirror at the batch flush
+                            // (deletes run before adds).
+                            lance_mirror.record_delete(&cid, &old_row.model, &old_row.config);;
                             dedup_report.record_replace(
                                 &model,
                                 &old_row.model,
@@ -1681,6 +1695,10 @@ fn load_embeddings_inner(
                 },
             )?;
             history_summary.versions_opened += 1;
+            // LanceDB mirror (E3): the inserted row rides the next
+            // batch flush (buffered; validated against the store at
+            // flush time).
+            lance_mirror.record_insert(&cid, &model, &config, dims, &vec);
             pending += 1;
             *inserted_per_pair
                 .entry((model.clone(), config.clone()))
@@ -1689,6 +1707,12 @@ fn load_embeddings_inner(
             provenance_reports[file_idx].rows_loaded += 1;
 
             if pending >= cfg.batch_size as u64 {
+                // LanceDB mirror (E3): flush BEFORE the SQLite
+                // commit — a mirror failure aborts the batch before
+                // SQLite commits it (the open transaction rolls back
+                // with the error return).
+                lance_mirror.flush_batch(run_id, lance_batch_index)?;
+                lance_batch_index += 1;
                 do_commit(conn)?;
                 conn.execute_batch("begin;")?;
                 pending = 0;
@@ -1696,6 +1720,10 @@ fn load_embeddings_inner(
         }
 
         if pending > 0 {
+            // LanceDB mirror (E3): the per-file tail flush, same
+            // before-commit order as the batch flush above.
+            lance_mirror.flush_batch(run_id, lance_batch_index)?;
+            lance_batch_index += 1;
             do_commit(conn)?;
             conn.execute_batch("begin;")?;
             pending = 0;
@@ -2436,6 +2464,130 @@ mod tests {
         let report = load_embeddings(&cfg, &mut conn).unwrap();
         assert_eq!(report.stats.inserted, 501);
         assert_eq!(commit_count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lancedb_unconfigured_load_is_unchanged() {
+        // E3: with no LanceDB path configured the mirror hook is a
+        // no-op and the load behaves exactly as before — same
+        // counts, same commits, sealed report verifies, and no
+        // LanceDB artifact appears anywhere in the temp dir.
+        let dir = tmpdir("lance-noop");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "t");
+        insert_chunk(&conn, "c2", "t");
+        let path = dir.join("in.jsonl");
+        write_jsonl(
+            &path,
+            &[row_json("c1", None, 1024, 1.0), row_json("c2", None, 1024, 2.0)],
+        );
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path];
+        cfg.batch_size = 1;
+        assert!(cfg.lancedb_path.is_none());
+        reset_commit_count();
+        let report = load_embeddings(&cfg, &mut conn).unwrap();
+        assert_eq!(report.stats.inserted, 2);
+        assert_eq!(commit_count(), 2);
+        assert!(report.verify(), "sealed report verifies");
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains("lance"),
+                "unconfigured load left a LanceDB artifact behind: {name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(not(feature = "lancedb"))]
+    fn lancedb_configured_but_no_feature_fails_load() {
+        // E3 fail-closed: a configured mirror path on a binary built
+        // without the `lancedb` feature fails the load at mirror
+        // open — before any row is read — never a silent no-mirror.
+        let dir = tmpdir("lance-nofeature");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "t");
+        let path = dir.join("in.jsonl");
+        write_jsonl(&path, &[row_json("c1", None, 1024, 1.0)]);
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path];
+        cfg.lancedb_path = Some(dir.join("store"));
+        let err = load_embeddings(&cfg, &mut conn).unwrap_err();
+        assert!(
+            matches!(err, LoadError::LanceDb(_)),
+            "expected LanceDb error, got: {err}"
+        );
+        assert!(err.to_string().contains("without the `lancedb` feature"));
+        let count: i64 = conn
+            .query_row("select count(*) from embeddings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "no row moved before the mirror failure");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(feature = "lancedb")]
+    fn lancedb_mirror_load_tags_batches() {
+        // E3 end-to-end: a 2-row load with batch_size 1 flushes two
+        // mirror batches (b0, b1), each optimized + version-tagged,
+        // and the mirrored rows round-trip with their full tags.
+        let dir = tmpdir("lance-mirror");
+        let db = dir.join("db.sqlite");
+        let mut conn = setup_db(&db);
+        insert_chunk(&conn, "c1", "t");
+        insert_chunk(&conn, "c2", "t");
+        let path = dir.join("in.jsonl");
+        write_jsonl(
+            &path,
+            &[row_json("c1", None, 1024, 1.0), row_json("c2", None, 1024, 2.0)],
+        );
+        let store_dir = dir.join("store");
+        let mut cfg = base_cfg(&db, MISTRAL);
+        cfg.input_files = vec![path];
+        cfg.batch_size = 1;
+        cfg.lancedb_path = Some(store_dir.clone());
+        let report = load_embeddings(&cfg, &mut conn).unwrap();
+        assert_eq!(report.stats.inserted, 2);
+        assert!(report.verify(), "sealed report verifies");
+
+        let store = etl_lancedb::LanceStore::open(&store_dir).unwrap();
+        assert_eq!(store.count_rows(1024).unwrap(), 2);
+        let tags = store.list_tags(1024).unwrap();
+        assert_eq!(tags.len(), 2);
+        assert!(tags[0].0.ends_with("-b0"), "tag 0: {}", tags[0].0);
+        assert!(tags[1].0.ends_with("-b1"), "tag 1: {}", tags[1].0);
+        let run0 = tags[0].0.strip_suffix("-b0").unwrap();
+        let run1 = tags[1].0.strip_suffix("-b1").unwrap();
+        assert_eq!(run0, run1, "both batches share the run id");
+        assert!(run0.starts_with("load-"), "run id: {run0}");
+
+        let mut scanned = store.scan_all(1024).unwrap();
+        scanned.sort_by(|a, b| a.chunk_id.cmp(&b.chunk_id));
+        assert_eq!(scanned.len(), 2);
+        assert_eq!(scanned[0].chunk_id, "c1");
+        assert_eq!(scanned[0].batch_index, 0);
+        assert_eq!(scanned[1].chunk_id, "c2");
+        assert_eq!(scanned[1].batch_index, 1);
+        for row in &scanned {
+            assert_eq!(row.run_id, run0);
+            assert_eq!(row.model, MISTRAL);
+            assert_eq!(row.config, "mistral-embed/passage/float32");
+            assert_eq!(row.dims, 1024);
+        }
+        // Write→query round-trip through the real loader path: c1's
+        // vector comes back first, distance 0, bit-identical.
+        let mut query = vec![0.0f32; 1024];
+        query[0] = 1.0;
+        let hits = store.query_nearest(1024, &query, 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].row.chunk_id, "c1");
+        assert_eq!(hits[0].distance, 0.0);
+        assert_eq!(hits[0].row.vector, query);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
