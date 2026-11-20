@@ -1,0 +1,32 @@
+{"kind": "incoming", "chunk_id": "c-gemini-beats-cohere", "model": "gemini-embedding-001"}
+{"kind": "incoming", "chunk_id": "c-gemini-beats-cohere", "model": "embed-english-v3.0"}
+{"kind": "incoming", "chunk_id": "c-same-step-nvidia", "model": "nvidia/nemotron-3.5-embed-1b"}
+{"kind": "incoming", "chunk_id": "c-same-step-nvidia", "model": "nvidia/nemotron-3-embed-1b"}
+{"kind": "incoming", "chunk_id": "c-same-step-cf", "model": "@cf/baai/bge-m3"}
+{"kind": "incoming", "chunk_id": "c-same-step-cf", "model": "@cf/qwen/qwen3-embedding-0.6b"}
+{"kind": "incoming", "chunk_id": "c-same-step-cf", "model": "@cf/baai/bge-large-en-v1.5"}
+{"kind": "incoming", "chunk_id": "c-replace", "model": "gemini-embedding-001"}
+{"kind": "existing", "chunk_id": "c-replace", "model": "embed-english-v3.0", "config": "embed-english-v3.0/search_document/float32"}
+{"kind": "incoming", "chunk_id": "c-replace-twice", "model": "nvidia/nemotron-3.5-embed-1b"}
+{"kind": "incoming", "chunk_id": "c-replace-twice", "model": "nvidia/nemotron-3-embed-1b"}
+{"kind": "existing", "chunk_id": "c-replace-twice", "model": "gemini-embedding-001", "config": "gemini-embedding-001/passage/float32"}
+{"kind": "incoming", "chunk_id": "c-skip", "model": "embed-english-v3.0"}
+{"kind": "existing", "chunk_id": "c-skip", "model": "gemini-embedding-001", "config": "gemini-embedding-001/passage/float32"}
+{"kind": "existing", "chunk_id": "c-ghost", "model": "mistral-embed", "config": "mistral-embed/passage/float32"}
+{"kind": "incoming", "chunk_id": "c-dup-incoming", "model": "gemini-embedding-001"}
+{"kind": "incoming", "chunk_id": "c-dup-incoming", "model": "gemini-embedding-001"}
+{"kind": "incoming", "chunk_id": "c-dup-incoming", "model": "embed-english-v3.0"}
+{"kind": "incoming", "chunk_id": "c-dup-existing", "model": "nvidia/nemotron-3.5-embed-1b"}
+{"kind": "existing", "chunk_id": "c-dup-existing", "model": "embed-english-v3.0", "config": "embed-english-v3.0/search_document/float32"}
+{"kind": "existing", "chunk_id": "c-dup-existing", "model": "embed-english-v3.0", "config": "embed-english-v3.0/search_document/float32"}
+{"kind": "incoming", "chunk_id": "c-two-existing", "model": "nvidia/nemotron-3.5-embed-1b"}
+{"kind": "existing", "chunk_id": "c-two-existing", "model": "gemini-embedding-001", "config": "gemini-embedding-001/passage/float32"}
+{"kind": "existing", "chunk_id": "c-two-existing", "model": "embed-english-v3.0", "config": "embed-english-v3.0/search_document/float32"}
+{"kind": "incoming", "chunk_id": "c-all-five", "model": "nvidia/nemotron-3.5-embed-1b"}
+{"kind": "incoming", "chunk_id": "c-all-five", "model": "gemini-embedding-001"}
+{"kind": "incoming", "chunk_id": "c-all-five", "model": "mistral-embed"}
+{"kind": "incoming", "chunk_id": "c-all-five", "model": "embed-english-v3.0"}
+{"kind": "incoming", "chunk_id": "c-all-five", "model": "@cf/baai/bge-m3"}
+{"kind": "incoming", "chunk_id": "c-mistral-only", "model": "mistral-embed"}
+{"kind": "incoming", "chunk_id": "c-cf-beats-nothing", "model": "@cf/baai/bge-small-en-v1.5"}
+{"kind": "existing", "chunk_id": "c-cf-beats-nothing", "model": "@cf/baai/bge-base-en-v1.5", "config": "@cf/baai/bge-base-en-v1.5/passage/float32"}
