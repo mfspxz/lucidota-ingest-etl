@@ -56,6 +56,8 @@
 //! same [`Args`], same [`run_cli`], so the two invocations cannot
 //! drift apart.
 
+pub mod dedup;
+
 use clap::Parser;
 use etl_bounded_io::{
     capped_lines, limit_from_env, read_file_to_string_capped, read_to_end_capped,

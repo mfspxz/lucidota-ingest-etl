@@ -13,6 +13,8 @@ etl-bounded-io = { path = "../etl-bounded-io" }
 etl-scrub = { path = "../etl-scrub" }
 # D5: the canonical egress gate + per-batch provenance tuple.
 etl-schema = { path = "../etl-schema" }
+# P5 (D-P5-2/D-P5-4): the rusqlite-backed DedupStage (src/dedup.rs).
+rusqlite = { version = "0.38", features = ["bundled"] }
 clap = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
