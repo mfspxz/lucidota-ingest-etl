@@ -28,10 +28,16 @@
 //!   `--promote-run`). `--promote-run <RUN_ID>` / `--rollback-run
 //!   <RUN_ID>` promote / roll back without loading (no inputs).
 //!   `--run-id` names the promotion run (default: generated).
+//!   Read-only modes (no inputs, no mutation): `--plan-run
+//!   <RUN_ID>` prints the dry-run promotion plan for a staged
+//!   run; `--verify-run <RUN_ID>` prints the post-promotion
+//!   audit and exits 1 when it fails; `--list-promotions`
+//!   prints the ledger's run ids in promotion order.
 
 use crate::{
-    begin_stage, discard_stage, generate_run_id, is_canonical_db, load_embeddings,
-    promote, rollback, validate_run_id, ConfigError, LoadConfig, LoadError, LoadReport,
+    begin_stage, discard_stage, generate_run_id, is_canonical_db, list_promotion_run_ids,
+    load_embeddings, plan_promotion, promote, rollback, validate_run_id, verify_promotion,
+    ConfigError, LoadConfig, LoadError, LoadReport,
 };
 use clap::Parser;
 use std::path::{Path, PathBuf};
@@ -45,7 +51,7 @@ use std::process::ExitCode;
     name = "etl-load-embeddings",
     version,
     about,
-    after_help = "Example:\n  etl-load-embeddings --db state.sqlite --provider nvidia out1.jsonl out2.jsonl\n  etl-load-embeddings --db state.sqlite --promote-run run-2026-11-19-01\n  etl-load-embeddings --db state.sqlite --rollback-run run-2026-11-19-01"
+    after_help = "Example:\n  etl-load-embeddings --db state.sqlite --provider nvidia out1.jsonl out2.jsonl\n  etl-load-embeddings --db state.sqlite --promote-run run-2026-11-19-01\n  etl-load-embeddings --db state.sqlite --rollback-run run-2026-11-19-01\n  etl-load-embeddings --db state.sqlite --plan-run run-2026-11-19-01\n  etl-load-embeddings --db state.sqlite --verify-run run-2026-11-19-01\n  etl-load-embeddings --db state.sqlite --list-promotions"
 )]
 pub struct Args {
     /// Working-copy SQLite DB to load into (the canonical DB is refused).
@@ -133,10 +139,35 @@ pub struct Args {
     #[arg(long, value_name = "RUN_ID")]
     pub rollback_run: Option<String>,
 
+    /// Print the dry-run promotion plan for a staged run RUN_ID,
+    /// without loading and without mutating anything: staging
+    /// divergence, counts, backup presence. Takes no input
+    /// files. Conflicts with the other no-input modes and with
+    /// --no-promote.
+    #[arg(long, value_name = "RUN_ID")]
+    pub plan_run: Option<String>,
+
+    /// Print the post-promotion audit for RUN_ID, without loading
+    /// and without mutating anything: ledger row, backup hash,
+    /// live-vs-ledger counts. Exits 1 when the audit fails (the
+    /// JSON report is still printed). Takes no input files.
+    /// Conflicts with the other no-input modes and with
+    /// --no-promote.
+    #[arg(long, value_name = "RUN_ID")]
+    pub verify_run: Option<String>,
+
+    /// Print the promotion ledger's run ids in promotion order
+    /// (JSON array), without loading and without mutating
+    /// anything. Takes no input files. Conflicts with the other
+    /// no-input modes and with --no-promote.
+    #[arg(long)]
+    pub list_promotions: bool,
+
     /// Provider output JSONL files to load (at least one, unless
-    /// --promote-run / --rollback-run is given, which take none).
-    /// Required-ness is enforced in run(), not by clap, because
-    /// the promote/rollback modes take no inputs.
+    /// a no-input mode is given: --promote-run / --rollback-run /
+    /// --plan-run / --verify-run / --list-promotions, which take
+    /// none). Required-ness is enforced in run(), not by clap,
+    /// because the no-input modes take no inputs.
     pub inputs: Vec<PathBuf>,
 }
 
@@ -337,6 +368,9 @@ pub fn run(args: Args) -> ExitCode {
         no_promote,
         promote_run,
         rollback_run,
+        plan_run,
+        verify_run,
+        list_promotions,
         inputs,
     } = args;
 
@@ -351,9 +385,27 @@ pub fn run(args: Args) -> ExitCode {
     // Mode validation (E8): usage errors, exit 2. run() is also
     // callable as a library fn, so these are enforced here, not
     // only by clap's conflicts_with.
-    if promote_run.is_some() && rollback_run.is_some() {
+    //
+    // The no-input modes (promote / rollback / plan / verify /
+    // list) are mutually exclusive: at most one per invocation.
+    let no_input_mode = promote_run.is_some()
+        || rollback_run.is_some()
+        || plan_run.is_some()
+        || verify_run.is_some()
+        || list_promotions;
+    let mode_count = [
+        promote_run.is_some(),
+        rollback_run.is_some(),
+        plan_run.is_some(),
+        verify_run.is_some(),
+        list_promotions,
+    ]
+    .iter()
+    .filter(|b| **b)
+    .count();
+    if mode_count > 1 {
         return usage_error(
-            "--promote-run and --rollback-run conflict: pass at most one",
+            "--promote-run, --rollback-run, --plan-run, --verify-run, and --list-promotions conflict: pass at most one",
         );
     }
     if direct && no_promote {
@@ -366,32 +418,40 @@ pub fn run(args: Args) -> ExitCode {
             "--direct and --run-id conflict: --run-id only applies to staged loads",
         );
     }
-    if no_promote && (promote_run.is_some() || rollback_run.is_some()) {
+    if no_promote && no_input_mode {
         return usage_error(
-            "--no-promote conflicts with --promote-run / --rollback-run: it only applies to a staged load",
+            "--no-promote conflicts with --promote-run / --rollback-run / --plan-run / --verify-run / --list-promotions: it only applies to a staged load",
         );
     }
-    if let Some(id) = promote_run.as_ref().or(rollback_run.as_ref()) {
+    if let Some(id) = promote_run
+        .as_ref()
+        .or(rollback_run.as_ref())
+        .or(plan_run.as_ref())
+        .or(verify_run.as_ref())
+    {
         if let Err(e) = validate_run_id(id) {
             return usage_error(&e.to_string());
         }
-        if !inputs.is_empty() {
-            return usage_error(
-                "--promote-run / --rollback-run take no input files: they operate on an existing staging file / backup, not a load",
-            );
-        }
+    }
+    if no_input_mode && !inputs.is_empty() {
+        return usage_error(
+            "--promote-run / --rollback-run / --plan-run / --verify-run / --list-promotions take no input files: they operate on an existing staging file / backup / ledger, not a load",
+        );
     }
     if let Some(id) = run_id_arg.as_ref() {
         if let Err(e) = validate_run_id(id) {
             return usage_error(&e.to_string());
         }
     }
-    if promote_run.is_none() && rollback_run.is_none() && inputs.is_empty() {
+    if !no_input_mode && inputs.is_empty() {
         return usage_error("no input files supplied (zero positional inputs is a usage error)");
     }
 
     // Canonical-DB denylist (WO-FB3): refuse before opening anything.
     // Applies to promote/rollback too — neither may touch canonical.
+    // The read-only modes go through the same gate: a plan/verify/
+    // list against the canonical DB is refused outright, not
+    // silently allowed past the denylist.
     if is_canonical_db(&db_path) {
         eprintln!(
             "error: refusing to write the canonical DB: {}",
@@ -430,6 +490,83 @@ pub fn run(args: Args) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("error: cannot serialize rollback outcome: {e}");
+                    ExitCode::from(1)
+                }
+            },
+            Err(e) => {
+                eprintln!("error: {}", etl_scrub::scrub(&e.to_string()));
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    // Plan-only mode: dry-run preflight, no load, no config, no
+    // mutation. Prints the plan JSON; a refusal (already
+    // promoted, no staging file, non-empty sidecar) is a run
+    // failure, exit 1.
+    if let Some(run_id) = plan_run {
+        return match plan_promotion(&db_path, &run_id) {
+            Ok(report) => match serde_json::to_string(&report) {
+                Ok(json) => {
+                    println!("{}", etl_scrub::scrub(&json));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: cannot serialize promotion plan: {e}");
+                    ExitCode::from(1)
+                }
+            },
+            Err(e) => {
+                eprintln!("error: {}", etl_scrub::scrub(&e.to_string()));
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    // Verify-only mode: post-promotion audit, no load, no config,
+    // no mutation. Prints the verification JSON either way; a
+    // FAILED audit is exit 1 (the report is the evidence), an
+    // infra failure (missing prod, unreadable DB) is exit 1 too.
+    if let Some(run_id) = verify_run {
+        return match verify_promotion(&db_path, &run_id) {
+            Ok(verification) => {
+                let passed = verification.passed;
+                match serde_json::to_string(&verification) {
+                    Ok(json) => {
+                        println!("{}", etl_scrub::scrub(&json));
+                        if passed {
+                            ExitCode::SUCCESS
+                        } else {
+                            eprintln!(
+                                "error: promotion verification failed for run {run_id} (see the report above)"
+                            );
+                            ExitCode::from(1)
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("error: cannot serialize promotion verification: {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {}", etl_scrub::scrub(&e.to_string()));
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    // List-only mode: the ledger's run ids in promotion order,
+    // no load, no config, no mutation. Prints a JSON array.
+    if list_promotions {
+        return match list_promotion_run_ids(&db_path) {
+            Ok(run_ids) => match serde_json::to_string(&run_ids) {
+                Ok(json) => {
+                    println!("{}", etl_scrub::scrub(&json));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: cannot serialize promotion list: {e}");
                     ExitCode::from(1)
                 }
             },
@@ -607,6 +744,9 @@ mod tests {
             no_promote: false,
             promote_run: None,
             rollback_run: None,
+            plan_run: None,
+            verify_run: None,
+            list_promotions: false,
             inputs,
         }
     }
@@ -655,6 +795,9 @@ mod tests {
             no_promote: false,
             promote_run: None,
             rollback_run: None,
+            plan_run: None,
+            verify_run: None,
+            list_promotions: false,
             inputs: vec![std::env::temp_dir().join("does-not-exist.jsonl")],
         };
         assert_eq!(run(args), ExitCode::from(2));
@@ -707,6 +850,9 @@ mod tests {
             no_promote: false,
             promote_run: None,
             rollback_run: None,
+            plan_run: None,
+            verify_run: None,
+            list_promotions: false,
             inputs: vec![std::env::temp_dir().join("does-not-exist.jsonl")],
         };
         assert_eq!(run(bad), ExitCode::from(2));
@@ -728,6 +874,9 @@ mod tests {
             no_promote: false,
             promote_run: None,
             rollback_run: None,
+            plan_run: None,
+            verify_run: None,
+            list_promotions: false,
             inputs: vec![std::env::temp_dir().join("does-not-exist.jsonl")],
         };
         assert_eq!(run(bad_mode), ExitCode::from(2));
@@ -1052,6 +1201,163 @@ mod tests {
     }
 
     #[test]
+    fn plan_verify_list_round_trip_through_run() {
+        // E8 read modes end-to-end through run(): plan the staged
+        // run, promote it, verify it, list it, roll it back —
+        // then verify fails (exit 1) and the list is empty again.
+        // Every read mode leaves prod byte-identical.
+        let dir = tmpdir("read-modes");
+        let db = dir.join("prod.sqlite");
+        let conn = setup_db(&db);
+        insert_chunk(&conn, "c1");
+        drop(conn);
+        let before = prod_sha(&db);
+        let input = dir.join("in.jsonl");
+        write_jsonl(&input, &[row_json("c1", 1024, 1.0)]);
+
+        // Stage + load, no promotion.
+        let mut args = load_args(&db, vec![input]);
+        args.run_id = Some("run-rm".to_string());
+        args.no_promote = true;
+        assert_eq!(run(args), ExitCode::SUCCESS);
+        assert_eq!(prod_sha(&db), before);
+        assert!(staging_path(&db, "run-rm").is_file());
+
+        // Plan: exit 0, staging kept, prod untouched.
+        let mut args = load_args(&db, vec![]);
+        args.plan_run = Some("run-rm".to_string());
+        assert_eq!(run(args), ExitCode::SUCCESS);
+        assert_eq!(prod_sha(&db), before);
+        assert!(staging_path(&db, "run-rm").is_file());
+
+        // Promote, then verify + list.
+        let mut args = load_args(&db, vec![]);
+        args.promote_run = Some("run-rm".to_string());
+        assert_eq!(run(args), ExitCode::SUCCESS);
+        let promoted_sha = prod_sha(&db);
+        assert_ne!(promoted_sha, before);
+        let mut args = load_args(&db, vec![]);
+        args.verify_run = Some("run-rm".to_string());
+        assert_eq!(run(args), ExitCode::SUCCESS);
+        assert_eq!(prod_sha(&db), promoted_sha);
+        let mut args = load_args(&db, vec![]);
+        args.list_promotions = true;
+        assert_eq!(run(args), ExitCode::SUCCESS);
+        assert_eq!(prod_sha(&db), promoted_sha);
+
+        // A plan for the already-promoted run refuses (exit 1,
+        // not a usage error): the staging file is gone, and the
+        // ledger gate would refuse anyway.
+        let mut args = load_args(&db, vec![]);
+        args.plan_run = Some("run-rm".to_string());
+        assert_eq!(run(args), ExitCode::from(1));
+
+        // Roll back: prod byte-identical to before the run.
+        let mut args = load_args(&db, vec![]);
+        args.rollback_run = Some("run-rm".to_string());
+        assert_eq!(run(args), ExitCode::SUCCESS);
+        assert_eq!(prod_sha(&db), before);
+
+        // Verify now FAILS (exit 1): the rolled-back run has no
+        // success record in prod. The list is empty again (exit
+        // 0 — an empty ledger is not an error).
+        let mut args = load_args(&db, vec![]);
+        args.verify_run = Some("run-rm".to_string());
+        assert_eq!(run(args), ExitCode::from(1));
+        assert_eq!(prod_sha(&db), before);
+        let mut args = load_args(&db, vec![]);
+        args.list_promotions = true;
+        assert_eq!(run(args), ExitCode::SUCCESS);
+        assert_eq!(prod_sha(&db), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_mode_failures_exit_1_not_2() {
+        // Operational failures of the read modes are run failures
+        // (exit 1), not usage errors (exit 2).
+        let dir = tmpdir("read-modes-err");
+        let db = dir.join("prod.sqlite");
+        let conn = setup_db(&db);
+        drop(conn);
+
+        // Verify on a never-promoted run: the audit fails, exit 1.
+        let mut args = load_args(&db, vec![]);
+        args.verify_run = Some("run-1".to_string());
+        assert_eq!(run(args), ExitCode::from(1));
+
+        // Plan with no staging file: exit 1.
+        let mut args = load_args(&db, vec![]);
+        args.plan_run = Some("run-1".to_string());
+        assert_eq!(run(args), ExitCode::from(1));
+
+        // List on an existing prod with no ledger: exit 0 (empty).
+        let mut args = load_args(&db, vec![]);
+        args.list_promotions = true;
+        assert_eq!(run(args), ExitCode::SUCCESS);
+
+        // List on a missing prod: exit 1.
+        let missing = dir.join("nope.sqlite");
+        let mut args = load_args(&missing, vec![]);
+        args.list_promotions = true;
+        assert_eq!(run(args), ExitCode::from(1));
+
+        // Verify on a missing prod: exit 1.
+        let mut args = load_args(&missing, vec![]);
+        args.verify_run = Some("run-1".to_string());
+        assert_eq!(run(args), ExitCode::from(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_mode_conflicts_are_usage_errors() {
+        // The read modes are mutually exclusive with each other
+        // and with the other no-input modes, take no inputs, and
+        // validate their run ids — all usage errors (exit 2).
+        let dir = tmpdir("read-modes-conflict");
+        let db = dir.join("prod.sqlite");
+        let conn = setup_db(&db);
+        drop(conn);
+
+        // plan + verify together.
+        let mut args = load_args(&db, vec![]);
+        args.plan_run = Some("run-1".to_string());
+        args.verify_run = Some("run-1".to_string());
+        assert_eq!(run(args), ExitCode::from(2));
+
+        // list + promote together.
+        let mut args = load_args(&db, vec![]);
+        args.list_promotions = true;
+        args.promote_run = Some("run-1".to_string());
+        assert_eq!(run(args), ExitCode::from(2));
+
+        // plan with inputs.
+        let mut args = load_args(&db, vec![dir.join("in.jsonl")]);
+        args.plan_run = Some("run-1".to_string());
+        assert_eq!(run(args), ExitCode::from(2));
+
+        // list with inputs.
+        let mut args = load_args(&db, vec![dir.join("in.jsonl")]);
+        args.list_promotions = true;
+        assert_eq!(run(args), ExitCode::from(2));
+
+        // no_promote + plan.
+        let mut args = load_args(&db, vec![]);
+        args.no_promote = true;
+        args.plan_run = Some("run-1".to_string());
+        assert_eq!(run(args), ExitCode::from(2));
+
+        // Invalid run-id charset (--plan-run and --verify-run).
+        let mut args = load_args(&db, vec![]);
+        args.plan_run = Some("../escape".to_string());
+        assert_eq!(run(args), ExitCode::from(2));
+        let mut args = load_args(&db, vec![]);
+        args.verify_run = Some("../escape".to_string());
+        assert_eq!(run(args), ExitCode::from(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn promotion_flags_parse_through_clap() {
         // The new flags parse (clap shape) — behavior is covered
         // by the run() tests above.
@@ -1088,5 +1394,33 @@ mod tests {
         ])
         .expect("parses");
         assert!(args.direct);
+        let args = Args::try_parse_from([
+            "etl-load-embeddings",
+            "--db",
+            "/tmp/x.sqlite",
+            "--plan-run",
+            "run-1",
+        ])
+        .expect("plan-run parses with no inputs");
+        assert_eq!(args.plan_run.as_deref(), Some("run-1"));
+        assert!(args.inputs.is_empty());
+        let args = Args::try_parse_from([
+            "etl-load-embeddings",
+            "--db",
+            "/tmp/x.sqlite",
+            "--verify-run",
+            "run-1",
+        ])
+        .expect("verify-run parses with no inputs");
+        assert_eq!(args.verify_run.as_deref(), Some("run-1"));
+        let args = Args::try_parse_from([
+            "etl-load-embeddings",
+            "--db",
+            "/tmp/x.sqlite",
+            "--list-promotions",
+        ])
+        .expect("list-promotions parses with no inputs");
+        assert!(args.list_promotions);
+        assert!(args.inputs.is_empty());
     }
 }

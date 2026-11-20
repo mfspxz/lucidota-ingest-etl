@@ -54,7 +54,9 @@
 //!   rename; a bad run cannot corrupt prod; rollback restores the
 //!   pre-promotion bytes. The `chimney_promotions` ledger lives
 //!   in the DB (see [`db::PromotionDb`]) and travels with the
-//!   data it describes.
+//!   data it describes. The read side — dry-run plan, post-
+//!   promotion audit, ledger listing — opens prod read-only
+//!   (see [`db::PromotionDbRead`]).
 //!
 //! The DB schema is FIXED (no schema change, no ALTER). `vector_id` is
 //! DROPPED at the DB boundary (no such column — coordinator decision,
@@ -84,8 +86,8 @@ pub use audit::*;
 pub use checks::*;
 pub use config::*;
 pub use db::{
-    AuditDb, ChecksDb, DrainDb, PromotionDb, ReceiptDb, StateDb, SqliteLoadDb,
-    SqliteLoadDbMut,
+    AuditDb, ChecksDb, DrainDb, PromotionDb, PromotionDbRead, ReceiptDb, StateDb,
+    SqliteLoadDb, SqliteLoadDbMut,
 };
 pub use dedup::*;
 pub use drain::*;

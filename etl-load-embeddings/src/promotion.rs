@@ -47,6 +47,57 @@
 //!   because they only ever existed in the promoted file.
 //! * [`discard_stage`] removes a staging file (the failure path:
 //!   a failed load's staging copy is discarded, prod untouched).
+//! * [`plan_promotion`] is the dry-run preflight: it reports what
+//!   a promotion WOULD do (staging divergence, counts, backup
+//!   presence) without touching prod — every DB open is read-only.
+//! * [`verify_promotion`] is the post-promotion audit: ledger row
+//!   present, backup present and hash-matching, live counts equal
+//!   to the ledger counts — all checks reported in one struct, a
+//!   failed check is `passed: false`, never an error.
+//! * [`list_promotions`] lists the ledger rows in
+//!   `(promoted_at, run_id)` order (a missing ledger table reads
+//!   as an empty list); [`list_promotion_run_ids`] is the
+//!   run-id-only convenience for the CLI's `--list-promotions`.
+//!
+//! # Factory adaptation (E8 read side)
+//!
+//! The plan / verify / list pure logic is factory-built:
+//! organelle-factory job `chimney-e8-promotion`, units u1
+//! `promotion-plan`, u2 `promotion-verify`, u3 `promotion-list`
+//! (assembly direct test 21 passed / 0 failed, job-verified).
+//! The organelle membranes (`Organelle` impls, names
+//! `promotion-plan` / `promotion-verify` / `promotion-list`)
+//! live in that job's assembly; this module is the pure logic
+//! the loader actually calls. Each function cites its unit in
+//! its doc header.
+//!
+//! Landing adaptations (deliberate, not drift):
+//!
+//! * DB access runs through the narrow [`PromotionDbRead`]
+//!   trait (`crate::db`) over [`SqliteLoadDb::open_read_only`]
+//!   — the factory units name raw rusqlite `Connection`s, which
+//!   the D7 boundary forbids here. The SQL is unchanged.
+//! * Factory errors map onto this module's [`PromotionError`]:
+//!   the factory's `Sqlite` variant becomes `Load`
+//!   ([`LoadError::Sqlite`]); the crate's error is authoritative
+//!   (it also carries `StagingExists`, `NotPromoted`,
+//!   `BackupMissing`, `BackupMismatch`, which the factory units
+//!   never needed).
+//! * The shared helpers (`validate_run_id`, `staging_path`,
+//!   `backup_path`, `sidecar_path`, `file_sha256`,
+//!   `promotion_counts`, the ledger read) are NOT re-vendored:
+//!   the crate's copies are authoritative and the factory's are
+//!   identical by construction — except u2's, which diverge: its
+//!   `backup_path` uses a `.bak.<run_id>` suffix scheme (the
+//!   crate's `<base>.backup-<run_id>.sqlite` is what
+//!   [`promote`] actually writes, so verify uses the crate's),
+//!   its ledger read errors on a missing table (the crate's
+//!   reads `None` — a never-promoted run is a failed report,
+//!   not an error), and its `promotion_counts` requires the
+//!   `chimney_state` table (the crate's counts a missing table
+//!   as 0, the pre-D4 case). u3's `promotion_counts` is not
+//!   vendored at all: it counts ledger rows, not
+//!   embeddings/watermarks, and the list logic never uses it.
 //!
 //! # Consistency: watermark + receipt + ledger travel together
 //!
@@ -100,11 +151,13 @@
 //!   so a healthy prod has no `-wal` sidecar. [`begin_stage`]
 //!   refuses a prod with a non-empty `-wal` / `-shm` sidecar
 //!   rather than copying a file whose frames live elsewhere.
-//! * No `--status` command: the ledger is queryable with any
-//!   SQLite client (`SELECT * FROM chimney_promotions`).
+//!   ([`plan_promotion`] refuses it too, for the same reason.)
+//! * No `--status` subcommand: the ledger is listed by
+//!   [`list_promotions`] (`--list-promotions`) and queryable
+//!   with any SQLite client (`SELECT * FROM chimney_promotions`).
 
 use crate::config::{now_iso, sha256_file, LoadError};
-use crate::db::{PromotionDb, SqliteLoadDbMut};
+use crate::db::{PromotionDb, PromotionDbRead, SqliteLoadDb, SqliteLoadDbMut};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -651,6 +704,200 @@ pub fn rollback(prod: &Path, run_id: &str) -> Result<RollbackOutcome, PromotionE
 }
 
 // ---------------------------------------------------------------------------
+// Read side: plan / verify / list (factory job `chimney-e8-promotion`,
+// units u1/u2/u3 — pure logic vendored verbatim, membranes in the
+// assembly; see the module docs for the landing adaptations).
+// ---------------------------------------------------------------------------
+
+/// The dry-run plan for a promotion: what [`promote`] WOULD do,
+/// computed without touching prod. Factory job
+/// `chimney-e8-promotion`, unit u1 `promotion-plan` — the struct
+/// is vendored verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotionPlanReport {
+    pub run_id: String,
+    pub prod_path: PathBuf,
+    pub staging_path: PathBuf,
+    pub backup_path: PathBuf,
+    pub backup_exists: bool,
+    pub prod_sha256: String,
+    pub staging_sha256: String,
+    pub staging_diverged: bool,
+    pub embeddings_count: i64,
+    pub watermark_count: i64,
+}
+
+/// The promotion dry-run plan (preflight, no mutation). Factory
+/// job `chimney-e8-promotion`, unit u1 `promotion-plan` — the
+/// logic is vendored verbatim; only the DB access is adapted
+/// (read-only opens through the [`PromotionDbRead`] trait, per
+/// D7, instead of the unit's raw rusqlite opens).
+///
+/// Refusals are errors, exactly as [`promote`] would refuse:
+/// an already-promoted run is [`PromotionError::AlreadyPromoted`],
+/// a missing staging file is [`PromotionError::StagingMissing`],
+/// a prod with a non-empty `-wal` / `-shm` sidecar is
+/// [`PromotionError::SidecarPresent`]. A plan call never mutates
+/// prod's bytes: both DB opens are read-only and the hashes are
+/// plain file reads.
+pub fn plan_promotion(prod: &Path, run_id: &str) -> Result<PromotionPlanReport, PromotionError> {
+    validate_run_id(run_id)?;
+    if !prod.is_file() {
+        return Err(PromotionError::ProdMissing(prod.display().to_string()));
+    }
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = sidecar_path(prod, suffix);
+        if let Ok(meta) = std::fs::metadata(&sidecar) {
+            if meta.len() > 0 {
+                return Err(PromotionError::SidecarPresent(
+                    sidecar.display().to_string(),
+                ));
+            }
+        }
+    }
+    let staging = staging_path(prod, run_id);
+    if !staging.is_file() {
+        return Err(PromotionError::StagingMissing(
+            staging.display().to_string(),
+        ));
+    }
+    {
+        let db = SqliteLoadDb::open_read_only(prod)?;
+        if let Some(record) = db.read_promotion(run_id)? {
+            if record.status == PROMOTION_STATUS_PROMOTED {
+                return Err(PromotionError::AlreadyPromoted {
+                    run_id: run_id.to_string(),
+                });
+            }
+        }
+    }
+    let (embeddings_count, watermark_count) = {
+        let db = SqliteLoadDb::open_read_only(&staging)?;
+        db.promotion_counts()?
+    };
+    let prod_sha256 = file_sha256(prod)?;
+    let staging_sha256 = file_sha256(&staging)?;
+    let backup = backup_path(prod, run_id);
+    Ok(PromotionPlanReport {
+        run_id: run_id.to_string(),
+        prod_path: prod.to_path_buf(),
+        staging_path: staging,
+        backup_path: backup.clone(),
+        backup_exists: backup.is_file(),
+        prod_sha256: prod_sha256.clone(),
+        staging_sha256: staging_sha256.clone(),
+        staging_diverged: staging_sha256 != prod_sha256,
+        embeddings_count,
+        watermark_count,
+    })
+}
+
+/// The post-promotion audit: every check reported, `passed`
+/// only when all four hold. Factory job `chimney-e8-promotion`,
+/// unit u2 `promotion-verify` — the struct is vendored verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotionVerification {
+    pub run_id: String,
+    pub passed: bool,
+    pub ledger_found: bool,
+    pub backup_present: bool,
+    pub backup_hash_matches: bool,
+    pub counts_match: bool,
+    pub embeddings_count: i64,
+    pub watermark_count: i64,
+    pub ledger_embeddings_count: i64,
+    pub ledger_watermark_count: i64,
+    pub prev_prod_sha256: String,
+    pub prod_sha256: String,
+}
+
+/// The post-promotion audit (verify, no mutation, all checks
+/// reported). Factory job `chimney-e8-promotion`, unit u2
+/// `promotion-verify` — the decision logic is vendored verbatim;
+/// the helpers underneath are the crate's authoritative ones
+/// (see the module docs: the unit's `.bak.<run_id>` backup
+/// scheme and missing-table-intolerant reads would not agree
+/// with what [`promote`] actually writes).
+///
+/// Check failures are reported in the struct (`passed: false`),
+/// NEVER as `Err`: `Err` is reserved for infra failures (missing
+/// prod, invalid run id, unreadable DB, unhashable file). A run
+/// that was never promoted — or was rolled back — returns `Ok`
+/// with `ledger_found: false` and `passed: false`.
+pub fn verify_promotion(
+    prod: &Path,
+    run_id: &str,
+) -> Result<PromotionVerification, PromotionError> {
+    validate_run_id(run_id)?;
+    if !prod.is_file() {
+        return Err(PromotionError::ProdMissing(prod.display().to_string()));
+    }
+    let db = SqliteLoadDb::open_read_only(prod)?;
+    let record = db.read_promotion(run_id)?;
+    let ledger_found = record
+        .as_ref()
+        .is_some_and(|r| r.status == PROMOTION_STATUS_PROMOTED);
+    let (ledger_embeddings_count, ledger_watermark_count, prev_prod_sha256) = match &record {
+        Some(r) if r.status == PROMOTION_STATUS_PROMOTED => (
+            r.embeddings_count,
+            r.watermark_count,
+            r.prev_prod_sha256.clone(),
+        ),
+        _ => (0, 0, String::new()),
+    };
+    let backup = backup_path(prod, run_id);
+    let backup_present = backup.is_file();
+    let backup_hash_matches = if backup_present {
+        file_sha256(&backup)? == prev_prod_sha256 && ledger_found
+    } else {
+        false
+    };
+    let counts = db.promotion_counts()?;
+    let counts_match =
+        ledger_found && counts.0 == ledger_embeddings_count && counts.1 == ledger_watermark_count;
+    let prod_sha256 = file_sha256(prod)?;
+    let passed = ledger_found && backup_present && backup_hash_matches && counts_match;
+    Ok(PromotionVerification {
+        run_id: run_id.to_string(),
+        passed,
+        ledger_found,
+        backup_present,
+        backup_hash_matches,
+        counts_match,
+        embeddings_count: counts.0,
+        watermark_count: counts.1,
+        ledger_embeddings_count,
+        ledger_watermark_count,
+        prev_prod_sha256,
+        prod_sha256,
+    })
+}
+
+/// Every promotion ledger row, in `(promoted_at, run_id)` order.
+/// Factory job `chimney-e8-promotion`, unit u3 `promotion-list`
+/// — the logic is vendored verbatim (the SQL lives in the
+/// [`PromotionDbRead`] impl in `db.rs`); a missing ledger table
+/// reads as an empty list, never an error. Read-only: the open
+/// is `SQLITE_OPEN_READ_ONLY`.
+pub fn list_promotions(prod: &Path) -> Result<Vec<PromotionRecord>, PromotionError> {
+    if !prod.is_file() {
+        return Err(PromotionError::ProdMissing(prod.display().to_string()));
+    }
+    let db = SqliteLoadDb::open_read_only(prod)?;
+    Ok(db.list_promotions()?)
+}
+
+/// The run ids from [`list_promotions`], in ledger order — a
+/// convenience for the CLI `--list-promotions` output. Factory
+/// job `chimney-e8-promotion`, unit u3 `promotion-list`.
+pub fn list_promotion_run_ids(prod: &Path) -> Result<Vec<String>, PromotionError> {
+    Ok(list_promotions(prod)?
+        .into_iter()
+        .map(|r| r.run_id)
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
 // Tests (temp DBs only; rusqlite appears here for seeding, never in the
 // production code above — the D7 worker boundary).
 // ---------------------------------------------------------------------------
@@ -658,7 +905,7 @@ pub fn rollback(prod: &Path, run_id: &str) -> Result<RollbackOutcome, PromotionE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::CHIMNEY_STATE_SCHEMA;
+    use crate::db::{CHIMNEY_PROMOTIONS_SCHEMA, CHIMNEY_STATE_SCHEMA};
     use rusqlite::Connection;
 
     fn tmpdir(tag: &str) -> PathBuf {
@@ -764,6 +1011,36 @@ mod tests {
         insert_receipt(&conn, "receipt-1");
         insert_watermark(&conn, "file:new.jsonl", "receipt-1");
         drop(conn);
+    }
+
+    /// A ledger row written directly (list tests seed the ledger
+    /// without going through promote, to control promoted_at).
+    fn insert_promotion_row(
+        conn: &Connection,
+        run_id: &str,
+        prev: &str,
+        emb: i64,
+        wm: i64,
+        at: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO chimney_promotions (run_id, status, prev_prod_sha256, embeddings_count, watermark_count, promoted_at) VALUES (?1, 'promoted', ?2, ?3, ?4, ?5)",
+            rusqlite::params![run_id, prev, emb, wm, at],
+        )
+        .unwrap();
+    }
+
+    /// A promoted prod, built through the REAL stage + promote
+    /// path (stronger than hand-building the post-promotion
+    /// state: verify must agree with what promote actually
+    /// writes). Returns (prod path, pre-promotion sha).
+    fn promoted_prod(dir: &Path, run_id: &str) -> (PathBuf, String) {
+        let prod = seeded_prod(dir);
+        let before = file_sha256(&prod).unwrap();
+        let staging = begin_stage(&prod, run_id).unwrap();
+        mutate_staging(&staging);
+        promote(&prod, run_id).unwrap();
+        (prod, before)
     }
 
     #[test]
@@ -1109,5 +1386,335 @@ mod tests {
             assert!(shown.contains("Fix: "), "{shown}");
             assert!(shown.contains(e.suggestion().unwrap()), "{shown}");
         }
+    }
+
+    // -- plan (factory u1, adapted to the crate fixtures) --------
+
+    #[test]
+    fn plan_ok_on_diverged_staging() {
+        let dir = tmpdir("plan-diverged");
+        let prod = seeded_prod(&dir);
+        let staging = begin_stage(&prod, "run-1").unwrap();
+        mutate_staging(&staging);
+        let before = file_sha256(&prod).unwrap();
+        let report = plan_promotion(&prod, "run-1").unwrap();
+        assert_eq!(report.run_id, "run-1");
+        assert_eq!(report.embeddings_count, 2);
+        assert_eq!(report.watermark_count, 2);
+        assert!(report.staging_diverged);
+        assert!(!report.backup_exists);
+        assert_ne!(report.prod_sha256, report.staging_sha256);
+        assert_eq!(report.prod_sha256, before);
+        // The plan call left prod byte-identical.
+        assert_eq!(file_sha256(&prod).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_ok_on_identical_staging() {
+        let dir = tmpdir("plan-identical");
+        let prod = seeded_prod(&dir);
+        let _staging = begin_stage(&prod, "run-1").unwrap();
+        let report = plan_promotion(&prod, "run-1").unwrap();
+        assert!(!report.staging_diverged);
+        assert_eq!(report.embeddings_count, 1);
+        assert_eq!(report.watermark_count, 1);
+        assert_eq!(report.prod_sha256, report.staging_sha256);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_refuses_already_promoted() {
+        let dir = tmpdir("plan-promoted");
+        let (prod, _before) = promoted_prod(&dir, "run-1");
+        // Stage again from the (now promoted) prod: the plan
+        // refuses on the ledger gate, before any counting.
+        let _staging = begin_stage(&prod, "run-1").unwrap();
+        let before = file_sha256(&prod).unwrap();
+        let e = plan_promotion(&prod, "run-1").unwrap_err();
+        assert!(matches!(e, PromotionError::AlreadyPromoted { .. }), "{e:?}");
+        assert_eq!(file_sha256(&prod).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_refuses_missing_staging() {
+        let dir = tmpdir("plan-nostaging");
+        let prod = seeded_prod(&dir);
+        let e = plan_promotion(&prod, "run-1").unwrap_err();
+        assert!(matches!(e, PromotionError::StagingMissing(_)), "{e:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_refuses_missing_prod() {
+        let dir = tmpdir("plan-noprod");
+        let prod = dir.join("nope.sqlite");
+        let e = plan_promotion(&prod, "run-1").unwrap_err();
+        assert!(matches!(e, PromotionError::ProdMissing(_)), "{e:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_refuses_nonempty_wal() {
+        let dir = tmpdir("plan-wal");
+        let prod = seeded_prod(&dir);
+        let _staging = begin_stage(&prod, "run-1").unwrap();
+        let wal = sidecar_path(&prod, "-wal");
+        std::fs::write(&wal, b"uncheckpointed frames").unwrap();
+        let e = plan_promotion(&prod, "run-1").unwrap_err();
+        assert!(matches!(e, PromotionError::SidecarPresent(_)), "{e:?}");
+        // An EMPTY sidecar is harmless (zero frames to lose).
+        std::fs::write(&wal, b"").unwrap();
+        let report = plan_promotion(&prod, "run-1").unwrap();
+        assert_eq!(report.embeddings_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_reports_backup_exists() {
+        let dir = tmpdir("plan-backup");
+        let prod = seeded_prod(&dir);
+        let _staging = begin_stage(&prod, "run-1").unwrap();
+        let backup = backup_path(&prod, "run-1");
+        std::fs::write(&backup, b"").unwrap();
+        let report = plan_promotion(&prod, "run-1").unwrap();
+        assert!(report.backup_exists);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- verify (factory u2, built on the real promote path) -----
+
+    #[test]
+    fn verify_ok_after_promotion() {
+        let dir = tmpdir("verify-ok");
+        let (prod, before) = promoted_prod(&dir, "run-1");
+        let v = verify_promotion(&prod, "run-1").unwrap();
+        assert!(v.passed);
+        assert!(v.ledger_found);
+        assert!(v.backup_present);
+        assert!(v.backup_hash_matches);
+        assert!(v.counts_match);
+        assert_eq!(v.embeddings_count, 2);
+        assert_eq!(v.watermark_count, 2);
+        assert_eq!(v.ledger_embeddings_count, 2);
+        assert_eq!(v.ledger_watermark_count, 2);
+        assert_eq!(v.prev_prod_sha256, before);
+        assert_eq!(
+            v.prev_prod_sha256,
+            file_sha256(&backup_path(&prod, "run-1")).unwrap()
+        );
+        assert_eq!(v.prod_sha256, file_sha256(&prod).unwrap());
+        // Verify is read-only: prod is unchanged by the audit.
+        assert_ne!(v.prod_sha256, before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_fails_on_tampered_backup() {
+        let dir = tmpdir("verify-tampered");
+        let (prod, _before) = promoted_prod(&dir, "run-1");
+        let backup = backup_path(&prod, "run-1");
+        std::fs::write(&backup, b"tampered bytes, not a database").unwrap();
+        let v = verify_promotion(&prod, "run-1").unwrap();
+        assert!(!v.passed);
+        assert!(!v.backup_hash_matches);
+        assert!(v.ledger_found);
+        assert!(v.counts_match);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_fails_on_count_drift() {
+        let dir = tmpdir("verify-drift");
+        let (prod, _before) = promoted_prod(&dir, "run-1");
+        let conn = Connection::open(&prod).unwrap();
+        insert_embedding(
+            &conn,
+            "c3",
+            "mistral-embed",
+            "mistral-embed/passage/float32",
+        );
+        drop(conn);
+        let v = verify_promotion(&prod, "run-1").unwrap();
+        assert!(!v.passed);
+        assert!(!v.counts_match);
+        assert!(v.ledger_found);
+        assert!(v.backup_hash_matches);
+        assert_eq!(v.embeddings_count, 3);
+        assert_eq!(v.ledger_embeddings_count, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_fails_when_not_promoted() {
+        // A seeded prod with NO ledger table at all: the report
+        // says not-promoted (Ok, passed=false) — it does NOT
+        // error. This pins the adaptation over u2's
+        // missing-table-intolerant ledger read.
+        let dir = tmpdir("verify-notpromoted");
+        let prod = seeded_prod(&dir);
+        let v = verify_promotion(&prod, "run-9").unwrap();
+        assert!(!v.passed);
+        assert!(!v.ledger_found);
+        assert!(!v.backup_present);
+        assert!(!v.backup_hash_matches);
+        assert!(!v.counts_match);
+        assert_eq!(v.embeddings_count, 1);
+        assert_eq!(v.watermark_count, 1);
+        assert_eq!(v.ledger_embeddings_count, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_fails_when_backup_missing() {
+        let dir = tmpdir("verify-nobackup");
+        let (prod, _before) = promoted_prod(&dir, "run-1");
+        let backup = backup_path(&prod, "run-1");
+        std::fs::remove_file(&backup).unwrap();
+        let v = verify_promotion(&prod, "run-1").unwrap();
+        assert!(!v.passed);
+        assert!(!v.backup_present);
+        assert!(!v.backup_hash_matches);
+        assert!(v.ledger_found);
+        assert!(v.counts_match);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_missing_prod_is_error() {
+        let dir = tmpdir("verify-missing");
+        let prod = dir.join("nope.sqlite");
+        let e = verify_promotion(&prod, "run-1").unwrap_err();
+        assert!(matches!(e, PromotionError::ProdMissing(_)), "{e:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- list (factory u3, adapted to the crate fixtures) --------
+
+    #[test]
+    fn list_empty_when_no_table() {
+        let dir = tmpdir("list-notable");
+        let prod = seeded_prod(&dir);
+        assert!(list_promotions(&prod).unwrap().is_empty());
+        assert!(list_promotion_run_ids(&prod).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_empty_when_table_empty() {
+        let dir = tmpdir("list-empty");
+        let prod = dir.join("prod.sqlite");
+        let conn = setup_db(&prod);
+        conn.execute_batch(CHIMNEY_PROMOTIONS_SCHEMA).unwrap();
+        drop(conn);
+        assert!(list_promotions(&prod).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_returns_rows_in_promoted_order() {
+        let dir = tmpdir("list-order");
+        let prod = dir.join("prod.sqlite");
+        let conn = setup_db(&prod);
+        conn.execute_batch(CHIMNEY_PROMOTIONS_SCHEMA).unwrap();
+        insert_promotion_row(&conn, "run-c", "aa", 3, 30, "2026-11-19T00:02:00Z");
+        insert_promotion_row(&conn, "run-a", "bb", 1, 10, "2026-11-19T00:00:00Z");
+        insert_promotion_row(&conn, "run-b", "cc", 2, 20, "2026-11-19T00:01:00Z");
+        drop(conn);
+        let rows = list_promotions(&prod).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].run_id, "run-a");
+        assert_eq!(rows[1].run_id, "run-b");
+        assert_eq!(rows[2].run_id, "run-c");
+        assert_eq!(rows[0].embeddings_count, 1);
+        assert_eq!(rows[1].embeddings_count, 2);
+        assert_eq!(rows[2].embeddings_count, 3);
+        assert_eq!(rows[0].watermark_count, 10);
+        assert_eq!(rows[1].watermark_count, 20);
+        assert_eq!(rows[2].watermark_count, 30);
+        assert_eq!(rows[0].prev_prod_sha256, "bb");
+        assert_eq!(
+            list_promotion_run_ids(&prod).unwrap(),
+            vec![
+                "run-a".to_string(),
+                "run-b".to_string(),
+                "run-c".to_string()
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_tie_breaks_by_run_id() {
+        let dir = tmpdir("list-tie");
+        let prod = dir.join("prod.sqlite");
+        let conn = setup_db(&prod);
+        conn.execute_batch(CHIMNEY_PROMOTIONS_SCHEMA).unwrap();
+        insert_promotion_row(&conn, "run-z", "aa", 1, 1, "2026-11-19T00:00:00Z");
+        insert_promotion_row(&conn, "run-a", "bb", 2, 2, "2026-11-19T00:00:00Z");
+        drop(conn);
+        let rows = list_promotions(&prod).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].run_id, "run-a");
+        assert_eq!(rows[1].run_id, "run-z");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_missing_prod_is_error() {
+        let dir = tmpdir("list-missing");
+        let prod = dir.join("nope.sqlite");
+        let e = list_promotions(&prod).unwrap_err();
+        assert!(matches!(e, PromotionError::ProdMissing(_)), "{e:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- plan / verify / list across the rollback boundary -------
+
+    #[test]
+    fn verify_fails_after_rollback() {
+        // The D4 watermark + receipt + ledger consistency, from
+        // the audit's side: after a rollback, the run has no
+        // success record anywhere in prod — verify reports
+        // not-promoted even though the backup file is still there
+        // (rollback preserves it; the ledger row is gone, so
+        // there is nothing to verify against).
+        let dir = tmpdir("verify-rollback");
+        let (prod, before) = promoted_prod(&dir, "run-1");
+        assert!(verify_promotion(&prod, "run-1").unwrap().passed);
+        rollback(&prod, "run-1").unwrap();
+        assert_eq!(file_sha256(&prod).unwrap(), before);
+        assert!(backup_path(&prod, "run-1").is_file());
+        let v = verify_promotion(&prod, "run-1").unwrap();
+        assert!(!v.passed);
+        assert!(!v.ledger_found);
+        assert!(v.backup_present);
+        assert!(!v.backup_hash_matches);
+        assert!(!v.counts_match);
+        // The rolled-back watermark and receipt are gone with the
+        // promoted file: prod holds the pre-promotion counts.
+        assert_eq!(v.embeddings_count, 1);
+        assert_eq!(v.watermark_count, 1);
+        let conn = Connection::open(&prod).unwrap();
+        assert_eq!(count(&conn, "receipts"), 1);
+        assert!(!has_table(&conn, "chimney_promotions"));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_shows_promoted_run_then_empty_after_rollback() {
+        let dir = tmpdir("list-rollback");
+        let (prod, _before) = promoted_prod(&dir, "run-1");
+        assert_eq!(
+            list_promotion_run_ids(&prod).unwrap(),
+            vec!["run-1".to_string()]
+        );
+        rollback(&prod, "run-1").unwrap();
+        // The restored prod is the pre-promotion file: no ledger
+        // table, no record of the run.
+        assert!(list_promotions(&prod).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

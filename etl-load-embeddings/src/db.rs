@@ -23,6 +23,13 @@
 //!   error, so the idempotency gate never writes to prod), one
 //!   idempotent row write, and the promotion counts (embeddings
 //!   rows + watermark rows, 0 when `chimney_state` is absent).
+//!   Its read half is [`PromotionDbRead`] (one promotion read,
+//!   the promotion counts, and the ledger listing), implemented
+//!   for the read handle too — the plan / verify / list read
+//!   side opens prod `SQLITE_OPEN_READ_ONLY` through
+//!   [`SqliteLoadDb::open_read_only`], so a read can never
+//!   mutate prod's bytes (no schema ensure, no journal
+//!   recovery writes).
 //!
 //! The SQLite implementation lives here and ONLY here (plus the main
 //! flow): [`SqliteLoadDb`] (borrowed or owned read handle) and
@@ -233,19 +240,35 @@ pub const CHIMNEY_PROMOTIONS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS chimney_
 /// between the staging ledger write and the rename rewrites the
 /// same row — run-level idempotency is enforced by the prod
 /// ledger gate, not by this write.
-pub trait PromotionDb {
-    /// `CREATE TABLE IF NOT EXISTS chimney_promotions` (idempotent).
-    fn ensure_promotion_schema(&mut self) -> Result<(), LoadError>;
+///
+/// The read half is [`PromotionDbRead`], implemented for the
+/// read handle ([`SqliteLoadDb`]) as well as the write handle:
+/// the plan / verify / list read side (`promotion.rs`) opens
+/// prod read-only and sees only reads.
+pub trait PromotionDbRead {
     /// The stored promotion record for `run_id`, if any. A missing
     /// ledger table reads as `None`, never an error.
     fn read_promotion(&self, run_id: &str) -> Result<Option<PromotionRecord>, LoadError>;
-    /// `INSERT OR REPLACE` one promotion record.
-    fn write_promotion(&mut self, record: &PromotionRecord) -> Result<(), LoadError>;
     /// `(embeddings rows, chimney_state rows)` in this DB — the
     /// promotion's evidence counts. A missing `chimney_state`
     /// table counts as 0 (a pre-D4 DB); a missing `embeddings`
     /// table is an error (not a loader DB).
     fn promotion_counts(&self) -> Result<(i64, i64), LoadError>;
+    /// Every ledger row, in `(promoted_at, run_id)` order. A
+    /// missing ledger table reads as an empty list, never an
+    /// error (a DB with no promotion ever recorded).
+    fn list_promotions(&self) -> Result<Vec<PromotionRecord>, LoadError>;
+}
+
+/// The promotion ledger's read + write surface: [`PromotionDbRead`]
+/// plus the schema ensure and the idempotent row write. Only the
+/// write handle ([`SqliteLoadDbMut`]) implements this — the read
+/// handle cannot write by construction.
+pub trait PromotionDb: PromotionDbRead {
+    /// `CREATE TABLE IF NOT EXISTS chimney_promotions` (idempotent).
+    fn ensure_promotion_schema(&mut self) -> Result<(), LoadError>;
+    /// `INSERT OR REPLACE` one promotion record.
+    fn write_promotion(&mut self, record: &PromotionRecord) -> Result<(), LoadError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -278,6 +301,23 @@ impl<'c> SqliteLoadDb<'c> {
     pub fn open(path: &Path) -> Result<SqliteLoadDb<'static>, LoadError> {
         Ok(SqliteLoadDb {
             conn: LoadDbRef::Owned(Connection::open(path)?),
+        })
+    }
+
+    /// Open an EXISTING DB read-only for a worker that owns its
+    /// connection — fail-closed: a missing file is an error, never
+    /// a silently created empty DB (`SQLITE_OPEN_READ_ONLY` never
+    /// creates). The promotion read side (`promotion.rs`) opens
+    /// prod and staging through this: a plan / verify / list can
+    /// never mutate prod's bytes — no schema ensure, and no
+    /// journal-recovery write is possible on a read-only open
+    /// (a hot journal fails the open instead of being replayed).
+    pub fn open_read_only(path: &Path) -> Result<SqliteLoadDb<'static>, LoadError> {
+        Ok(SqliteLoadDb {
+            conn: LoadDbRef::Owned(Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?),
         })
     }
 
@@ -743,41 +783,131 @@ impl StateDb for SqliteLoadDbMut<'_> {
     }
 }
 
+/// The promotion-ledger reads, shared by the read and write
+/// handles: the SQL is written once, both [`PromotionDbRead`]
+/// impls delegate. The read query is verbatim the query
+/// `read_promotion` ran before the split; the listing is
+/// verbatim the factory unit u3 query (job
+/// `chimney-e8-promotion`, `list_promotions`).
+fn read_promotion_from(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Option<PromotionRecord>, LoadError> {
+    // A missing ledger table reads as "not promoted" — the
+    // idempotency gate must read prod without writing to it.
+    let tables: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='chimney_promotions'",
+        [],
+        |r| r.get(0),
+    )?;
+    if tables == 0 {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT run_id, status, prev_prod_sha256, embeddings_count, watermark_count, promoted_at FROM chimney_promotions WHERE run_id=?1",
+            params![run_id],
+            |r| {
+                Ok(PromotionRecord {
+                    run_id: r.get(0)?,
+                    status: r.get(1)?,
+                    prev_prod_sha256: r.get(2)?,
+                    embeddings_count: r.get(3)?,
+                    watermark_count: r.get(4)?,
+                    promoted_at: r.get(5)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// `(embeddings rows, chimney_state rows)` in `conn` — the
+/// promotion's evidence counts. A missing `chimney_state` table
+/// counts as 0 (a pre-D4 DB); a missing `embeddings` table is an
+/// error (not a loader DB).
+fn promotion_counts_from(conn: &Connection) -> Result<(i64, i64), LoadError> {
+    let embeddings: i64 = conn.query_row(
+        "SELECT count(*) FROM embeddings",
+        [],
+        |r| r.get(0),
+    )?;
+    let tables: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='chimney_state'",
+        [],
+        |r| r.get(0),
+    )?;
+    let watermarks: i64 = if tables == 0 {
+        0
+    } else {
+        conn.query_row("SELECT count(*) FROM chimney_state", [], |r| r.get(0))?
+    };
+    Ok((embeddings, watermarks))
+}
+
+/// Every ledger row in `conn`, in `(promoted_at, run_id)` order.
+/// A missing ledger table reads as an empty list, never an error.
+fn list_promotions_from(conn: &Connection) -> Result<Vec<PromotionRecord>, LoadError> {
+    let tables: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='chimney_promotions'",
+        [],
+        |r| r.get(0),
+    )?;
+    if tables == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT run_id, status, prev_prod_sha256, embeddings_count, watermark_count, promoted_at FROM chimney_promotions ORDER BY promoted_at ASC, run_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(PromotionRecord {
+            run_id: r.get(0)?,
+            status: r.get(1)?,
+            prev_prod_sha256: r.get(2)?,
+            embeddings_count: r.get(3)?,
+            watermark_count: r.get(4)?,
+            promoted_at: r.get(5)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+impl PromotionDbRead for SqliteLoadDb<'_> {
+    fn read_promotion(&self, run_id: &str) -> Result<Option<PromotionRecord>, LoadError> {
+        read_promotion_from(self.conn(), run_id)
+    }
+
+    fn promotion_counts(&self) -> Result<(i64, i64), LoadError> {
+        promotion_counts_from(self.conn())
+    }
+
+    fn list_promotions(&self) -> Result<Vec<PromotionRecord>, LoadError> {
+        list_promotions_from(self.conn())
+    }
+}
+
+impl PromotionDbRead for SqliteLoadDbMut<'_> {
+    fn read_promotion(&self, run_id: &str) -> Result<Option<PromotionRecord>, LoadError> {
+        read_promotion_from(self.conn(), run_id)
+    }
+
+    fn promotion_counts(&self) -> Result<(i64, i64), LoadError> {
+        promotion_counts_from(self.conn())
+    }
+
+    fn list_promotions(&self) -> Result<Vec<PromotionRecord>, LoadError> {
+        list_promotions_from(self.conn())
+    }
+}
+
 impl PromotionDb for SqliteLoadDbMut<'_> {
     fn ensure_promotion_schema(&mut self) -> Result<(), LoadError> {
         Ok(self
             .conn_mut()
             .execute_batch(CHIMNEY_PROMOTIONS_SCHEMA)?)
-    }
-
-    fn read_promotion(&self, run_id: &str) -> Result<Option<PromotionRecord>, LoadError> {
-        // A missing ledger table reads as "not promoted" — the
-        // idempotency gate must read prod without writing to it.
-        let tables: i64 = self.conn().query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='chimney_promotions'",
-            [],
-            |r| r.get(0),
-        )?;
-        if tables == 0 {
-            return Ok(None);
-        }
-        Ok(self
-            .conn()
-            .query_row(
-                "SELECT run_id, status, prev_prod_sha256, embeddings_count, watermark_count, promoted_at FROM chimney_promotions WHERE run_id=?1",
-                params![run_id],
-                |r| {
-                    Ok(PromotionRecord {
-                        run_id: r.get(0)?,
-                        status: r.get(1)?,
-                        prev_prod_sha256: r.get(2)?,
-                        embeddings_count: r.get(3)?,
-                        watermark_count: r.get(4)?,
-                        promoted_at: r.get(5)?,
-                    })
-                },
-            )
-            .optional()?)
     }
 
     fn write_promotion(&mut self, record: &PromotionRecord) -> Result<(), LoadError> {
@@ -793,29 +923,6 @@ impl PromotionDb for SqliteLoadDbMut<'_> {
             ],
         )?;
         Ok(())
-    }
-
-    fn promotion_counts(&self) -> Result<(i64, i64), LoadError> {
-        let embeddings: i64 = self.conn().query_row(
-            "SELECT count(*) FROM embeddings",
-            [],
-            |r| r.get(0),
-        )?;
-        let tables: i64 = self.conn().query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='chimney_state'",
-            [],
-            |r| r.get(0),
-        )?;
-        let watermarks: i64 = if tables == 0 {
-            0
-        } else {
-            self.conn().query_row(
-                "SELECT count(*) FROM chimney_state",
-                [],
-                |r| r.get(0),
-            )?
-        };
-        Ok((embeddings, watermarks))
     }
 }
 
@@ -980,6 +1087,95 @@ mod tests {
         )
         .unwrap();
         assert_eq!(w.promotion_counts().unwrap(), (1, 1));
+    }
+
+    #[test]
+    fn promotion_list_round_trip_through_the_read_adapter() {
+        // E8 read side: list_promotions through the narrow
+        // PromotionDbRead surface, on the READ handle — the same
+        // surface plan / verify / list use over a read-only open.
+        let mut conn = setup_db();
+        // No ledger table: an empty list, never an error.
+        {
+            let r = SqliteLoadDb::borrowed(&conn);
+            assert!(r.list_promotions().unwrap().is_empty());
+        }
+        let mut w = SqliteLoadDbMut::borrowed(&mut conn);
+        w.ensure_promotion_schema().unwrap();
+        // An empty table: still an empty list.
+        assert!(w.list_promotions().unwrap().is_empty());
+        // Three rows inserted out of promoted_at order come back
+        // in (promoted_at, run_id) order, counts intact.
+        for (run, at, emb, wm) in [
+            ("run-c", "2026-11-19T00:02:00Z", 3, 30),
+            ("run-a", "2026-11-19T00:00:00Z", 1, 10),
+            ("run-b", "2026-11-19T00:01:00Z", 2, 20),
+        ] {
+            w.write_promotion(&PromotionRecord {
+                run_id: run.to_string(),
+                status: crate::promotion::PROMOTION_STATUS_PROMOTED.to_string(),
+                prev_prod_sha256: format!("prev-{run}"),
+                embeddings_count: emb,
+                watermark_count: wm,
+                promoted_at: at.to_string(),
+            })
+            .unwrap();
+        }
+        let rows = w.list_promotions().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].run_id, "run-a");
+        assert_eq!(rows[1].run_id, "run-b");
+        assert_eq!(rows[2].run_id, "run-c");
+        assert_eq!(rows[0].embeddings_count, 1);
+        assert_eq!(rows[1].embeddings_count, 2);
+        assert_eq!(rows[2].embeddings_count, 3);
+        assert_eq!(rows[0].watermark_count, 10);
+        assert_eq!(rows[2].watermark_count, 30);
+        drop(w);
+        // The read handle sees the same rows.
+        let r = SqliteLoadDb::borrowed(&conn);
+        assert_eq!(r.list_promotions().unwrap().len(), 3);
+        assert_eq!(
+            r.read_promotion("run-b").unwrap().unwrap().promoted_at,
+            "2026-11-19T00:01:00Z"
+        );
+    }
+
+    #[test]
+    fn open_read_only_refuses_to_create_and_leaves_bytes_untouched() {
+        // The promotion read side opens prod read-only: a missing
+        // file errors (never created), and reading an existing
+        // file leaves its bytes untouched.
+        let dir = std::env::temp_dir().join(format!(
+            "etl_load_db_open_read_only_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ro.sqlite");
+        assert!(SqliteLoadDb::open_read_only(&path).is_err());
+        assert!(!path.exists(), "open_read_only must not create the file");
+        // Create a DB with a ledger row, then read it read-only.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(CHIMNEY_PROMOTIONS_SCHEMA).unwrap();
+            conn.execute(
+                "INSERT INTO chimney_promotions (run_id, status, prev_prod_sha256, embeddings_count, watermark_count, promoted_at) VALUES ('run-1', 'promoted', 'p', 1, 1, 't')",
+                [],
+            )
+            .unwrap();
+        }
+        let before = crate::config::sha256_file(&path).unwrap();
+        let r = SqliteLoadDb::open_read_only(&path).unwrap();
+        assert_eq!(r.list_promotions().unwrap().len(), 1);
+        assert!(r.read_promotion("run-1").unwrap().is_some());
+        drop(r);
+        assert_eq!(
+            crate::config::sha256_file(&path).unwrap(),
+            before,
+            "a read-only open + reads must not change the file's bytes"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
