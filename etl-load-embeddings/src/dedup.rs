@@ -264,7 +264,7 @@ impl DedupReport {
 }
 
 /// Pre-existing DB row snapshot (taken BEFORE the run).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExistingRow {
     pub chunk_id: String,
     pub model: String,
@@ -277,7 +277,7 @@ pub struct ExistingRow {
 /// first winning model, so the replace is recorded exactly once). The full
 /// existing row (including config) is carried so the REPLACE delete targets
 /// the exact (chunk_id, model, config) PK row.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkWinners {
     pub winner_rank: PlanRank,
     /// Incoming models at the winning rank, sorted.

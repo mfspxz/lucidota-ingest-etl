@@ -1,0 +1,19 @@
+[package]
+name = "etl-duck"
+version = "0.1.0"
+edition = "2021"
+description = "DuckDB 2.0 LTS transform core for the Lucidota system / Krampus Express CHIMNEY pipeline (CHIMNEY 10/10 Wave E, lane E2 / R3 §2): load pipeline records (chunks/embeddings JSONL or Arrow batches from etl-arrow) into DuckDB, run SQL transforms, emit records. VARIANT for messy JSON — untyped/heterogeneous fields are never dropped, never silently coerced. Wired step: the cross-model dedup winner selection (FB8), DuckDB leg alongside the Rust leg with identical outputs (differential test)."
+
+[dependencies]
+duckdb = { workspace = true }
+arrow = { workspace = true }
+etl-arrow = { path = "../etl-arrow" }
+organelle-contracts = { path = "../organelle-contracts" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+etl-load-embeddings = { path = "../etl-load-embeddings" }
+sha2 = { workspace = true }
+toml = { workspace = true }

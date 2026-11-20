@@ -11,7 +11,9 @@
 //!   [`LoadError`], shared helpers (sha256, `now_iso`, `catalogue_key`).
 //! - [`load`]: the load core ([`load_embeddings`]) — preflight, setup,
 //!   input-text proof, dedup pre-pass, per-line loop, post-load checks,
-//!   drain, audit, receipt.
+//!   drain, audit, receipt. The dedup pre-pass runs the DuckDB dedup
+//!   leg (etl-duck) ALONGSIDE the Rust leg as a shadow verification
+//!   leg (CHIMNEY 10/10 E2): identical winners or the load fails.
 //! - [`manifest`]: FB7 boundary manifest (0-indexed half-open ranges),
 //!   `resolve_row_model`, derivation + verification.
 //! - [`provenance`]: FB7-U4/FB8-U4 forward rule (3-point pre-flight) +

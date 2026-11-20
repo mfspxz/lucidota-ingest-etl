@@ -34,6 +34,7 @@ members = [
     "etl-er",
     "etl-retrieve",
     "etl-graph",
+    "etl-duck",
 ]
 
 [workspace.dependencies]
@@ -56,3 +57,17 @@ toml = "0.8"
 # the pin: CVE-2026-111959 / RUSTSEC-2026-0442 (RunEndEncoded OOB read)
 # affects every earlier version and is fixed in 60.1.0 (2026-10-23).
 arrow = { version = "=60.1.0", default-features = false, features = ["ipc"] }
+# E2: duckdb pinned EXACT (=1.20000.2) — the DuckDB 2.0 LTS transform
+# core (R3 §2). The crate version encodes the engine version: 1.20000.2
+# targets DuckDB v2.0.0 (libduckdb-sys .duckdb-release pin:
+# DUCKDB_RELEASE_VERSION=v2.0.0, commit
+# d54cbbe3df17e8e5ce68312f483b4155836112aa). LTS support to at least
+# Oct 2027. `bundled`: compile from the vendored duckdb.tar.gz inside
+# libduckdb-sys — fully offline after `cargo fetch`, no build-time
+# download. `json`: statically link the JSON extension (10 more TUs)
+# so JSON/VARIANT functions never trigger a runtime extension download.
+# default-features = false drops `download-lib` (build-time binary
+# fetch from install.duckdb.org — incompatible with deterministic
+# offline builds, R3 §5 finding 5); capi-v1 still applies via the
+# duckdb crate's own dependency declaration.
+duckdb = { version = "=1.20000.2", default-features = false, features = ["bundled", "json"] }

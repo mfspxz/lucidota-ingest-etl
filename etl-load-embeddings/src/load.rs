@@ -66,6 +66,7 @@ use crate::config::{
 use crate::db::{SqliteLoadDb, SqliteLoadDbMut};
 use crate::dedup::{
     decide_row, plan_rank, select_winners, ChunkWinners, DedupDecision, DedupReport, ExistingRow,
+    PlanRank,
 };
 use crate::drain::{drain_queue_multi, drain_reason, DrainReport};
 use crate::manifest::{
@@ -79,6 +80,7 @@ use crate::provenance::{
 use crate::receipt::{file_hashes_for, write_receipt, DupeExample, ReceiptData};
 use crate::state::{plan_incremental, seal_file_watermarks};
 use etl_bounded_io::{capped_lines, DEFAULT_MAX_PROVIDER_BYTES};
+use etl_duck::{dedup_winners, DuckChunkWinners, DuckCore, DuckExistingRow};
 use etl_schema::RunVersion;
 use organelle_core::{Layer, MutationClass, Organelle, OrganelleError, TypeRef, TypedValue};
 use serde::{Deserialize, Serialize};
@@ -561,11 +563,123 @@ fn dedup_pre_pass(
         // An unknown model in the PRE-EXISTING rows fails closed.
         LoadError::Dedup(e.to_string())
     })?;
+    // E2 shadow leg: the DuckDB dedup leg runs ALONGSIDE the Rust
+    // leg on the same inputs; the outputs must be identical
+    // (fail-closed on divergence). The Rust leg's output is the one
+    // the load applies; the DuckDB leg is the verification leg.
+    // Identical outputs are pinned by etl-duck's differential test
+    // (tests/differential_dedup.rs, D6's proof pattern) — this call
+    // is the production enforcement of the same invariant.
+    verify_winners_with_duckdb(&incoming, &existing, &winners)?;
     Ok(PrePass {
         incoming,
         existing,
         winners,
     })
+}
+
+/// E2: run the DuckDB dedup leg on the pre-pass inputs and compare
+/// its winners against the Rust leg's, exactly. Any divergence —
+/// a missing chunk, a different rank, a different winner model, a
+/// different replacement — fails the load with the first divergent
+/// chunk named. A DuckDB failure itself also fails the load: the
+/// shadow leg is load-bearing verification, not best-effort.
+fn verify_winners_with_duckdb(
+    incoming: &BTreeMap<String, BTreeSet<String>>,
+    existing: &HashMap<String, Vec<ExistingRow>>,
+    rust_winners: &HashMap<String, ChunkWinners>,
+) -> Result<(), LoadError> {
+    let core = DuckCore::open_in_memory()
+        .map_err(|e| LoadError::Dedup(format!("duckdb shadow leg failed to open: {e}")))?;
+    let duck_existing: HashMap<String, Vec<DuckExistingRow>> = existing
+        .iter()
+        .map(|(chunk_id, rows)| {
+            (
+                chunk_id.clone(),
+                rows.iter()
+                    .map(|row| DuckExistingRow {
+                        chunk_id: row.chunk_id.clone(),
+                        model: row.model.clone(),
+                        config: row.config.clone(),
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    let duck_winners = dedup_winners(&core, incoming, &duck_existing)
+        .map_err(|e| LoadError::Dedup(format!("duckdb shadow leg failed: {e}")))?;
+    let duck_as_loader = duck_winners_to_loader(&duck_winners)?;
+    if duck_as_loader != *rust_winners {
+        // Name the first divergent chunk (sorted) with both sides,
+        // so the failure is diagnosable, not just "diverged".
+        let mut chunk_ids: BTreeSet<&String> = BTreeSet::new();
+        chunk_ids.extend(duck_as_loader.keys());
+        chunk_ids.extend(rust_winners.keys());
+        for chunk_id in chunk_ids {
+            let duck_side = duck_as_loader.get(chunk_id);
+            let rust_side = rust_winners.get(chunk_id);
+            if duck_side != rust_side {
+                return Err(LoadError::Dedup(format!(
+                    "duckdb shadow leg diverged from rust dedup leg on chunk '{chunk_id}': duck={duck_side:?} rust={rust_side:?}"
+                )));
+            }
+        }
+        // Unreachable: the maps differ, so some chunk must differ.
+        return Err(LoadError::Dedup(
+            "duckdb shadow leg diverged from rust dedup leg (no differing chunk found)"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Convert DuckDB-leg winners to the loader's `ChunkWinners` shape
+/// for the shadow-leg comparison. The conversion is mechanical
+/// (rank int -> `PlanRank`, same fields, same order); the
+/// differential test's conversion goes the OTHER direction
+/// (Rust -> Duck), so a bug in either converter is caught by the
+/// other.
+fn duck_winners_to_loader(
+    duck: &HashMap<String, DuckChunkWinners>,
+) -> Result<HashMap<String, ChunkWinners>, LoadError> {
+    let mut out: HashMap<String, ChunkWinners> = HashMap::new();
+    for (chunk_id, w) in duck {
+        let winner_rank = match w.winner_rank {
+            0 => PlanRank::Nvidia,
+            1 => PlanRank::Gemini,
+            2 => PlanRank::Mistral,
+            3 => PlanRank::Cohere,
+            4 => PlanRank::Cloudflare,
+            other => {
+                return Err(LoadError::Dedup(format!(
+                    "duckdb shadow leg returned out-of-range winner rank {other} for chunk '{chunk_id}' (expected 0..=4)"
+                )));
+            }
+        };
+        let to_replace = w
+            .to_replace
+            .iter()
+            .map(|r| {
+                (
+                    ExistingRow {
+                        chunk_id: chunk_id.clone(),
+                        model: r.model.clone(),
+                        config: r.config.clone(),
+                    },
+                    r.attributed_winner.clone(),
+                )
+            })
+            .collect();
+        out.insert(
+            chunk_id.clone(),
+            ChunkWinners {
+                winner_rank,
+                winner_models: w.winner_models.clone(),
+                to_replace,
+            },
+        );
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
