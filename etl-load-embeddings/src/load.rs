@@ -563,7 +563,6 @@ fn dedup_pre_pass(
                 },
                 None => None,
             };
-            };
             let vec_ok = matches!(vec_len, Some(n) if n == entry.dims);
             if !vec_ok {
                 continue;
