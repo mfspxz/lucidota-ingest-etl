@@ -81,6 +81,7 @@ const WORKER_MODULES: &[&str] = &[
     "etl-load-embeddings/src/lib.rs",
     "etl-load-embeddings/src/main.rs",
     "etl-load-embeddings/src/manifest.rs",
+    "etl-load-embeddings/src/promotion.rs",
     "etl-load-embeddings/src/provenance.rs",
     "etl-load-embeddings/src/receipt.rs",
     // Native work-order units + shared code (etl-native/src/store.rs

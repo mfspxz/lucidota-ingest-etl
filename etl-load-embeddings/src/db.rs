@@ -17,6 +17,12 @@
 //!   watermark table — schema ensure, one watermark read, ONE
 //!   transactional batch write, and the two rebuild lookups over
 //!   `chunks` (by chunk id, by source id).
+//! * [`PromotionDb`] (read + write, CHIMNEY 10/10 E8): the
+//!   `chimney_promotions` ledger — schema ensure, one promotion
+//!   read (a missing table reads as "not promoted", never an
+//!   error, so the idempotency gate never writes to prod), one
+//!   idempotent row write, and the promotion counts (embeddings
+//!   rows + watermark rows, 0 when `chimney_state` is absent).
 //!
 //! The SQLite implementation lives here and ONLY here (plus the main
 //! flow): [`SqliteLoadDb`] (borrowed or owned read handle) and
@@ -31,8 +37,9 @@
 //! the boundary moved the SQL, it did not change it.
 
 use crate::config::LoadError;
+use crate::promotion::PromotionRecord;
 use crate::state::Watermark;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -196,6 +203,52 @@ pub trait StateDb {
 }
 
 // ---------------------------------------------------------------------------
+// PromotionDb — read + write (promotion.rs, CHIMNEY 10/10 E8)
+// ---------------------------------------------------------------------------
+
+/// DDL for the E8 promotion ledger. It lives in the destination DB
+/// next to the watermark/receipt tables it extends — the ledger row
+/// travels WITH the promoted data (written into staging before the
+/// swap), so a rollback removes it together with the run's
+/// watermark and receipt. No FK to `receipts`: the ledger must be
+/// readable in DBs where the receipts table is absent (e.g. a
+/// staging copy taken before any receipt was written — the same
+/// precedent as `chimney_state`'s lack of FK).
+pub const CHIMNEY_PROMOTIONS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS chimney_promotions (
+    run_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    prev_prod_sha256 TEXT NOT NULL,
+    embeddings_count INTEGER NOT NULL,
+    watermark_count INTEGER NOT NULL,
+    promoted_at TEXT NOT NULL
+);";
+
+/// The promotion ledger's whole DB surface. The read is
+/// fail-closed in the non-writing direction: a DB without the
+/// ledger table reads as "not promoted" (`Ok(None)`), never an
+/// error — the idempotency gate in `promote()` must be able to
+/// read prod WITHOUT writing to it (creating the table there
+/// would mutate prod's bytes before the promotion decision).
+/// The write is `INSERT OR REPLACE`: a retry after a crash
+/// between the staging ledger write and the rename rewrites the
+/// same row — run-level idempotency is enforced by the prod
+/// ledger gate, not by this write.
+pub trait PromotionDb {
+    /// `CREATE TABLE IF NOT EXISTS chimney_promotions` (idempotent).
+    fn ensure_promotion_schema(&mut self) -> Result<(), LoadError>;
+    /// The stored promotion record for `run_id`, if any. A missing
+    /// ledger table reads as `None`, never an error.
+    fn read_promotion(&self, run_id: &str) -> Result<Option<PromotionRecord>, LoadError>;
+    /// `INSERT OR REPLACE` one promotion record.
+    fn write_promotion(&mut self, record: &PromotionRecord) -> Result<(), LoadError>;
+    /// `(embeddings rows, chimney_state rows)` in this DB — the
+    /// promotion's evidence counts. A missing `chimney_state`
+    /// table counts as 0 (a pre-D4 DB); a missing `embeddings`
+    /// table is an error (not a loader DB).
+    fn promotion_counts(&self) -> Result<(i64, i64), LoadError>;
+}
+
+// ---------------------------------------------------------------------------
 // SQLite adapters
 // ---------------------------------------------------------------------------
 
@@ -238,7 +291,7 @@ impl<'c> SqliteLoadDb<'c> {
 
 /// A write handle: borrowed (the main flow's live connection) or
 /// owned (an organelle opening its own DB). The worker sees only
-/// [`DrainDb`] + [`ReceiptDb`] + [`StateDb`].
+/// [`DrainDb`] + [`ReceiptDb`] + [`StateDb`] + [`PromotionDb`].
 pub struct SqliteLoadDbMut<'c> {
     conn: LoadDbMutRef<'c>,
 }
@@ -261,6 +314,20 @@ impl<'c> SqliteLoadDbMut<'c> {
     pub fn open(path: &Path) -> Result<SqliteLoadDbMut<'static>, LoadError> {
         Ok(SqliteLoadDbMut {
             conn: LoadDbMutRef::Owned(Connection::open(path)?),
+        })
+    }
+
+    /// Open an EXISTING DB for a worker that owns its connection —
+    /// fail-closed: a missing file is an error, never a silently
+    /// created empty DB. Promotion (`promotion.rs`) opens prod and
+    /// staging through this: a promotion must never create the
+    /// database it is about to read.
+    pub fn open_existing(path: &Path) -> Result<SqliteLoadDbMut<'static>, LoadError> {
+        Ok(SqliteLoadDbMut {
+            conn: LoadDbMutRef::Owned(Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )?),
         })
     }
 
@@ -676,6 +743,82 @@ impl StateDb for SqliteLoadDbMut<'_> {
     }
 }
 
+impl PromotionDb for SqliteLoadDbMut<'_> {
+    fn ensure_promotion_schema(&mut self) -> Result<(), LoadError> {
+        Ok(self
+            .conn_mut()
+            .execute_batch(CHIMNEY_PROMOTIONS_SCHEMA)?)
+    }
+
+    fn read_promotion(&self, run_id: &str) -> Result<Option<PromotionRecord>, LoadError> {
+        // A missing ledger table reads as "not promoted" — the
+        // idempotency gate must read prod without writing to it.
+        let tables: i64 = self.conn().query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='chimney_promotions'",
+            [],
+            |r| r.get(0),
+        )?;
+        if tables == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT run_id, status, prev_prod_sha256, embeddings_count, watermark_count, promoted_at FROM chimney_promotions WHERE run_id=?1",
+                params![run_id],
+                |r| {
+                    Ok(PromotionRecord {
+                        run_id: r.get(0)?,
+                        status: r.get(1)?,
+                        prev_prod_sha256: r.get(2)?,
+                        embeddings_count: r.get(3)?,
+                        watermark_count: r.get(4)?,
+                        promoted_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    fn write_promotion(&mut self, record: &PromotionRecord) -> Result<(), LoadError> {
+        self.conn_mut().execute(
+            "INSERT OR REPLACE INTO chimney_promotions (run_id, status, prev_prod_sha256, embeddings_count, watermark_count, promoted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                record.run_id,
+                record.status,
+                record.prev_prod_sha256,
+                record.embeddings_count,
+                record.watermark_count,
+                record.promoted_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn promotion_counts(&self) -> Result<(i64, i64), LoadError> {
+        let embeddings: i64 = self.conn().query_row(
+            "SELECT count(*) FROM embeddings",
+            [],
+            |r| r.get(0),
+        )?;
+        let tables: i64 = self.conn().query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='chimney_state'",
+            [],
+            |r| r.get(0),
+        )?;
+        let watermarks: i64 = if tables == 0 {
+            0
+        } else {
+            self.conn().query_row(
+                "SELECT count(*) FROM chimney_state",
+                [],
+                |r| r.get(0),
+            )?
+        };
+        Ok((embeddings, watermarks))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,5 +931,74 @@ mod tests {
             .chunk_sha256s_for_ids(&["c1".to_string()])
             .is_err());
         assert!(w.chunk_sha256s_for_source("doc-a").is_err());
+    }
+
+    #[test]
+    fn promotion_ops_round_trip_through_the_adapter() {
+        // E8: the promotion ledger, all through the narrow
+        // PromotionDb surface. A missing ledger table reads as
+        // "not promoted" (None), never an error — the
+        // idempotency gate reads prod without writing to it.
+        let mut conn = setup_db();
+        let mut w = SqliteLoadDbMut::borrowed(&mut conn);
+        assert!(w.read_promotion("run-1").unwrap().is_none());
+        w.ensure_promotion_schema().unwrap();
+        // Idempotent: a second ensure is a no-op, not an error.
+        w.ensure_promotion_schema().unwrap();
+        assert!(w.read_promotion("run-1").unwrap().is_none());
+        let rec = PromotionRecord {
+            run_id: "run-1".to_string(),
+            status: crate::promotion::PROMOTION_STATUS_PROMOTED.to_string(),
+            prev_prod_sha256: "prev-sha".to_string(),
+            embeddings_count: 2,
+            watermark_count: 1,
+            promoted_at: "2026-11-19T00:00:00+00:00".to_string(),
+        };
+        w.write_promotion(&rec).unwrap();
+        assert_eq!(w.read_promotion("run-1").unwrap().unwrap(), rec);
+        // INSERT OR REPLACE: a rewrite overwrites the row (the
+        // crash-retry path in promote()).
+        let mut rec2 = rec.clone();
+        rec2.embeddings_count = 3;
+        w.write_promotion(&rec2).unwrap();
+        assert_eq!(
+            w.read_promotion("run-1").unwrap().unwrap().embeddings_count,
+            3
+        );
+        // Counts: this fixture's embeddings table is empty and
+        // chimney_state is absent — (0, 0), not an error.
+        assert_eq!(w.promotion_counts().unwrap(), (0, 0));
+        conn.execute(
+            "INSERT INTO embeddings (chunk_id, model, dimensions, config, source_hash, vector, created_at) VALUES ('c1', 'm', 2, 'cfg', 'sh', x'0000000000000000', 't')",
+            [],
+        )
+        .unwrap();
+        w.ensure_state_schema().unwrap();
+        conn.execute(
+            "INSERT INTO chimney_state (source_id, content_hash, last_mtime, chunk_count, content_set_hash, run_id, manifest_id, updated_at) VALUES ('file:x', 'h', 1, 1, 's', 'r', NULL, 't')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(w.promotion_counts().unwrap(), (1, 1));
+    }
+
+    #[test]
+    fn open_existing_refuses_to_create() {
+        // E8 fail-closed open: a missing file errors and is NOT
+        // created (Connection::open would create an empty DB).
+        let dir = std::env::temp_dir().join(format!(
+            "etl_load_db_open_existing_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("missing.sqlite");
+        assert!(SqliteLoadDbMut::open_existing(&path).is_err());
+        assert!(!path.exists(), "open_existing must not create the file");
+        // An existing file opens fine.
+        let conn = Connection::open(&path).unwrap();
+        drop(conn);
+        assert!(SqliteLoadDbMut::open_existing(&path).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

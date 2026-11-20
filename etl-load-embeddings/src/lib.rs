@@ -48,6 +48,13 @@
 //!   the loader applies them per contract via
 //!   [`LoadConfig::drift_overrides`] and records the run's drift in
 //!   [`LoadReport::drift`].
+//! - [`promotion`]: staged promotion (CHIMNEY 10/10 E8, SQLMesh
+//!   virtual environments adapted to a SQLite single-file store):
+//!   loads land in a staging copy of prod and promote by atomic
+//!   rename; a bad run cannot corrupt prod; rollback restores the
+//!   pre-promotion bytes. The `chimney_promotions` ledger lives
+//!   in the DB (see [`db::PromotionDb`]) and travels with the
+//!   data it describes.
 //!
 //! The DB schema is FIXED (no schema change, no ALTER). `vector_id` is
 //! DROPPED at the DB boundary (no such column — coordinator decision,
@@ -67,6 +74,7 @@ pub mod drain;
 pub mod history;
 pub mod load;
 pub mod manifest;
+pub mod promotion;
 pub mod provenance;
 pub mod receipt;
 pub mod state;
@@ -76,13 +84,15 @@ pub use audit::*;
 pub use checks::*;
 pub use config::*;
 pub use db::{
-    AuditDb, ChecksDb, DrainDb, ReceiptDb, StateDb, SqliteLoadDb, SqliteLoadDbMut,
+    AuditDb, ChecksDb, DrainDb, PromotionDb, ReceiptDb, StateDb, SqliteLoadDb,
+    SqliteLoadDbMut,
 };
 pub use dedup::*;
 pub use drain::*;
 pub use history::*;
 pub use load::*;
 pub use manifest::*;
+pub use promotion::*;
 pub use provenance::*;
 pub use receipt::*;
 pub use state::*;
