@@ -106,11 +106,36 @@
 //! (`etl-load-embeddings`, feature `lancedb`, default off) follows
 //! that decision.
 
-pub mod error;
-pub mod store;
+//! # Wired modules (factory units, Wave E-b)
+//!
+//! `tag_policy` (u1) is the single source of truth for batch
+//! version tags: [`BatchTag::tag_name`](store::BatchTag::tag_name)
+//! delegates to it, and [`LanceStore::load_batch`] /
+//! [`LanceStore::optimize_and_tag`] validate through
+//! [`validate_tag`] first (an empty run id fails the load closed).
+//! `query` (u3) validates every
+//! [`LanceStore::query_nearest`] call through [`validate_query`]
+//! and post-orders the hits through [`order_hits`] (distance, then
+//! chunk id; duplicate chunk ids keep the minimum distance only).
+//! `audit` (u2) has no in-crate caller — the expected row set lives
+//! in SQLite, outside this crate — so it is exposed as the crate's
+//! public verification API: [`audit::audit`] compares a SQLite row
+//! set against [`LanceStore::scan_all`] output and reports the
+//! exact diff.
 
+pub mod audit;
+pub mod error;
+pub mod query;
+pub mod store;
+pub mod tag_policy;
+
+pub use audit::{AuditReport, MirrorRow};
 pub use error::LanceError;
+pub use query::{order_hits, validate_query, Hit, QueryShapeError};
 pub use store::{
     table_name_for_dims, BatchReceipt, BatchTag, DeleteKey, LanceRow, LanceStore, NearestHit,
     StoredRow,
+};
+pub use tag_policy::{
+    parse_tag_name, tag_name, validate_tag, TagPolicyError, MAX_DIMS, MAX_RUN_ID_CHARS,
 };

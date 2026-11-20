@@ -75,6 +75,11 @@ pub enum LanceError {
     #[error("cannot create the vector index on LanceDB table {table}: {source} Fix: load more rows first (an ANN index needs training data) or keep flat search — queries still answer exactly without an index")]
     CreateIndex { table: String, source: String },
 
+    #[error(
+        "batch version tag needs a non-empty run id Fix: pass the loader run id (e.g. load-<hex>)"
+    )]
+    EmptyRunId,
+
     #[error("invalid dims {dims} for the LanceDB mirror (must be 1..={max}) Fix: pass the model dims from the provider table (e.g. 1024 for mistral-embed)")]
     InvalidDims { dims: usize, max: usize },
 
@@ -132,6 +137,7 @@ impl LanceError {
             LanceError::Query { .. } => "check the store directory is readable and the query vector has the table dims, then retry",
             LanceError::Count { .. } => "check the store directory is readable, then retry",
             LanceError::CreateIndex { .. } => "load more rows first (an ANN index needs training data) or keep flat search — queries still answer exactly without an index",
+            LanceError::EmptyRunId => "pass the loader run id (e.g. load-<hex>)",
             LanceError::InvalidDims { .. } => "pass the model dims from the provider table (e.g. 1024 for mistral-embed)",
             LanceError::DimsMismatch { .. } => "re-embed the chunk with the model the batch claims, or load it under the model whose dims match the vector",
             LanceError::NonFiniteVector { .. } => "re-embed the chunk — a NaN/Inf vector is corrupt evidence and is never mirrored",
@@ -212,10 +218,8 @@ mod tests {
                 table: "t".to_string(),
                 source: "boom".to_string(),
             },
-            LanceError::InvalidDims {
-                dims: 0,
-                max: 1024,
-            },
+            LanceError::EmptyRunId,
+            LanceError::InvalidDims { dims: 0, max: 1024 },
             LanceError::DimsMismatch {
                 chunk_id: "c".to_string(),
                 got: 3,
@@ -248,10 +252,7 @@ mod tests {
     fn every_variant_has_suggestion_and_fix_line() {
         for e in all_errors() {
             let s = e.suggestion();
-            assert!(
-                s.is_some_and(|t| !t.is_empty()),
-                "{e:?} has no suggestion"
-            );
+            assert!(s.is_some_and(|t| !t.is_empty()), "{e:?} has no suggestion");
             let shown = e.to_string();
             assert!(shown.contains("Fix: "), "{shown}");
             assert!(shown.contains(s.unwrap()), "{shown}");

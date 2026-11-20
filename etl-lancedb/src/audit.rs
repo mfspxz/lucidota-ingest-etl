@@ -4,8 +4,12 @@
 //! `chimney-e3-lancedb`, unit u2 `LanceMirrorAudit` (assembly direct
 //! test 29 passed / 0 failed, job-verified). The organelle membrane
 //! (`Organelle` impl, name `lance-mirror-audit`) lives in that job's
-//! assembly; this module is the pure audit the store actually
-//! calls.
+//! assembly; this module is the pure audit the crate exposes as its
+//! public verification API. It has NO in-crate caller: the expected
+//! row set lives in SQLite, outside this crate — the caller passes
+//! SQLite rows as `expected` and
+//! [`LanceStore::scan_all`](crate::LanceStore::scan_all) output
+//! (via `MirrorRow::from`) as `actual`.
 //!
 //! The mirror is rebuildable from SQLite; this is the verification
 //! that a rebuild landed exactly: compare the authoritative SQLite
@@ -262,6 +266,9 @@ mod tests {
             dims: 2,
         };
         let row = MirrorRow::from(&stored);
-        assert_eq!(row, make_row("c1", vec![1.0, 2.0], "r1", 0, "m1", "cfg1", 2));
+        assert_eq!(
+            row,
+            make_row("c1", vec![1.0, 2.0], "r1", 0, "m1", "cfg1", 2)
+        );
     }
 }

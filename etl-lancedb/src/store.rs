@@ -24,16 +24,13 @@ use lancedb::table::{OptimizeAction, Tags};
 use lancedb::Table as LanceTable;
 use serde::Serialize;
 
+use crate::query::{order_hits, validate_query, Hit, QueryShapeError};
+use crate::tag_policy::{tag_name as policy_tag_name, validate_tag, TagPolicyError, MAX_DIMS};
 use crate::LanceError;
 
 /// Table name prefix; the full name is `{TABLE_PREFIX}{dims}`
 /// (e.g. `embeddings_d1024`).
 pub const TABLE_PREFIX: &str = "embeddings_d";
-
-/// Sanity cap on dims: far above any provider model (max 3072) and
-/// far below `i32::MAX`, so the `usize` → `i32` conversion for the
-/// Arrow schema can never fail on a validated value.
-pub const MAX_DIMS: usize = 1_000_000;
 
 const COL_CHUNK_ID: &str = "chunk_id";
 const COL_VECTOR: &str = "vector";
@@ -73,20 +70,12 @@ impl BatchTag {
     /// `{run_id}-b{batch_index}`, sanitized to tag-safe characters
     /// (`[A-Za-z0-9._-]`, anything else becomes `-`, run id capped
     /// at 100 chars). Tags are per-table, so the same name on two
-    /// dims tables is two independent tags.
+    /// dims tables is two independent tags. Delegates to the tag
+    /// policy module ([`crate::tag_policy::tag_name`]) — the single
+    /// source of truth, so the name a batch writes and the name the
+    /// policy validates can never drift apart.
     pub fn tag_name(&self) -> String {
-        let mut run = String::with_capacity(self.run_id.len());
-        for c in self.run_id.chars().take(100) {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                run.push(c);
-            } else {
-                run.push('-');
-            }
-        }
-        if run.is_empty() {
-            run.push_str("run");
-        }
-        format!("{run}-b{}", self.batch_index)
+        policy_tag_name(&self.run_id, self.batch_index)
     }
 }
 
@@ -155,6 +144,16 @@ fn validate_dims(dims: usize) -> Result<i32, LanceError> {
     i32::try_from(dims).map_err(|_| LanceError::InvalidDims {
         dims,
         max: MAX_DIMS,
+    })
+}
+
+/// Strict tag validation at load time (tag policy u1): a bad tag
+/// fails the load closed before the store is touched. Maps the
+/// policy error into the crate error type.
+fn validate_tag_result(tag: &BatchTag) -> Result<(), LanceError> {
+    validate_tag(&tag.run_id, tag.batch_index, tag.dims).map_err(|e| match e {
+        TagPolicyError::EmptyRunId => LanceError::EmptyRunId,
+        TagPolicyError::InvalidDims { dims, max } => LanceError::InvalidDims { dims, max },
     })
 }
 
@@ -229,8 +228,7 @@ impl LanceStore {
             dir: dir.to_path_buf(),
             source: "store path is not valid UTF-8".to_string(),
         })?;
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(|e| LanceError::Runtime(e.to_string()))?;
+        let rt = tokio::runtime::Runtime::new().map_err(|e| LanceError::Runtime(e.to_string()))?;
         let uri = uri.to_string();
         let conn = rt
             .block_on(async { lancedb::connect(&uri).execute().await })
@@ -275,12 +273,14 @@ impl LanceStore {
     }
 
     async fn table_names(&self) -> Result<Vec<String>, LanceError> {
-        self.conn.table_names().execute().await.map_err(|e| {
-            LanceError::ListTables {
+        self.conn
+            .table_names()
+            .execute()
+            .await
+            .map_err(|e| LanceError::ListTables {
                 dir: self.dir.clone(),
                 source: e.to_string(),
-            }
-        })
+            })
     }
 
     async fn open_table(&self, table_name: &str) -> Result<LanceTable, LanceError> {
@@ -364,6 +364,7 @@ impl LanceStore {
         tag: &BatchTag,
         rows: &[LanceRow],
     ) -> Result<Option<BatchReceipt>, LanceError> {
+        validate_tag_result(tag)?;
         if rows.is_empty() {
             return Ok(None);
         }
@@ -371,9 +372,8 @@ impl LanceStore {
         let batch = build_batch(&table_name, tag, rows)?;
         let tag_name = tag.tag_name();
         let rows_written = rows.len();
-        let version = self.block_on(async {
-            self.load_batch_async(&table_name, &tag_name, batch).await
-        })??;
+        let version =
+            self.block_on(async { self.load_batch_async(&table_name, &tag_name, batch).await })??;
         self.batches_loaded.fetch_add(1, Ordering::Relaxed);
         Ok(Some(BatchReceipt {
             table: table_name,
@@ -445,12 +445,14 @@ impl LanceStore {
                 return Ok(0);
             }
             let table = self.open_table(&table_name).await?;
-            let result = table.delete(predicate.as_str()).await.map_err(|e| {
-                LanceError::Delete {
-                    table: table_name.to_string(),
-                    source: e.to_string(),
-                }
-            })?;
+            let result =
+                table
+                    .delete(predicate.as_str())
+                    .await
+                    .map_err(|e| LanceError::Delete {
+                        table: table_name.to_string(),
+                        source: e.to_string(),
+                    })?;
             Ok(result.num_deleted_rows)
         })?
     }
@@ -460,11 +462,8 @@ impl LanceStore {
     /// inserted none still changes the table, so it still gets its
     /// optimize + tag). Returns `None` when the table does not
     /// exist (nothing to optimize).
-    pub fn optimize_and_tag(
-        &self,
-        tag: &BatchTag,
-    ) -> Result<Option<BatchReceipt>, LanceError> {
-        validate_dims(tag.dims)?;
+    pub fn optimize_and_tag(&self, tag: &BatchTag) -> Result<Option<BatchReceipt>, LanceError> {
+        validate_tag_result(tag)?;
         let table_name = table_name_for_dims(tag.dims);
         let tag_name = tag.tag_name();
         let version = self.block_on(async {
@@ -490,27 +489,28 @@ impl LanceStore {
 
     /// Nearest-neighbour search over one dims table: the `limit`
     /// closest rows to `query` by L2 distance, each with its full
-    /// stored row. A never-written dims table answers `Ok(vec![])`
-    /// (no rows match); a wrong-width or non-finite query is a
-    /// typed error.
+    /// stored row. Hits come back deterministically ordered
+    /// (distance ascending, ties by chunk id — see
+    /// [`order_nearest_hits`]); duplicate chunk ids keep the
+    /// closest hit only. A never-written dims table answers
+    /// `Ok(vec![])` (no rows match); a wrong-width or non-finite
+    /// query is a typed error.
     pub fn query_nearest(
         &self,
         dims: usize,
         query: &[f32],
         limit: usize,
     ) -> Result<Vec<NearestHit>, LanceError> {
-        validate_dims(dims)?;
         let table_name = table_name_for_dims(dims);
-        if query.len() != dims {
-            return Err(LanceError::QueryDimsMismatch {
-                got: query.len(),
-                expected: dims,
-                table: table_name,
-            });
-        }
-        if let Some(position) = query.iter().position(|f| !f.is_finite()) {
-            return Err(LanceError::QueryNonFinite { position });
-        }
+        validate_query(dims, query).map_err(|e| match e {
+            QueryShapeError::InvalidDims { dims, max } => LanceError::InvalidDims { dims, max },
+            QueryShapeError::QueryDimsMismatch { got, expected } => LanceError::QueryDimsMismatch {
+                got,
+                expected,
+                table: table_name.clone(),
+            },
+            QueryShapeError::QueryNonFinite { position } => LanceError::QueryNonFinite { position },
+        })?;
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -520,27 +520,32 @@ impl LanceStore {
                 return Ok(Vec::new());
             }
             let table = self.open_table(&table_name).await?;
-            let query = table.query().nearest_to(query).map_err(|e| {
-                LanceError::Query {
+            let query = table
+                .query()
+                .nearest_to(query)
+                .map_err(|e| LanceError::Query {
                     table: table_name.to_string(),
                     source: e.to_string(),
-                }
-            })?;
-            let stream = query.limit(limit).execute().await.map_err(|e| {
-                LanceError::Query {
+                })?;
+            let stream = query
+                .limit(limit)
+                .execute()
+                .await
+                .map_err(|e| LanceError::Query {
                     table: table_name.to_string(),
                     source: e.to_string(),
-                }
-            })?;
-            let batches = stream.try_collect::<Vec<RecordBatch>>().await.map_err(|e| {
-                LanceError::Query {
+                })?;
+            let batches = stream
+                .try_collect::<Vec<RecordBatch>>()
+                .await
+                .map_err(|e| LanceError::Query {
                     table: table_name.to_string(),
                     source: e.to_string(),
-                }
-            })?;
+                })?;
             Ok(batches)
         })??;
-        decode_hits(&table_name, &batches)
+        let hits = decode_hits(&table_name, &batches)?;
+        Ok(order_nearest_hits(hits))
     }
 
     /// Full scan of one dims table (verification / rebuild reads).
@@ -554,18 +559,21 @@ impl LanceStore {
                 return Ok(Vec::new());
             }
             let table = self.open_table(&table_name).await?;
-            let stream = table.query().execute().await.map_err(|e| {
-                LanceError::Query {
+            let stream = table
+                .query()
+                .execute()
+                .await
+                .map_err(|e| LanceError::Query {
                     table: table_name.to_string(),
                     source: e.to_string(),
-                }
-            })?;
-            let batches = stream.try_collect::<Vec<RecordBatch>>().await.map_err(|e| {
-                LanceError::Query {
+                })?;
+            let batches = stream
+                .try_collect::<Vec<RecordBatch>>()
+                .await
+                .map_err(|e| LanceError::Query {
                     table: table_name.to_string(),
                     source: e.to_string(),
-                }
-            })?;
+                })?;
             Ok(batches)
         })??;
         decode_rows(&table_name, &batches)
@@ -616,12 +624,13 @@ impl LanceStore {
             // not this crate's business).
             let mut out: Vec<(String, u64)> = Vec::with_capacity(listed.len());
             for name in listed.keys() {
-                let version = tags.get_version(name).await.map_err(|e| {
-                    LanceError::ListTags {
+                let version = tags
+                    .get_version(name)
+                    .await
+                    .map_err(|e| LanceError::ListTags {
                         table: table_name.to_string(),
                         source: e.to_string(),
-                    }
-                })?;
+                    })?;
                 out.push((name.clone(), version));
             }
             out.sort();
@@ -647,10 +656,12 @@ impl LanceStore {
                 table: table_name.to_string(),
                 source: e.to_string(),
             })?;
-            tags.get_version(&tag).await.map_err(|e| LanceError::ListTags {
-                table: table_name.to_string(),
-                source: e.to_string(),
-            })
+            tags.get_version(&tag)
+                .await
+                .map_err(|e| LanceError::ListTags {
+                    table: table_name.to_string(),
+                    source: e.to_string(),
+                })
         })?
     }
 
@@ -794,6 +805,40 @@ fn decode_hits(table_name: &str, batches: &[RecordBatch]) -> Result<Vec<NearestH
     Ok(out)
 }
 
+/// Deterministic hit order via the query-shape module
+/// ([`order_hits`]): distance ascending, ties by chunk id.
+/// Duplicate chunk ids keep the minimum-distance hit only — the
+/// same dedupe the unit applies, so two rows for one chunk id
+/// (different model/config) collapse to the closest in query
+/// results. Full rows are re-attached in the ordered sequence.
+/// No truncation here: the engine already applied `limit`.
+fn order_nearest_hits(hits: Vec<NearestHit>) -> Vec<NearestHit> {
+    let ordered = order_hits(
+        hits.iter()
+            .map(|h| Hit {
+                chunk_id: h.row.chunk_id.clone(),
+                distance: h.distance,
+            })
+            .collect(),
+        hits.len(),
+    );
+    let mut used = vec![false; hits.len()];
+    let mut out = Vec::with_capacity(ordered.len());
+    for want in ordered {
+        for (i, hit) in hits.iter().enumerate() {
+            if !used[i]
+                && hit.row.chunk_id == want.chunk_id
+                && hit.distance.to_bits() == want.distance.to_bits()
+            {
+                used[i] = true;
+                out.push(hit.clone());
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn read_back(table_name: &str, source: String) -> LanceError {
     LanceError::ReadBack {
         table: table_name.to_string(),
@@ -806,12 +851,12 @@ fn col_string<'a>(
     table_name: &str,
     name: &str,
 ) -> Result<&'a StringArray, LanceError> {
-    let col = batch.column_by_name(name).ok_or_else(|| {
-        read_back(table_name, format!("missing column {name}"))
-    })?;
-    col.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
-        read_back(table_name, format!("column {name} is not Utf8"))
-    })
+    let col = batch
+        .column_by_name(name)
+        .ok_or_else(|| read_back(table_name, format!("missing column {name}")))?;
+    col.as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or_else(|| read_back(table_name, format!("column {name} is not Utf8")))
 }
 
 fn col_u64<'a>(
@@ -819,12 +864,12 @@ fn col_u64<'a>(
     table_name: &str,
     name: &str,
 ) -> Result<&'a UInt64Array, LanceError> {
-    let col = batch.column_by_name(name).ok_or_else(|| {
-        read_back(table_name, format!("missing column {name}"))
-    })?;
-    col.as_any().downcast_ref::<UInt64Array>().ok_or_else(|| {
-        read_back(table_name, format!("column {name} is not UInt64"))
-    })
+    let col = batch
+        .column_by_name(name)
+        .ok_or_else(|| read_back(table_name, format!("missing column {name}")))?;
+    col.as_any()
+        .downcast_ref::<UInt64Array>()
+        .ok_or_else(|| read_back(table_name, format!("column {name} is not UInt64")))
 }
 
 fn col_u32<'a>(
@@ -832,12 +877,12 @@ fn col_u32<'a>(
     table_name: &str,
     name: &str,
 ) -> Result<&'a UInt32Array, LanceError> {
-    let col = batch.column_by_name(name).ok_or_else(|| {
-        read_back(table_name, format!("missing column {name}"))
-    })?;
-    col.as_any().downcast_ref::<UInt32Array>().ok_or_else(|| {
-        read_back(table_name, format!("column {name} is not UInt32"))
-    })
+    let col = batch
+        .column_by_name(name)
+        .ok_or_else(|| read_back(table_name, format!("missing column {name}")))?;
+    col.as_any()
+        .downcast_ref::<UInt32Array>()
+        .ok_or_else(|| read_back(table_name, format!("column {name} is not UInt32")))
 }
 
 fn col_fsl<'a>(
@@ -845,9 +890,9 @@ fn col_fsl<'a>(
     table_name: &str,
     name: &str,
 ) -> Result<&'a FixedSizeListArray, LanceError> {
-    let col = batch.column_by_name(name).ok_or_else(|| {
-        read_back(table_name, format!("missing column {name}"))
-    })?;
+    let col = batch
+        .column_by_name(name)
+        .ok_or_else(|| read_back(table_name, format!("missing column {name}")))?;
     col.as_any()
         .downcast_ref::<FixedSizeListArray>()
         .ok_or_else(|| {
@@ -875,9 +920,9 @@ fn decode_batch(
     let dims_col = col_u32(batch, table_name, COL_DIMS)?;
     let distances: Option<&Float32Array> = if want_distance {
         match batch.column_by_name(COL_DISTANCE) {
-            Some(col) => Some(col.as_any().downcast_ref::<Float32Array>().ok_or_else(
-                || read_back(table_name, "column _distance is not Float32".to_string()),
-            )?),
+            Some(col) => Some(col.as_any().downcast_ref::<Float32Array>().ok_or_else(|| {
+                read_back(table_name, "column _distance is not Float32".to_string())
+            })?),
             None => None,
         }
     } else {
@@ -902,12 +947,7 @@ fn decode_batch(
         let floats = list
             .as_any()
             .downcast_ref::<Float32Array>()
-            .ok_or_else(|| {
-                read_back(
-                    table_name,
-                    format!("row {i} vector list is not Float32"),
-                )
-            })?;
+            .ok_or_else(|| read_back(table_name, format!("row {i} vector list is not Float32")))?;
         let vector = floats.values().to_vec();
         let dims = dims_col.value(i) as usize;
         if vector.len() != dims {
@@ -1032,7 +1072,10 @@ mod tests {
         assert_eq!(receipt.tag, "load-bbbb-b7");
         let tags = store.list_tags(4).unwrap();
         assert_eq!(tags, vec![("load-bbbb-b7".to_string(), receipt.version)]);
-        assert_eq!(store.tag_version(4, "load-bbbb-b7").unwrap(), receipt.version);
+        assert_eq!(
+            store.tag_version(4, "load-bbbb-b7").unwrap(),
+            receipt.version
+        );
         assert_eq!(store.table_version(4).unwrap(), receipt.version);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1042,10 +1085,14 @@ mod tests {
         let dir = tmpdir("optimize");
         let store = LanceStore::open(&dir).unwrap();
         assert_eq!(store.optimize_runs(), 0);
-        store.load_batch(&tag("load-cccc", 0), &[row("c1", 1.0)]).unwrap();
+        store
+            .load_batch(&tag("load-cccc", 0), &[row("c1", 1.0)])
+            .unwrap();
         assert_eq!(store.optimize_runs(), 1);
         assert_eq!(store.batches_loaded(), 1);
-        store.load_batch(&tag("load-cccc", 1), &[row("c2", 2.0)]).unwrap();
+        store
+            .load_batch(&tag("load-cccc", 1), &[row("c2", 2.0)])
+            .unwrap();
         assert_eq!(store.optimize_runs(), 2);
         assert_eq!(store.batches_loaded(), 2);
         // An empty batch is not a load: no optimize, no tag.
@@ -1061,10 +1108,14 @@ mod tests {
     fn retry_upserts_instead_of_duplicating() {
         let dir = tmpdir("upsert");
         let store = LanceStore::open(&dir).unwrap();
-        store.load_batch(&tag("load-dddd", 0), &[row("c1", 1.0)]).unwrap();
+        store
+            .load_batch(&tag("load-dddd", 0), &[row("c1", 1.0)])
+            .unwrap();
         // Same row, new run/batch: the merge_insert upsert re-tags
         // it instead of adding a second row.
-        store.load_batch(&tag("load-eeee", 0), &[row("c1", 1.0)]).unwrap();
+        store
+            .load_batch(&tag("load-eeee", 0), &[row("c1", 1.0)])
+            .unwrap();
         assert_eq!(store.count_rows(4).unwrap(), 1);
         let scanned = store.scan_all(4).unwrap();
         assert_eq!(scanned[0].run_id, "load-eeee");
@@ -1093,7 +1144,10 @@ mod tests {
         assert_eq!(deleted, 1);
         assert_eq!(store.count_rows(4).unwrap(), 1);
         // Deletes-only flush still optimizes + tags.
-        let receipt = store.optimize_and_tag(&tag("load-ffff", 1)).unwrap().unwrap();
+        let receipt = store
+            .optimize_and_tag(&tag("load-ffff", 1))
+            .unwrap()
+            .unwrap();
         assert_eq!(receipt.rows_written, 0);
         assert!(receipt.optimized);
         assert_eq!(store.list_tags(4).unwrap().len(), 2);
@@ -1116,7 +1170,9 @@ mod tests {
     fn dims_tables_are_separate() {
         let dir = tmpdir("dims");
         let store = LanceStore::open(&dir).unwrap();
-        store.load_batch(&tag("load-1111", 0), &[row("c1", 1.0)]).unwrap();
+        store
+            .load_batch(&tag("load-1111", 0), &[row("c1", 1.0)])
+            .unwrap();
         let mut tag8 = tag("load-1111", 0);
         tag8.dims = 8;
         store
@@ -1205,15 +1261,32 @@ mod tests {
     fn reads_on_never_written_tables_answer_empty() {
         let dir = tmpdir("empty");
         let store = LanceStore::open(&dir).unwrap();
-        assert_eq!(store.query_nearest(4, &[1.0, 0.0, 0.0, 0.0], 5).unwrap().len(), 0);
+        assert_eq!(
+            store
+                .query_nearest(4, &[1.0, 0.0, 0.0, 0.0], 5)
+                .unwrap()
+                .len(),
+            0
+        );
         assert_eq!(store.scan_all(4).unwrap().len(), 0);
         assert_eq!(store.count_rows(4).unwrap(), 0);
-        assert_eq!(store.delete_rows(4, &[DeleteKey {
-            chunk_id: "c".to_string(),
-            model: "m".to_string(),
-            config: "c".to_string(),
-        }]).unwrap(), 0);
-        assert!(store.optimize_and_tag(&tag("load-3333", 0)).unwrap().is_none());
+        assert_eq!(
+            store
+                .delete_rows(
+                    4,
+                    &[DeleteKey {
+                        chunk_id: "c".to_string(),
+                        model: "m".to_string(),
+                        config: "c".to_string(),
+                    }]
+                )
+                .unwrap(),
+            0
+        );
+        assert!(store
+            .optimize_and_tag(&tag("load-3333", 0))
+            .unwrap()
+            .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1225,6 +1298,68 @@ mod tests {
         assert_eq!(t.tag_name(), "weird-run-id-with-spaces-b3");
         t.run_id = String::new();
         assert_eq!(t.tag_name(), "run-b3");
+    }
+
+    #[test]
+    fn empty_run_id_fails_closed_before_any_write() {
+        let dir = tmpdir("emptyrun");
+        let store = LanceStore::open(&dir).unwrap();
+        let err = store
+            .load_batch(
+                &BatchTag {
+                    run_id: String::new(),
+                    batch_index: 0,
+                    dims: 4,
+                },
+                &[row("c1", 1.0)],
+            )
+            .unwrap_err();
+        assert!(matches!(err, LanceError::EmptyRunId));
+        // Nothing was written, no table exists, no optimize ran.
+        assert_eq!(store.count_rows(4).unwrap(), 0);
+        assert_eq!(store.optimize_runs(), 0);
+        // Whitespace-only run ids fail the same way.
+        let err = store
+            .load_batch(
+                &BatchTag {
+                    run_id: "   ".to_string(),
+                    batch_index: 0,
+                    dims: 4,
+                },
+                &[row("c1", 1.0)],
+            )
+            .unwrap_err();
+        assert!(matches!(err, LanceError::EmptyRunId));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_hits_are_deterministically_ordered() {
+        let dir = tmpdir("order");
+        let store = LanceStore::open(&dir).unwrap();
+        // c2 written first, but c1 ties it at distance 1 from the
+        // origin — the tie breaks by chunk id, not engine order.
+        store
+            .load_batch(
+                &tag("load-ord", 0),
+                &[
+                    row("c2", 1.0),
+                    LanceRow {
+                        chunk_id: "c1".to_string(),
+                        vector: vec![0.0, 1.0, 0.0, 0.0],
+                        model: "mistral-embed".to_string(),
+                        config: "mistral-embed/passage/float32".to_string(),
+                    },
+                ],
+            )
+            .unwrap();
+        let hits = store.query_nearest(4, &[0.0, 0.0, 0.0, 0.0], 5).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].row.chunk_id, "c1");
+        assert_eq!(hits[1].row.chunk_id, "c2");
+        assert_eq!(hits[0].distance, 1.0);
+        assert_eq!(hits[1].distance, 1.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

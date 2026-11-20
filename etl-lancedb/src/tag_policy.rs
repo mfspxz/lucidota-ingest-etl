@@ -74,7 +74,10 @@ pub fn validate_tag(run_id: &str, batch_index: u64, dims: usize) -> Result<(), T
     }
     let _ = batch_index;
     if dims == 0 || dims > MAX_DIMS {
-        return Err(TagPolicyError::InvalidDims { dims, max: MAX_DIMS });
+        return Err(TagPolicyError::InvalidDims {
+            dims,
+            max: MAX_DIMS,
+        });
     }
     Ok(())
 }
@@ -174,7 +177,10 @@ mod tests {
     fn error_fix_lines() {
         let variants = [
             TagPolicyError::EmptyRunId,
-            TagPolicyError::InvalidDims { dims: 0, max: MAX_DIMS },
+            TagPolicyError::InvalidDims {
+                dims: 0,
+                max: MAX_DIMS,
+            },
         ];
         for v in &variants {
             let display = format!("{v}");

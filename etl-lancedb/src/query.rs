@@ -50,10 +50,16 @@ impl QueryShapeError {
 /// finite.
 pub fn validate_query(dims: usize, query: &[f32]) -> Result<(), QueryShapeError> {
     if dims == 0 || dims > MAX_DIMS {
-        return Err(QueryShapeError::InvalidDims { dims, max: MAX_DIMS });
+        return Err(QueryShapeError::InvalidDims {
+            dims,
+            max: MAX_DIMS,
+        });
     }
     if query.len() != dims {
-        return Err(QueryShapeError::QueryDimsMismatch { got: query.len(), expected: dims });
+        return Err(QueryShapeError::QueryDimsMismatch {
+            got: query.len(),
+            expected: dims,
+        });
     }
     if let Some(position) = query.iter().position(|f| !f.is_finite()) {
         return Err(QueryShapeError::QueryNonFinite { position });
@@ -131,7 +137,10 @@ mod tests {
     }
 
     fn hit(id: &str, d: f32) -> Hit {
-        Hit { chunk_id: id.to_string(), distance: d }
+        Hit {
+            chunk_id: id.to_string(),
+            distance: d,
+        }
     }
 
     #[test]
@@ -180,8 +189,14 @@ mod tests {
     #[test]
     fn error_fix_lines() {
         let variants = [
-            QueryShapeError::InvalidDims { dims: 0, max: MAX_DIMS },
-            QueryShapeError::QueryDimsMismatch { got: 2, expected: 4 },
+            QueryShapeError::InvalidDims {
+                dims: 0,
+                max: MAX_DIMS,
+            },
+            QueryShapeError::QueryDimsMismatch {
+                got: 2,
+                expected: 4,
+            },
             QueryShapeError::QueryNonFinite { position: 1 },
         ];
         for v in &variants {
