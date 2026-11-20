@@ -1,0 +1,20 @@
+[package]
+name = "etl-assets"
+version = "0.1.0"
+edition = "2021"
+
+# Asset model + declarative automation (CHIMNEY 10/10 lane E10 — the
+# Dagster steal, R4 §1 steal #14): declare the datasets that should
+# exist; derive execution order (topological sort, cycles are typed
+# errors); materialize when an upstream changed (content-hash
+# freshness, D4's hash scheme reused — no second scheme). Pure graph
+# + planning logic: no DB, no network, no clock.
+
+[dependencies]
+serde = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+etl-sources = { path = "../etl-sources" }
+
+[dev-dependencies]
+serde_json = { workspace = true }

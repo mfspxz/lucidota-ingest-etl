@@ -1213,6 +1213,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "etl-assets"
+version = "0.1.0"
+dependencies = [
+ "etl-sources",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "etl-bounded-io"
 version = "0.1.0"
 dependencies = [
@@ -1490,6 +1501,7 @@ dependencies = [
  "etl-monitor",
  "etl-parse",
  "etl-schema",
+ "etl-sources",
  "etl-stage",
  "organelle-contracts",
  "organelle-core-adapter",

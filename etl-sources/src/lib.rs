@@ -443,6 +443,42 @@ pub fn manifest_dir(path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// One loaded source manifest: the manifest plus where it came from.
+/// `dir` is the manifest file's parent — relative `location`s inside
+/// the manifest resolve against it (see [`fetch`]).
+#[derive(Debug, Clone)]
+pub struct LoadedSource {
+    pub path: PathBuf,
+    pub dir: PathBuf,
+    pub manifest: SourceManifest,
+}
+
+/// Load every manifest a `[sources]` section lists, in config order
+/// (lane E10: the driver entry point). Relative manifest paths
+/// resolve against `config_dir` (the directory holding the config
+/// file); absolute paths pass through. Each manifest is lint-gated
+/// by [`load_manifest`], so any finding in any manifest fails the
+/// whole load — a run must never start on a half-valid source set.
+/// An empty manifest list loads to an empty vec (the driver's
+/// fallback signal: no manifests configured).
+pub fn load_sources(
+    config: &SourcesConfig,
+    config_dir: &Path,
+) -> Result<Vec<LoadedSource>, ManifestError> {
+    let mut out = Vec::with_capacity(config.manifests.len());
+    for rel in &config.manifests {
+        let path = if rel.is_absolute() {
+            rel.clone()
+        } else {
+            config_dir.join(rel)
+        };
+        let manifest = load_manifest(&path)?;
+        let dir = manifest_dir(&path);
+        out.push(LoadedSource { path, dir, manifest });
+    }
+    Ok(out)
+}
+
 fn resolve_location(base_dir: &Path, location: &str) -> PathBuf {
     let p = PathBuf::from(location);
     if p.is_absolute() {
@@ -2220,5 +2256,61 @@ mod tests {
         let m = dir_manifest(Path::new("/definitely/not/a/real/dir-elt-sources-e7"), &["md"], &[], 1);
         let err = fetch(&m, Path::new("."), &no_auth, &FetchOptions::local(0)).unwrap_err();
         assert!(matches!(err, FetchError::Io { .. }), "{err}");
+    }
+
+    // -- load_sources (lane E10: the [sources] driver entry) ---------
+
+    #[test]
+    fn load_sources_resolves_relative_paths_in_config_order() {
+        let dir = temp_dir("load-sources");
+        let corpus_a = dir.join("a");
+        let corpus_b = dir.join("b");
+        std::fs::create_dir_all(&corpus_a).unwrap();
+        std::fs::create_dir_all(&corpus_b).unwrap();
+        std::fs::write(corpus_a.join("one.md"), b"# one\n").unwrap();
+        std::fs::write(corpus_b.join("two.md"), b"# two\n").unwrap();
+        // Two manifests, written as YAML only (same property as the
+        // e2e yaml-only test: no Rust struct literals).
+        let yaml_a = "version: 1\nname: src-a\nkind: directory\nlocation: a\nschedule: once\noptions:\n  include_extensions: [md]\noutput:\n  dataset: d-a\n  contract:\n    name: file\n    version: 1.0.0\n";
+        let yaml_b = yaml_a
+            .replace("src-a", "src-b")
+            .replace("location: a", "location: b")
+            .replace("d-a", "d-b");
+        std::fs::write(dir.join("a.yaml"), yaml_a).unwrap();
+        std::fs::write(dir.join("b.yaml"), yaml_b).unwrap();
+
+        // Relative paths resolve against the config dir, order kept.
+        let cfg = SourcesConfig {
+            manifests: vec![PathBuf::from("b.yaml"), PathBuf::from("a.yaml")],
+        };
+        let loaded = load_sources(&cfg, &dir).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].manifest.name, "src-b");
+        assert_eq!(loaded[1].manifest.name, "src-a");
+        // Each loaded source knows its own dir: locations resolve
+        // against it (fetch proves the resolution, not just the path).
+        let out = fetch(&loaded[0].manifest, &loaded[0].dir, &no_auth, &FetchOptions::local(0))
+            .unwrap();
+        assert_eq!(out.items.len(), 1);
+        assert!(out.items[0].uri.ends_with("two.md"), "{}", out.items[0].uri);
+
+        // Absolute paths pass through untouched.
+        let cfg = SourcesConfig { manifests: vec![dir.join("a.yaml")] };
+        let loaded = load_sources(&cfg, Path::new("/nowhere")).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].manifest.name, "src-a");
+
+        // Empty list loads to empty (the driver fallback signal).
+        let cfg = SourcesConfig { manifests: vec![] };
+        assert!(load_sources(&cfg, &dir).unwrap().is_empty());
+
+        // Any bad manifest fails the whole load (fail closed).
+        let cfg = SourcesConfig {
+            manifests: vec![PathBuf::from("a.yaml"), PathBuf::from("missing.yaml")],
+        };
+        let err = load_sources(&cfg, &dir).unwrap_err();
+        assert!(matches!(err, ManifestError::Io { .. }), "{err}");
+        assert!(err.to_string().contains("Fix:"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

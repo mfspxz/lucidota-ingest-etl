@@ -18,6 +18,13 @@
 //! refuses it (fail-closed guard, tested in etl-stage), and the
 //! driver only ever opens `config.db_path` (the caller's working-DB
 //! copy) plus the guard's live-DB copy under the run dir.
+//!
+//! E10 `[sources]` wiring: [`run_pipeline_with_sources`] builds the
+//! custody scan from etl-sources manifests when they are configured
+//! (exactly one `directory` manifest drives a run); with no manifests
+//! configured it is exactly [`run_pipeline`] on the code-constructed
+//! config — the fallback, with no behavior change for existing
+//! callers.
 
 use crate::receipt::{PipelineReceipt, StageReceipt};
 use etl_custody::{run_custody, CustodyConfig, CustodyError, CustodyRun};
@@ -41,7 +48,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -84,6 +91,12 @@ pub enum PipelineError {
     /// downstream.
     #[error("boundary validation failed at {boundary}: {reason} Fix: inspect the record that failed at the named boundary, fix the source record or the emitting stage, then re-run the pipeline")]
     BoundaryViolation { boundary: &'static str, reason: String },
+    /// E10: the `[sources]` manifests failed to load, or do not
+    /// describe a scan the driver can run (exactly one `directory`
+    /// manifest drives a run). The detail names the failing
+    /// manifest / reason.
+    #[error("source manifests failed: {0} Fix: check the [sources] manifests listed in the pipeline config (exactly one directory manifest drives a run), then re-run")]
+    Sources(String),
 }
 
 impl PipelineError {
@@ -100,6 +113,7 @@ impl PipelineError {
             PipelineError::InjectedCrash(_) => "clear the fail_after_stage injection (set fail_after_stage to None) and re-run",
             PipelineError::AccountingMismatch(_) => "re-run the pipeline; if the mismatch persists, compare the stage receipts in the run dir",
             PipelineError::BoundaryViolation { .. } => "inspect the record that failed at the named boundary, fix the source record or the emitting stage, then re-run the pipeline",
+            PipelineError::Sources(_) => "check the [sources] manifests listed in the pipeline config (exactly one directory manifest drives a run), then re-run",
             PipelineError::Custody(e) => return e.suggestion(),
             PipelineError::Parse(e) => return e.suggestion(),
             PipelineError::Extract(e) => return e.suggestion(),
@@ -493,6 +507,124 @@ pub fn run_pipeline(
                 },
             ));
             Err(e)
+        }
+    }
+}
+
+/// Scan parameters resolved from `[sources]` manifests (E10): the
+/// driver builds its custody ScanConfig from these instead of the
+/// code-constructed [`PipelineConfig`] scan fields.
+#[derive(Debug, Clone)]
+pub struct SourceScan {
+    /// Resolved scan root (the manifest's `location`, resolved
+    /// against the manifest file's parent).
+    pub root: PathBuf,
+    pub include_extensions: Vec<String>,
+    pub exclude_dirs: Vec<String>,
+    pub max_depth: usize,
+    /// The source manifest's name.
+    pub source_name: String,
+    /// The dataset the source feeds.
+    pub dataset: String,
+    /// The contract governing the dataset's records.
+    pub contract: etl_sources::ContractRef,
+}
+
+/// Resolve `[sources]` manifests into scan parameters, or `None`
+/// when no manifests are configured (the fallback: the caller keeps
+/// its code-constructed config).
+///
+/// The driver runs one directory scan per run, so exactly one
+/// manifest of kind `directory` is required: zero manifests is the
+/// fallback, two or more is an error, and a `file`/`http` manifest
+/// is an error — those kinds need a fetch-then-land path the driver
+/// does not have yet (fetch the manifest with `etl-sources` and land
+/// the items under a directory the driver scans, or wait for the
+/// fetch-lane follow-up). Every manifest is lint-gated on load
+/// (see [`etl_sources::load_sources`]), so an invalid manifest
+/// fails the run before any stage starts.
+pub fn resolve_source_scan(
+    sources: &etl_sources::SourcesConfig,
+    config_dir: &Path,
+) -> Result<Option<SourceScan>, PipelineError> {
+    if sources.manifests.is_empty() {
+        return Ok(None);
+    }
+    let loaded = etl_sources::load_sources(sources, config_dir)
+        .map_err(|e| PipelineError::Sources(e.to_string()))?;
+    if loaded.len() != 1 {
+        let names: Vec<String> = loaded.iter().map(|l| l.manifest.name.clone()).collect();
+        return Err(PipelineError::Sources(format!(
+            "{} manifests configured ({}); a run is driven by exactly one directory manifest",
+            loaded.len(),
+            names.join(", ")
+        )));
+    }
+    let only = match loaded.into_iter().next() {
+        Some(l) => l,
+        None => {
+            return Err(PipelineError::Sources(
+                "no manifests loaded".to_string(),
+            ));
+        }
+    };
+    let manifest = &only.manifest;
+    if manifest.kind != etl_sources::SourceKind::Directory {
+        return Err(PipelineError::Sources(format!(
+            "manifest \"{}\" is kind \"{}\" (only kind \"directory\" drives a run)",
+            manifest.name,
+            manifest.kind.as_str()
+        )));
+    }
+    let location = PathBuf::from(&manifest.location);
+    let root = if location.is_absolute() {
+        location
+    } else {
+        only.dir.join(location)
+    };
+    Ok(Some(SourceScan {
+        root,
+        include_extensions: manifest.options.include_extensions.clone(),
+        exclude_dirs: manifest.options.exclude_dirs.clone(),
+        max_depth: manifest
+            .options
+            .max_depth
+            .unwrap_or(etl_sources::DEFAULT_MAX_DEPTH),
+        source_name: manifest.name.clone(),
+        dataset: manifest.output.dataset.clone(),
+        contract: manifest.output.contract.clone(),
+    }))
+}
+
+/// Run the pipeline driven by `[sources]` manifests (E10): when
+/// `sources` lists manifests, the custody scan comes from them
+/// ([`resolve_source_scan`]); when it lists none, this is exactly
+/// [`run_pipeline`] on the code-constructed config — no behavior
+/// change for existing callers.
+///
+/// `config_dir` is the directory the config file lives in: relative
+/// manifest paths resolve against it (absolute paths pass through).
+/// The manifest's scan replaces only the scan fields
+/// (`source_root`, `include_extensions`, `exclude_dirs`,
+/// `max_depth`); every other field (run dir, DB, model, batching)
+/// still comes from `config`.
+pub fn run_pipeline_with_sources(
+    host: &Arc<Host>,
+    config: &PipelineConfig,
+    ctx: &CallContext,
+    provider: &dyn EmbedProvider,
+    sources: &etl_sources::SourcesConfig,
+    config_dir: &Path,
+) -> Result<PipelineRun, PipelineError> {
+    match resolve_source_scan(sources, config_dir)? {
+        None => run_pipeline(host, config, ctx, provider),
+        Some(scan) => {
+            let mut effective = config.clone();
+            effective.source_root = scan.root;
+            effective.include_extensions = scan.include_extensions;
+            effective.exclude_dirs = scan.exclude_dirs;
+            effective.max_depth = scan.max_depth;
+            run_pipeline(host, &effective, ctx, provider)
         }
     }
 }
@@ -1419,6 +1551,241 @@ mod tests {
         let _ = std::fs::remove_dir_all(&run_dir);
     }
 
+    // E10 [sources] driver wiring: resolve_source_scan +
+    // run_pipeline_with_sources. The proof manifest is E7's
+    // etl-sources/manifests/corpus-md.yaml (a directory source over
+    // the in-tree corpus-inputs, one .jsonl file).
+
+    fn proof_manifest_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../etl-sources/manifests/corpus-md.yaml")
+    }
+
+    fn sources_with(manifests: Vec<PathBuf>) -> etl_sources::SourcesConfig {
+        etl_sources::SourcesConfig { manifests }
+    }
+
+    #[test]
+    fn resolve_source_scan_reads_the_proof_manifest() {
+        let scan = resolve_source_scan(
+            &sources_with(vec![proof_manifest_path()]),
+            Path::new("."),
+        )
+        .expect("proof manifest resolves")
+        .expect("one manifest configured, so Some");
+        assert_eq!(scan.source_name, "corpus-inputs");
+        assert_eq!(scan.dataset, "chimney-corpus");
+        assert_eq!(scan.contract.name, "file");
+        assert_eq!(scan.contract.version, "1.0.0");
+        assert_eq!(scan.include_extensions, vec!["jsonl".to_string()]);
+        assert!(scan.exclude_dirs.is_empty());
+        assert_eq!(scan.max_depth, 8);
+        // The root is the manifest's location resolved against the
+        // manifest file's parent: the in-tree corpus-inputs dir.
+        assert!(scan.root.is_dir(), "scan root exists: {}", scan.root.display());
+        assert!(
+            scan.root.join("hypertimeline-sample.jsonl").is_file(),
+            "scan root holds the sample corpus: {}",
+            scan.root.display()
+        );
+    }
+
+    #[test]
+    fn resolve_source_scan_empty_is_the_fallback() {
+        let scan = resolve_source_scan(&sources_with(vec![]), Path::new("."))
+            .expect("empty sources resolve");
+        assert!(scan.is_none(), "no manifests configured means fallback");
+    }
+
+    #[test]
+    fn resolve_source_scan_rejects_multi_file_and_missing() {
+        // Two manifests: the driver runs one scan per run.
+        let dir = unique_temp_dir("sources-multi");
+        let corpus = dir.join("corpus");
+        std::fs::create_dir_all(&corpus).unwrap();
+        std::fs::write(corpus.join("a.md"), b"# a\n").unwrap();
+        let yaml = |name: &str| {
+            format!(
+                "version: 1\nname: {name}\nkind: directory\nlocation: corpus\nschedule: once\noptions:\n  include_extensions: [md]\noutput:\n  dataset: d-{name}\n  contract:\n    name: file\n    version: 1.0.0\n"
+            )
+        };
+        std::fs::write(dir.join("one.yaml"), yaml("one")).unwrap();
+        std::fs::write(dir.join("two.yaml"), yaml("two")).unwrap();
+        let err = resolve_source_scan(
+            &sources_with(vec![dir.join("one.yaml"), dir.join("two.yaml")]),
+            Path::new("."),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PipelineError::Sources(_)), "{err:?}");
+        assert!(err.to_string().contains("2 manifests"), "{err}");
+        assert!(err.to_string().contains("Fix:"), "{err}");
+
+        // A file-kind manifest: no fetch-then-land path in the driver.
+        let file_yaml = "version: 1\nname: single\nkind: file\nlocation: corpus/a.md\nschedule: once\noutput:\n  dataset: d-single\n  contract:\n    name: file\n    version: 1.0.0\n";
+        std::fs::write(dir.join("file.yaml"), file_yaml).unwrap();
+        let err = resolve_source_scan(
+            &sources_with(vec![dir.join("file.yaml")]),
+            Path::new("."),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PipelineError::Sources(_)), "{err:?}");
+        assert!(err.to_string().contains("kind \"file\""), "{err}");
+
+        // A missing manifest file fails before any stage starts.
+        let err = resolve_source_scan(
+            &sources_with(vec![dir.join("no-such.yaml")]),
+            Path::new("."),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PipelineError::Sources(_)), "{err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_driven_run_end_to_end_with_proof_manifest() {
+        // The config points at the 2-file fixture; the proof manifest
+        // points at corpus-inputs (1 .jsonl file). discovered == 1
+        // proves the manifest — not the code config — drove the scan.
+        //
+        // Honest outcome: the sample JSONL quarantines at parse — the
+        // u1 format registry has no 'jsonl' format, so the doc
+        // quarantines before u2 format detection even runs
+        // ("unregistered format 'jsonl'"). So this run stages
+        // nothing: the wiring is proven by the scan, the receipt,
+        // the digest, and the lineage — and the staged-outputs path
+        // is proven by the markdown-manifest test below.
+        let run_dir = unique_temp_dir("sources-e2e");
+        let src = fixture_corpus(&run_dir);
+        let config = test_config(&run_dir, &src, "pipe-src-1");
+        let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
+        let provider = FakeProvider::new(8);
+        let _guard = CwdGuard::enter(&run_dir);
+        let run = run_pipeline_with_sources(
+            &host,
+            &config,
+            &organelle_core_adapter::flow_context(),
+            &provider,
+            &sources_with(vec![proof_manifest_path()]),
+            Path::new("."),
+        )
+        .expect("manifest-driven pipeline runs");
+        assert_eq!(run.custody.discovered, 1, "the manifest's corpus has one file");
+        assert_eq!(run.docs_quarantined, 1, "the JSONL quarantines at parse (u1: unregistered format)");
+        assert_eq!(run.parse.quarantined_docs.len(), 1);
+        assert!(
+            run.parse.quarantined_docs[0].reason.contains("unregistered format 'jsonl'"),
+            "quarantine reason: {}",
+            run.parse.quarantined_docs[0].reason
+        );
+        assert_eq!(run.parse.chunks_total, 0, "a quarantined doc yields no chunks");
+        assert!(run.stage.outcomes.is_empty(), "nothing staged from a quarantined doc");
+        assert!(run.accounting_holds(), "pipeline accounting holds");
+        assert!(run.receipt.verify(), "pipeline receipt verifies");
+        assert_eq!(run.receipt.receipts.len(), 6);
+        assert!(run.guard.failed().is_empty(), "no guard check failed: {:?}", run.guard.failed());
+        drop(_guard);
+        // The digest twins exist in the run dir, and the lineage
+        // input names the manifest's corpus, not the code config's.
+        assert!(run_dir.join("digest.json").is_file(), "digest written");
+        let digest: Value = serde_json::from_str(
+            &std::fs::read_to_string(run_dir.join("digest.json")).expect("digest.json reads"),
+        )
+        .expect("digest.json parses");
+        assert_eq!(digest["rejected_total"], 1, "the digest reports the quarantine");
+        let events = etl_lineage::read_events(&run_dir.join("openlineage.jsonl"))
+            .expect("lineage file written");
+        assert_eq!(events.len(), 2, "one START + one COMPLETE");
+        let input_name = events[0]["inputs"][0]["name"].as_str().unwrap_or("");
+        assert!(
+            input_name.contains("corpus-inputs"),
+            "lineage input names the manifest corpus: {input_name}"
+        );
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn manifest_driven_run_stages_outputs_from_markdown_manifest() {
+        // The staged-outputs half of the e2e: a manifest written as
+        // YAML only (no Rust) over a markdown corpus drives a run
+        // that embeds and stages rows. The config's code scan points
+        // at an empty dir, so every discovered doc came from the
+        // manifest.
+        let run_dir = unique_temp_dir("sources-md-e2e");
+        let corpus = run_dir.join("corpus");
+        std::fs::create_dir_all(&corpus).unwrap();
+        // Long enough to clear the u7 quality bar (score =
+        // 0.5*non-ws-ratio + 0.5*min(chars/200, 1) >= 0.5): the
+        // 34-char version of these texts scored 0.495 and
+        // quarantined every chunk. Same content shape as the clean
+        // fixture, with real prose length.
+        std::fs::write(
+            corpus.join("one.md"),
+            "# One\n\nText about Rust and graphs and pipelines and evidence, with enough words to clear the quality bar.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            corpus.join("two.md"),
+            "# Two\n\nMore text about pipelines and evidence and deterministic receipts, long enough to pass quality.\n",
+        )
+        .unwrap();
+        let yaml = "version: 1\nname: md-corpus\nkind: directory\nlocation: corpus\nschedule: once\noptions:\n  include_extensions: [md]\n  max_depth: 1\noutput:\n  dataset: md-dataset\n  contract:\n    name: file\n    version: 1.0.0\n";
+        let manifest_path = run_dir.join("md.yaml");
+        std::fs::write(&manifest_path, yaml).unwrap();
+        // Empty code-config corpus: the run must find nothing from it.
+        let empty = run_dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let config = test_config(&run_dir, &empty, "pipe-src-md");
+        let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
+        let provider = FakeProvider::new(8);
+        let _guard = CwdGuard::enter(&run_dir);
+        let run = run_pipeline_with_sources(
+            &host,
+            &config,
+            &organelle_core_adapter::flow_context(),
+            &provider,
+            &sources_with(vec![manifest_path]),
+            Path::new("."),
+        )
+        .expect("manifest-driven pipeline runs");
+        assert_eq!(run.custody.discovered, 2, "both markdown docs came from the manifest");
+        assert_eq!(run.docs_quarantined, 0, "markdown parses clean");
+        assert!(run.parse.chunks_total > 0, "chunks produced");
+        assert!(!run.embed.outcomes.is_empty(), "embeddings produced");
+        assert!(!run.stage.outcomes.is_empty(), "rows staged");
+        assert!(run.accounting_holds(), "pipeline accounting holds");
+        assert!(run.receipt.verify(), "pipeline receipt verifies");
+        assert!(run.guard.failed().is_empty(), "no guard check failed: {:?}", run.guard.failed());
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn no_manifests_falls_back_to_code_config() {
+        // run_pipeline_with_sources with an empty [sources] section
+        // is exactly run_pipeline: the 2-file fixture is discovered
+        // from the code-constructed config.
+        let run_dir = unique_temp_dir("sources-fallback");
+        let src = fixture_corpus(&run_dir);
+        let config = test_config(&run_dir, &src, "pipe-src-fb");
+        let host = organelle_core_adapter::build_host(&run_dir).expect("build host");
+        let provider = FakeProvider::new(8);
+        let _guard = CwdGuard::enter(&run_dir);
+        let run = run_pipeline_with_sources(
+            &host,
+            &config,
+            &organelle_core_adapter::flow_context(),
+            &provider,
+            &sources_with(vec![]),
+            Path::new("."),
+        )
+        .expect("fallback pipeline runs");
+        assert_eq!(run.custody.discovered, 2, "code config discovers the fixture");
+        assert!(run.accounting_holds());
+        assert!(run.receipt.verify());
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
     // D3 lineage tests: a fixture run emits START + COMPLETE with a
     // matching runId; a failing run emits START + FAIL. The events
     // land in openlineage.jsonl next to the digest, and validate
@@ -2007,6 +2374,7 @@ mod suggestion_tests {
             PipelineError::InjectedCrash("parse".to_string()),
             PipelineError::AccountingMismatch("mismatch".to_string()),
             PipelineError::BoundaryViolation { boundary: "pipeline:parse-embed", reason: "empty chunk text".to_string() },
+            PipelineError::Sources("2 manifests configured (a, b); a run is driven by exactly one directory manifest".to_string()),
         ]
     }
 

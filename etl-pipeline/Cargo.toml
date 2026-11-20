@@ -24,6 +24,9 @@ etl-schema = { path = "../etl-schema" }
 organelle-contracts = { path = "../organelle-contracts" }
 organelle-core-adapter = { path = "../organelle-core-adapter" }
 etl-custody = { path = "../etl-custody" }
+# E10: the [sources] driver wiring (resolve_source_scan /
+# run_pipeline_with_sources) loads manifests through etl-sources.
+etl-sources = { path = "../etl-sources" }
 etl-parse = { path = "../etl-parse" }
 etl-extract = { path = "../etl-extract" }
 etl-embed = { path = "../etl-embed" }

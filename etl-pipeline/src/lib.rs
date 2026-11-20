@@ -45,9 +45,10 @@ pub use embed_lane::{
     FbEmbedProviderFactory, MemoryDoneSet, PlanEmbedProvider, PlanProviderFactory,
 };
 pub use flow::{
-    run_digest, run_pipeline, validate_chunk_for_embed, validate_chunk_for_extract,
-    validate_source_doc_for_parse, validate_stage_item_for_stage, write_run_digest,
-    BoundaryViolation, PipelineConfig, PipelineError, PipelineRun,
+    resolve_source_scan, run_digest, run_pipeline, run_pipeline_with_sources,
+    validate_chunk_for_embed, validate_chunk_for_extract, validate_source_doc_for_parse,
+    validate_stage_item_for_stage, write_run_digest, BoundaryViolation, PipelineConfig,
+    PipelineError, PipelineRun, SourceScan,
 };
 pub use etl_digest::{verify_twins, RunDigest};
 pub use etl_monitor::{Monitor, MonitorReport, Status as MonitorStatus};
