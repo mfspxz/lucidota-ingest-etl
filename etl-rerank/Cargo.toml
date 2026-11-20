@@ -1,0 +1,44 @@
+[package]
+name = "etl-rerank"
+version = "0.1.0"
+edition = "2021"
+description = "Local cross-encoder reranker for CHIMNEY retrieval (CHIMNEY 10/10 Wave E, E4): bge-reranker-v2-m3 (safetensors) re-scores the fused top-N candidates. LOCAL ONLY: the model comes from a local directory the operator fetched; this crate never downloads weights, never calls a provider, and makes no network calls at runtime."
+
+[dependencies]
+# Candle PINNED EXACT (=0.11.1) — pure-Rust ML framework (CPU).
+# Inference engine choice (E4, 2026-11-20): ort was preferred and
+# is NOT used here because ort DOES NOT BUILD on this VM. Evidence:
+# every ort 1.x release is YANKED on crates.io (1.13.0-1.16.3), so
+# only the 2.0 RC line resolves; every resolvable ort-sys (2.0.0-rc.0
+# through rc.15) downloads its ONNX Runtime shared library from
+# pyke.io at build time (cdn.pyke.io / parcel.pyke.io); and that
+# host returns HTTP 403 (Cloudflare) for this VM's egress IP —
+# proven with the ort-sys build script itself, plain HTTP HEAD
+# requests, a browser User-Agent request, and a post-approval
+# retry, all 403. The user
+# approved the pyke.io download and it still 403s: the block is the
+# CDN's IP policy, not our approval. The task's candle fallback
+# ("ONLY if ort does not build here") therefore applies. Candle is
+# pure Rust + crates.io: no dylib download, no build-time network
+# beyond the registry, no approval needed. Full record: MODEL.md.
+#
+# The model class is candle-transformers' built-in
+# XLMRobertaForSequenceClassification, which matches HuggingFace's
+# XLMRobertaForSequenceClassification weight layout and forward
+# (tanh classification head over the [CLS] state). candle-nn
+# supplies VarBuilder (mmaped safetensors loading); candle-core
+# supplies Device/Tensor.
+candle-core = "=0.11.1"
+candle-nn = "=0.11.1"
+candle-transformers = "=0.11.1"
+# tokenizers PINNED EXACT (=0.23.2) — HuggingFace fast tokenizers,
+# for the XLM-RoBERTa SentencePiece tokenizer shipped as
+# tokenizer.json with the model. Latest stable (1.0.0 is RC-only).
+# Default features (bpe, unigram, wordpiece, ...). The `http`
+# feature is NOT default and is NOT enabled: `Tokenizer::from_file`
+# is the only load path, so no fetch can happen.
+tokenizers = "=0.23.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
