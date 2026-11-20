@@ -33,6 +33,7 @@ use rusqlite::Connection;
 use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use etl_bounded_io::DEFAULT_MAX_PROVIDER_BYTES;
 
 fn live_gate() {
     assert_eq!(
@@ -577,7 +578,7 @@ fn live_preflight_before_out0_out1() {
     // files load with MixedFileNotApplicable (asserted in the joint
     // tests above, which record the verdict on the report).
     for name in ["embed6_fb_out0.jsonl", "embed6_fb_out1.jsonl"] {
-        let v = check_model_files(&wd.join(name), "gemini-embedding-001")
+        let v = check_model_files(&wd.join(name), "gemini-embedding-001", DEFAULT_MAX_PROVIDER_BYTES)
             .unwrap()
             .expect("fb file with a model file");
         match v {
@@ -603,6 +604,7 @@ fn live_preflight_before_out0_out1() {
     let v = check_model_files(
         &wd.join("embed6_fb_mistral_out2.jsonl"),
         "mistral-embed",
+        DEFAULT_MAX_PROVIDER_BYTES,
     )
     .unwrap();
     assert!(
@@ -798,7 +800,7 @@ fn live_manifest_multi_range() {
     .collect();
     let manifest_out = wd.join("embed6_boundary_manifest.json");
     let (manifest, _) =
-        derive_boundary_manifest(&nv, &fb, Some(&manifest_out)).unwrap();
+        derive_boundary_manifest(&nv, &fb, Some(&manifest_out), DEFAULT_MAX_PROVIDER_BYTES).unwrap();
 
     // out0: [0,794) gemini @3072d + [794,26462) mistral @1024d.
     let g0 = &manifest.fallback_files["embed6_fb_out0.jsonl"];
@@ -827,8 +829,8 @@ fn live_manifest_multi_range() {
     // Verify PASSES on the re-derived manifest (loaded back from disk).
     let mut all: Vec<PathBuf> = nv.iter().map(|(p, _)| p.clone()).collect();
     all.extend(fb.iter().cloned());
-    let reloaded = BoundaryManifest::load(&manifest_out).unwrap();
-    verify_boundary_manifest(&reloaded, &all).unwrap();
+    let reloaded = BoundaryManifest::load(&manifest_out, DEFAULT_MAX_PROVIDER_BYTES).unwrap();
+    verify_boundary_manifest(&reloaded, &all, DEFAULT_MAX_PROVIDER_BYTES).unwrap();
 
     // Verify FAILS LOUD on the single-range-for-mixed lie.
     let mut lie: serde_json::Value =
@@ -845,8 +847,8 @@ fn live_manifest_multi_range() {
     let lie_path = tmpdir("lie").join("manifest-lie.json");
     std::fs::write(&lie_path, serde_json::to_string_pretty(&lie).unwrap())
         .unwrap();
-    let lie_manifest = BoundaryManifest::load(&lie_path).unwrap();
-    let err = verify_boundary_manifest(&lie_manifest, &all).unwrap_err();
+    let lie_manifest = BoundaryManifest::load(&lie_path, DEFAULT_MAX_PROVIDER_BYTES).unwrap();
+    let err = verify_boundary_manifest(&lie_manifest, &all, DEFAULT_MAX_PROVIDER_BYTES).unwrap_err();
     let msg = format!("{err}");
     assert!(
         msg.contains("single-range"),
