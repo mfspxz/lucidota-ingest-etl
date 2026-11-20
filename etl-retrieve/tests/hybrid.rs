@@ -94,6 +94,9 @@ fn opts(vector: bool) -> RetrieveOptions {
         config: None,
         rebuild: false,
         force_fallback: false,
+        // E1 hybrid tests never rerank (the E4 rerank suite is
+        // tests/rerank.rs).
+        rerank: None,
     }
 }
 

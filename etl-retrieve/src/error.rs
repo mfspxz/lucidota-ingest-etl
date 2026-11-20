@@ -104,6 +104,12 @@ pub enum RetrieveError {
 
     #[error("query text is empty after trimming")]
     EmptyQuery,
+
+    /// Local reranking failed (E4): missing model, wrong
+    /// checkpoint, or a bad forward pass. Retrieval without
+    /// `--rerank` never produces this variant.
+    #[error("rerank failed: {0}")]
+    Rerank(#[from] etl_rerank::RerankError),
 }
 
 impl RetrieveError {
@@ -130,6 +136,9 @@ impl RetrieveError {
             Self::CanonicalDbRefused(_) => "retrieve against a working copy, never the canonical DB",
             Self::DbMissing(_) => "pass --db pointing at an existing chunks/embeddings SQLite DB",
             Self::EmptyQuery => "pass a non-empty --query",
+            // The rerank fix line names the exact fetch command
+            // for the pinned artifact (see etl-rerank/MODEL.md).
+            Self::Rerank(e) => e.fix(),
         }
     }
 }

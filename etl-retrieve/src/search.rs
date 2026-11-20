@@ -24,6 +24,11 @@
 //! The FTS leg has no brute-force equivalent (a LIKE scan is not
 //! BM25), so a missing/stale FTS index is rebuilt instead — see
 //! [`crate::index::ensure_fts_index`].
+//!
+//! Rerank (E4): with [`RetrieveOptions::rerank`] set, the fused
+//! top-N is re-scored by the local cross-encoder
+//! ([`RerankOptions`], [`rerank_stage`]) and the reranked set IS
+//! the result. Without it, retrieval is the E1 fusion exactly.
 
 use crate::error::RetrieveError;
 use crate::index::{
@@ -31,10 +36,13 @@ use crate::index::{
     vec_index_status, EmbeddingSelection, VecIndexStatus,
 };
 use crate::vector::{l2_distance, pack_f32_le, unpack_f32_le};
+use etl_rerank::{
+    capped_result_len, clamp_rerank_top, effective_top_n, sort_reranked, RerankedHit, Reranker,
+};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// RRF fusion constant (Cormack, Clarke & Büttcher, SIGIR 2009;
 /// R5 §6). Standard, untuned, the default in LanceDB /
@@ -64,6 +72,11 @@ pub struct RankedHit {
 pub struct FusedHit {
     pub chunk_id: String,
     pub rrf_score: f64,
+    /// Cross-encoder logit (higher = more relevant), present only
+    /// when `--rerank` ran. Skipped in JSON when absent, so the
+    /// unreranked output is byte-identical to E1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank_score: Option<f64>,
     pub fts_rank: Option<u32>,
     pub vec_rank: Option<u32>,
     /// Raw BM25 score (lower = more relevant). None if the FTS leg
@@ -117,6 +130,36 @@ pub struct RetrievalMeta {
     /// The RRF constant, recorded so the fusion is reproducible
     /// from the output alone.
     pub rrf_k: f64,
+    /// Model id of the reranker that scored this run (the pinned
+    /// id, or `local:model.safetensors@sha256:<prefix>` for an
+    /// unpinned checkpoint). None when `--rerank` was not passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reranker_model: Option<String>,
+    /// sha256 of the loaded `model.safetensors` (64 hex chars).
+    /// None when `--rerank` was not passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reranker_sha256: Option<String>,
+    /// Effective `--rerank-top` after clamping (1..=200).
+    /// None when `--rerank` was not passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank_top: Option<usize>,
+    /// (query, document) pairs actually scored (<= rerank_top,
+    /// capped at the fused candidates). None when `--rerank` was
+    /// not passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank_pairs: Option<usize>,
+    /// Longest tokenized pair in the batch. None when `--rerank`
+    /// was not passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank_max_tokens: Option<usize>,
+    /// Tokenization wall time, ms. None when `--rerank` was not
+    /// passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank_encode_ms: Option<f64>,
+    /// Candle forward wall time for the single batch run,
+    /// milliseconds. None when `--rerank` was not passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank_infer_ms: Option<f64>,
 }
 
 /// The full hybrid result: fused hits (best first) + meta.
@@ -124,6 +167,23 @@ pub struct RetrievalMeta {
 pub struct HybridResult {
     pub meta: RetrievalMeta,
     pub results: Vec<FusedHit>,
+}
+
+/// Options for the rerank stage (E4). `None` on
+/// [`RetrieveOptions::rerank`] means no reranking: the result is
+/// the RRF fusion, byte-identical to E1.
+#[derive(Debug, Clone)]
+pub struct RerankOptions {
+    /// Local model directory (`config.json` +
+    /// `model.safetensors` + `tokenizer.json`), already on disk.
+    /// The crate never downloads weights.
+    pub model_path: PathBuf,
+    /// Candidates to re-score (clamped to 1..=200 by
+    /// [`etl_rerank::clamp_rerank_top`]; default 50).
+    pub top_n: usize,
+    /// Max (query, document) pair length in tokens (clamped to
+    /// 8..=8192 by the reranker; default 512).
+    pub max_len: usize,
 }
 
 /// Options for one hybrid retrieve. The query vector is `Option`:
@@ -141,6 +201,9 @@ pub struct RetrieveOptions {
     /// Force the brute-force vector scan even when the index is
     /// Ready (verification path; the fallback==index test uses it).
     pub force_fallback: bool,
+    /// Rerank the fused top-N with the local cross-encoder.
+    /// None means no reranking (E1 output, byte-identical).
+    pub rerank: Option<RerankOptions>,
 }
 
 /// Fuse two ranked lists by RRF. Pure function — no DB, no I/O —
@@ -174,6 +237,7 @@ pub fn fuse(fts: &[RankedHit], vec: &[RankedHit]) -> Vec<FusedHit> {
             FusedHit {
                 chunk_id,
                 rrf_score: rrf_score(&ranks),
+                rerank_score: None,
                 fts_rank,
                 vec_rank,
                 fts_score,
@@ -361,6 +425,121 @@ fn attach_texts(conn: &Connection, hits: &mut [FusedHit]) -> Result<(), Retrieve
     Ok(())
 }
 
+/// Fetch the FULL text of the given hits (one IN query), for the
+/// reranker: it scores (query, document) pairs on the whole chunk,
+/// not the 280-char excerpt [`attach_texts`] keeps. A chunk with
+/// no row scores its empty text (a fused chunk id always has a
+/// row in a consistent DB — the FTS leg read it — but a missing
+/// row must not fail the run).
+fn fetch_full_texts(
+    conn: &Connection,
+    hits: &[FusedHit],
+) -> Result<BTreeMap<String, String>, RetrieveError> {
+    let mut texts: BTreeMap<String, String> = BTreeMap::new();
+    if hits.is_empty() {
+        return Ok(texts);
+    }
+    let placeholders = std::iter::repeat_n("?", hits.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, text FROM chunks WHERE id IN ({placeholders})"
+    ))?;
+    let ids: Vec<&str> = hits.iter().map(|h| h.chunk_id.as_str()).collect();
+    let rows = stmt.query_map(
+        rusqlite::params_from_iter(ids.iter().map(|s| s as &dyn rusqlite::types::ToSql)),
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )?;
+    for row in rows {
+        let (id, text) = row?;
+        texts.insert(id, text);
+    }
+    Ok(texts)
+}
+
+/// Provenance the rerank stage reports in the result meta.
+struct RerankMeta {
+    model_id: String,
+    model_sha256: String,
+    top_n: usize,
+    pairs: usize,
+    max_tokens: usize,
+    encode_ms: f64,
+    infer_ms: f64,
+}
+
+/// Re-score the fused hits with the local cross-encoder (E4).
+/// The reranked set IS the result: the top `top_n` fused hits
+/// (RRF order) are scored, re-sorted by rerank score, and the
+/// result is capped at `--limit` WITHIN that set — unranked
+/// candidates never come back in.
+///
+/// The vendored factory units are the single authority for the
+/// four decisions: [`clamp_rerank_top`] bounds the request,
+/// [`effective_top_n`] caps the scored pairs at the candidates
+/// actually fused, [`capped_result_len`] caps the returned hits
+/// at `--limit`, and [`sort_reranked`] orders the scored hits
+/// (rerank desc, RRF desc, chunk_id asc) via [`RerankedHit`]
+/// keys — this stage never re-implements the comparator.
+///
+/// Fails closed: a missing model, a wrong checkpoint, or a bad
+/// forward pass is an error, never a silently unranked result.
+/// An empty candidate set scores empty (no forward pass, no
+/// error) — but the model is still loaded first, so `--rerank`
+/// with no model fails closed even on an empty result.
+fn rerank_stage(
+    conn: &Connection,
+    query: &str,
+    hits: &mut Vec<FusedHit>,
+    opts: &RerankOptions,
+    limit: usize,
+) -> Result<RerankMeta, RetrieveError> {
+    let top_n = clamp_rerank_top(opts.top_n);
+    let pairs = effective_top_n(top_n, hits.len());
+    hits.truncate(pairs);
+    let mut reranker = Reranker::load(&opts.model_path, opts.max_len)?;
+    let texts = fetch_full_texts(conn, hits)?;
+    let docs: Vec<&str> = hits
+        .iter()
+        .map(|h| texts.get(&h.chunk_id).map(String::as_str).unwrap_or(""))
+        .collect();
+    let batch = reranker.score_pairs(query, &docs)?;
+    for (hit, score) in hits.iter_mut().zip(batch.scores.iter()) {
+        hit.rerank_score = Some(*score as f64);
+    }
+    let mut keys: Vec<RerankedHit> = hits
+        .iter()
+        .zip(batch.scores.iter())
+        .map(|(h, s)| RerankedHit {
+            chunk_id: h.chunk_id.clone(),
+            rerank_score: *s as f64,
+            rrf_score: h.rrf_score,
+        })
+        .collect();
+    sort_reranked(&mut keys);
+    let order: BTreeMap<&str, usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.chunk_id.as_str(), i))
+        .collect();
+    hits.sort_by_key(|h| {
+        order
+            .get(h.chunk_id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    hits.truncate(capped_result_len(pairs, limit));
+    Ok(RerankMeta {
+        model_id: reranker.model_id().to_string(),
+        model_sha256: reranker.model_sha256().to_string(),
+        top_n,
+        pairs,
+        max_tokens: batch.max_tokens,
+        encode_ms: batch.encode_ms,
+        infer_ms: batch.infer_ms,
+    })
+}
+
 /// Run one hybrid retrieve against the DB at `db_path`.
 ///
 /// - Refuses the canonical DB (denylist) and a missing file.
@@ -372,6 +551,9 @@ fn attach_texts(conn: &Connection, hits: &mut [FusedHit]) -> Result<(), Retrieve
 /// - Writes ONLY shadow tables (`chunks_fts`, `chunks_vec`,
 ///   `retrieve_index_meta`); `chunks` and `embeddings` are never
 ///   written.
+/// - With `opts.rerank`, the fused top-N is re-scored by the
+///   local cross-encoder ([`rerank_stage`]); without it the
+///   result is the E1 RRF fusion, byte-identical.
 pub fn retrieve(db_path: &Path, opts: &RetrieveOptions) -> Result<HybridResult, RetrieveError> {
     if etl_load_embeddings::is_canonical_db(db_path) {
         return Err(RetrieveError::CanonicalDbRefused(db_path.to_path_buf()));
@@ -464,7 +646,19 @@ pub fn retrieve(db_path: &Path, opts: &RetrieveOptions) -> Result<HybridResult, 
     };
 
     let mut fused = fuse(&fts_hits, &vec_hits);
-    fused.truncate(opts.limit);
+    // Without --rerank this is the E1 path exactly: truncate to
+    // --limit, attach excerpts, no rerank key anywhere in the
+    // output (all rerank meta fields are skip-if-None).
+    let rerank_meta = match &opts.rerank {
+        Some(ro) => {
+            let meta = rerank_stage(&conn, &opts.query, &mut fused, ro, opts.limit)?;
+            Some(meta)
+        }
+        None => {
+            fused.truncate(opts.limit);
+            None
+        }
+    };
     attach_texts(&conn, &mut fused)?;
 
     Ok(HybridResult {
@@ -480,6 +674,13 @@ pub fn retrieve(db_path: &Path, opts: &RetrieveOptions) -> Result<HybridResult, 
             selection,
             vec_version,
             rrf_k: RRF_K,
+            reranker_model: rerank_meta.as_ref().map(|m| m.model_id.clone()),
+            reranker_sha256: rerank_meta.as_ref().map(|m| m.model_sha256.clone()),
+            rerank_top: rerank_meta.as_ref().map(|m| m.top_n),
+            rerank_pairs: rerank_meta.as_ref().map(|m| m.pairs),
+            rerank_max_tokens: rerank_meta.as_ref().map(|m| m.max_tokens),
+            rerank_encode_ms: rerank_meta.as_ref().map(|m| m.encode_ms),
+            rerank_infer_ms: rerank_meta.as_ref().map(|m| m.infer_ms),
         },
         results: fused,
     })

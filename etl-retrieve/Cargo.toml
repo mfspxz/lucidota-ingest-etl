@@ -25,6 +25,11 @@ clap = { workspace = true }
 # the DB, so the canonical DB is refused exactly as the loader
 # refuses it.
 etl-load-embeddings = { path = "../etl-load-embeddings" }
+# Path dep, no new external dependency: the local cross-encoder
+# reranker (E4). Retrieval calls it only when `--rerank` is
+# passed; without it the rerank path is never touched and the
+# unreranked output is byte-identical to E1.
+etl-rerank = { path = "../etl-rerank" }
 
 [dev-dependencies]
 rusqlite = { version = "0.38", features = ["bundled"] }

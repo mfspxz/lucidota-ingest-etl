@@ -23,14 +23,24 @@
 //! - `--rebuild` rebuilds both shadow indexes from source before
 //!   searching. `--force-fallback` serves the vector leg by exact
 //!   brute-force scan even when the index is Ready.
+//! - `--rerank` re-scores the fused top-N with the local
+//!   cross-encoder (E4): `--rerank-top` caps the scored pairs
+//!   (default 50, clamped 1..=200), `--model-path` points at the
+//!   local model directory (or set `CHIMNEY_RERANKER_MODEL`).
+//!   `--rerank` with no model fails closed with a fix line
+//!   naming the fetch command for the pinned artifact.
+//!   `--rerank-top` / `--model-path` without `--rerank` are
+//!   ignored. Without `--rerank` the output is byte-identical
+//!   to E1.
 //! - Output is one JSON object on stdout: `{meta, results}`.
 //!   Errors go to stderr as `Error: ...` + `Fix: ...` (B3).
 //!   Exit codes follow the contract: 0 ok / 1 failure / 2 usage.
 
 use crate::error::RetrieveError;
-use crate::search::{retrieve, RetrieveOptions};
+use crate::search::{retrieve, RerankOptions, RetrieveOptions};
 use crate::vector::load_query_vector;
 use clap::Parser;
+use etl_rerank::clamp_rerank_top;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -84,6 +94,24 @@ pub struct Args {
     /// vec index is Ready (verification path).
     #[arg(long)]
     pub force_fallback: bool,
+
+    /// Re-score the fused top-N with the local cross-encoder
+    /// (bge-reranker-v2-m3, CPU). Requires a model: pass
+    /// `--model-path` or set `CHIMNEY_RERANKER_MODEL`, else the
+    /// run fails closed with the fetch command.
+    #[arg(long)]
+    pub rerank: bool,
+
+    /// Candidates to re-score (default 50, clamped 1..=200).
+    /// Ignored without `--rerank`.
+    #[arg(long, default_value_t = etl_rerank::DEFAULT_RERANK_TOP)]
+    pub rerank_top: usize,
+
+    /// Local reranker model directory (`config.json` +
+    /// `model.safetensors` + `tokenizer.json`). Overrides
+    /// `CHIMNEY_RERANKER_MODEL`. Ignored without `--rerank`.
+    #[arg(long)]
+    pub model_path: Option<PathBuf>,
 }
 
 /// Maximum `--limit` (bounded output).
@@ -123,6 +151,25 @@ pub fn run(args: Args) -> ExitCode {
         },
         None => None,
     };
+    // --rerank needs a model on disk before any DB work: fail
+    // closed here, with the fix line naming the fetch command
+    // for the pinned artifact.
+    let rerank = if args.rerank {
+        match etl_rerank::resolve_model_path(args.model_path.clone()) {
+            Some(model_path) => Some(RerankOptions {
+                model_path,
+                top_n: clamp_rerank_top(args.rerank_top),
+                max_len: etl_rerank::DEFAULT_MAX_LEN,
+            }),
+            None => {
+                let e = etl_rerank::RerankError::ModelNotConfigured;
+                eprintln!("Error: {e}\nFix: {}", e.fix());
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let opts = RetrieveOptions {
         query: args.query.clone(),
         query_vector,
@@ -132,6 +179,7 @@ pub fn run(args: Args) -> ExitCode {
         config: args.config.clone(),
         rebuild: args.rebuild,
         force_fallback: args.force_fallback,
+        rerank,
     };
     match retrieve(&args.db, &opts) {
         Ok(result) => {

@@ -55,12 +55,22 @@
 //!   config + tokenizer so the default suite is green with no
 //!   model present. Production code never calls it (pinned by
 //!   grep test).
+//! - [`top`]: `--rerank-top` clamp (factory job
+//!   `chimney-e4-rerank`, unit u1).
+//! - [`sort`]: reranked-hit sort order (factory job
+//!   `chimney-e4-rerank`, unit u2).
+//! - [`bound`]: candidate-set bounding (factory job
+//!   `chimney-e4-rerank`, unit u3).
 
+pub mod bound;
 pub mod error;
 pub mod fixture;
 pub mod model;
 pub mod reranker;
+pub mod sort;
+pub mod top;
 
+pub use bound::{capped_result_len, effective_top_n};
 pub use error::RerankError;
 pub use model::{
     BAAI_PIN, CONFIG_FILE, FETCH_COMMAND, MAX_MODEL_BYTES, MODEL_ID, MODEL_REPO, MODEL_REVISION,
@@ -71,3 +81,5 @@ pub use reranker::{
     clamp_max_len, resolve_model_path, Reranker, ScoreBatch, DEFAULT_MAX_LEN, MAX_LEN_CAP,
     MIN_MAX_LEN,
 };
+pub use sort::{sort_reranked, RerankedHit};
+pub use top::{clamp_rerank_top, DEFAULT_RERANK_TOP, MAX_RERANK_TOP, MIN_RERANK_TOP};

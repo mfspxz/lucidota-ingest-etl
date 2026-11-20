@@ -1831,6 +1831,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "etl-load-embeddings",
+ "etl-rerank",
  "rusqlite",
  "serde",
  "serde_json",

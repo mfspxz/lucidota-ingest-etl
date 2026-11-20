@@ -23,6 +23,11 @@
 //!   embedding comes from a FILE (`--vector-file`, JSON array of
 //!   numbers); there is no embed call anywhere in this crate. The
 //!   `tests/no_network.rs` grep test pins that (C6 pattern).
+//! - **Rerank** ([`search::RerankOptions`], E4): with `--rerank`,
+//!   the fused top-N is re-scored by the local cross-encoder
+//!   (`etl-rerank`, bge-reranker-v2-m3 on CPU) and the reranked
+//!   set IS the result. Without `--rerank` the output is
+//!   byte-identical to E1.
 //!
 //! # sqlite-vec loading (pinned 0.1.9)
 //!
@@ -42,7 +47,9 @@ pub mod search;
 pub mod vector;
 
 pub use error::RetrieveError;
-pub use search::{fuse, rrf_score, retrieve, HybridResult, RetrieveOptions, RRF_K, VecVia};
+pub use search::{
+    fuse, retrieve, rrf_score, HybridResult, RerankOptions, RetrieveOptions, VecVia, RRF_K,
+};
 
 /// Register the statically linked sqlite-vec extension with SQLite
 /// (once per process). Must be called BEFORE opening any connection
