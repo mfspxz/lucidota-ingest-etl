@@ -1075,17 +1075,24 @@ mod tests {
         // Counts: this fixture's embeddings table is empty and
         // chimney_state is absent — (0, 0), not an error.
         assert_eq!(w.promotion_counts().unwrap(), (0, 0));
+        // The state schema must exist before the chimney_state
+        // insert; create it while the adapter is still alive.
+        w.ensure_state_schema().unwrap();
+        // End the adapter borrow before touching `conn` directly:
+        // the adapter holds `&mut conn`, so `conn.execute` cannot
+        // run while it is alive (E0502).
+        drop(w);
         conn.execute(
             "INSERT INTO embeddings (chunk_id, model, dimensions, config, source_hash, vector, created_at) VALUES ('c1', 'm', 2, 'cfg', 'sh', x'0000000000000000', 't')",
             [],
         )
         .unwrap();
-        w.ensure_state_schema().unwrap();
         conn.execute(
             "INSERT INTO chimney_state (source_id, content_hash, last_mtime, chunk_count, content_set_hash, run_id, manifest_id, updated_at) VALUES ('file:x', 'h', 1, 1, 's', 'r', NULL, 't')",
             [],
         )
         .unwrap();
+        let mut w = SqliteLoadDbMut::borrowed(&mut conn);
         assert_eq!(w.promotion_counts().unwrap(), (1, 1));
     }
 
