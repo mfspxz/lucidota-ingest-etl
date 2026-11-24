@@ -25,6 +25,7 @@ pub mod ingest_stages;
 pub mod manifest;
 pub mod pipeline;
 pub mod receipt;
+pub mod repomix;
 pub mod stage;
 
 pub use checks::{Check, CheckResult};

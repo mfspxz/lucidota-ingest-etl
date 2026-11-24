@@ -3,7 +3,7 @@
 //! Usage:
 //!   ingest --corpus <name> --root <path> --out <dir> [--no-embed]
 //!          [--embed-script <path>] [--model <nvidia-model|auto>]
-//!          [--max-file-bytes N] [--run-id ID]
+//!          [--max-file-bytes N] [--run-id ID] [--expand-repomix]
 //!
 //! Pipeline: walk -> normalize -> chunk -> embed -> graph -> validate -> load.
 //! Writes <out>/{files,chunks,entities,edges}.jsonl (hash-chained),
@@ -51,6 +51,7 @@ fn main() {
         std::process::exit(2);
     }));
     let no_embed = has(&args, "--no-embed");
+    let expand_repomix = has(&args, "--expand-repomix");
     let embed_script = PathBuf::from(
         arg(&args, "--embed-script")
             .unwrap_or_else(|| "/home/hatch/workspace/ingest-etl/bin/nv_embed.py".to_string()),
@@ -81,6 +82,7 @@ fn main() {
             extra_exclude: arg(&args, "--exclude-dir")
                 .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
                 .unwrap_or_default(),
+            expand_repomix,
         })
         .add(NormalizeStage)
         .add(ChunkStage {
@@ -112,7 +114,10 @@ fn main() {
         h.update(b"\x00");
         h.update(root.to_string_lossy().as_bytes());
         h.update(b"\x00");
-        h.update(format!("{CHUNK_SIZE}/{CHUNK_OVERLAP}/{max_file_bytes}").as_bytes());
+        h.update(
+            format!("{CHUNK_SIZE}/{CHUNK_OVERLAP}/{max_file_bytes}/repomix={expand_repomix}")
+                .as_bytes(),
+        );
         format!("{:x}", h.finalize())
     };
 
@@ -151,6 +156,10 @@ fn main() {
         let mut v: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&rp).unwrap()).unwrap();
         v["extra_exclude_dirs"] = json!(extra_exclude);
+        v["expand_repomix"] = json!(expand_repomix);
+        v["repomix_expansion"] = json!(
+            "WO-046: when expand_repomix is set, a walked Repomix pack expands at the walk stage into a container record (skipped=repomix_container) plus one file record per member; member rel_path = <pack rel_path>/<member path> (#occ<n> for repeat paths); member sha256_raw = sha256 of the payload slice; payload_start/payload_end are the member's byte offsets inside the pack; member convention: payload begins after the opening tag newline and ends immediately before the first closing tag"
+        );
         v["extra_exclude_reason"] = json!(
             "corpus-specific vendored/third-party dirs excluded from walk; \
              diogenes 01_REPOS = llama.cpp + claudecode + needle clones (not Zackary's work)"
@@ -164,6 +173,7 @@ fn main() {
         "root": root.to_string_lossy(),
         "out": out.to_string_lossy(),
         "extra_exclude_dirs": extra_exclude,
+        "expand_repomix": expand_repomix,
         "manifest_id": manifest.manifest_id,
         "manifest_valid": manifest.verify(),
         "embed_enabled": !no_embed,

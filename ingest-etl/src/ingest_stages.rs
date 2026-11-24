@@ -3,6 +3,10 @@
 //! Determinism contract (recorded in every run's run-params.json):
 //! - File walk: lexicographic byte order on relative paths; fixed exclusion
 //!   set; fixed size cap. Same tree -> same record order.
+//! - Repomix expansion (WO-046, opt-in via `WalkStage::expand_repomix`):
+//!   a walked Repomix pack expands in place into a container record plus
+//!   one file record per member, in pack order; member `sha256_raw` is
+//!   the sha256 of the member's payload slice (see `repomix`).
 //! - Normalize: Unicode NFC, CRLF/CR -> LF, trailing whitespace stripped per
 //!   line, 3+ blank lines collapsed to one blank line, single trailing LF.
 //! - Chunk: 2000 chars / 200 char overlap, greedy paragraph-boundary splits
@@ -32,6 +36,11 @@ pub const CHUNK_SIZE: usize = 2000;
 pub const CHUNK_OVERLAP: usize = 200;
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_WALK_RECORDS: usize = 200_000;
+/// Largest Repomix pack the walk will read for static member expansion
+/// (WO-046). Only consulted when `WalkStage::expand_repomix` is set: a
+/// pack above the per-file cap is read for detection/expansion up to
+/// this bound, never beyond it.
+pub const MAX_REPOMIX_PACK_BYTES: u64 = 256 * 1024 * 1024;
 /// Max entities per chunk for edge generation (sorted order, first N kept).
 /// Bounds the O(n^2) edge pairs on dense machine-generated chunks.
 /// Recorded in run-params.json.
@@ -408,6 +417,67 @@ pub struct WalkStage {
     /// Corpus-specific extra dir names to skip (e.g. vendored third-party
     /// clones). Recorded in run-params.json. Empty for most corpora.
     pub extra_exclude: Vec<String>,
+    /// Static Repomix expansion (WO-046): when set, a walked file that
+    /// is a Repomix pack expands into one container record plus one
+    /// file record per pack member (see `repomix`). When unset, packs
+    /// ingest as ordinary single files, exactly as before.
+    pub expand_repomix: bool,
+}
+
+impl WalkStage {
+    /// Expand one detected Repomix pack into a container record plus
+    /// one file record per member (WO-046). Payloads are sliced from
+    /// the pack bytes — nothing is written to disk by the walk. Each
+    /// member record carries the member's own path, its occurrence
+    /// index, its payload byte range inside the pack, and
+    /// `sha256_raw` = sha256 of the payload slice: the member digest,
+    /// directly comparable to a recovery receipt. Members mirror
+    /// ordinary file handling past that point (per-file size cap,
+    /// non-UTF-8 payloads recorded as skipped, never dropped).
+    fn expand_repomix_pack(
+        &self,
+        rel: &str,
+        size: u64,
+        mtime: u64,
+        bytes: &[u8],
+        pack_sha256: String,
+        records: &mut Vec<Record>,
+    ) -> Result<(), StageError> {
+        let members = crate::repomix::parse_member_ranges(bytes)
+            .map_err(|e| StageError::Failed("walk".into(), format!("{rel}: {e}")))?;
+        records.push(Record::new(json!({
+            "kind": "file", "corpus": self.corpus, "rel_path": rel,
+            "size_bytes": size, "mtime_unix": mtime,
+            "sha256_raw": pack_sha256, "skipped": "repomix_container",
+            "member_count": members.len(),
+        })));
+        for m in &members {
+            let slice = crate::repomix::payload(bytes, m);
+            let member_rel = if m.occurrence == 0 {
+                format!("{rel}/{}", m.path)
+            } else {
+                format!("{rel}/{}#occ{}", m.path, m.occurrence)
+            };
+            let mut rec = json!({
+                "kind": "file", "corpus": self.corpus, "rel_path": member_rel,
+                "container_rel_path": rel, "member_path": m.path,
+                "member_occurrence": m.occurrence,
+                "payload_start": m.payload_start, "payload_end": m.payload_end,
+                "size_bytes": slice.len(), "mtime_unix": mtime,
+                "sha256_raw": sha256_hex(slice),
+            });
+            if slice.len() as u64 > self.max_file_bytes {
+                rec["skipped"] = json!("too_large");
+            } else {
+                match std::str::from_utf8(slice) {
+                    Ok(text) => rec["text"] = json!(text),
+                    Err(_) => rec["skipped"] = json!("non_utf8"),
+                }
+            }
+            records.push(Record::new(rec));
+        }
+        Ok(())
+    }
 }
 
 impl Stage for WalkStage {
@@ -444,7 +514,8 @@ impl Stage for WalkStage {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            if size > self.max_file_bytes {
+            let over_cap = size > self.max_file_bytes;
+            if over_cap && !(self.expand_repomix && size <= MAX_REPOMIX_PACK_BYTES) {
                 records.push(Record::new(json!({
                     "kind": "file", "corpus": self.corpus, "rel_path": rel,
                     "size_bytes": size, "mtime_unix": mtime,
@@ -456,6 +527,20 @@ impl Stage for WalkStage {
                 .map_err(|e| StageError::Failed("walk".into(), format!("read {rel}: {e}")))?;
             bytes_read += bytes.len() as u64;
             let sha_raw = sha256_hex(&bytes);
+            if self.expand_repomix && crate::repomix::is_repomix_pack(&bytes) {
+                self.expand_repomix_pack(&rel, size, mtime, &bytes, sha_raw, &mut records)?;
+                continue;
+            }
+            if over_cap {
+                // Over the cap and not a pack: the read only served
+                // pack detection; the per-file cap still applies.
+                records.push(Record::new(json!({
+                    "kind": "file", "corpus": self.corpus, "rel_path": rel,
+                    "size_bytes": size, "mtime_unix": mtime,
+                    "skipped": "too_large",
+                })));
+                continue;
+            }
             match String::from_utf8(bytes) {
                 Ok(text) => records.push(Record::new(json!({
                     "kind": "file", "corpus": self.corpus, "rel_path": rel,
@@ -523,6 +608,21 @@ impl Stage for NormalizeStage {
                 "source_published": meta.get("published"),
                 "source_share_url": meta.get("share_url"),
             });
+            // Repomix member provenance (WO-046) rides through
+            // normalization untouched: these fields identify the
+            // member inside its container pack and must survive to
+            // the load output next to the member's digest.
+            for k in [
+                "container_rel_path",
+                "member_path",
+                "member_occurrence",
+                "payload_start",
+                "payload_end",
+            ] {
+                if let Some(v) = p.get(k) {
+                    payload[k] = v.clone();
+                }
+            }
             // keep any extra frontmatter keys deterministically
             let mut extra = BTreeMap::new();
             for (k, v) in &meta {
@@ -575,7 +675,7 @@ impl Stage for ChunkStage {
             let text = p["text_norm"].as_str().unwrap_or("");
             let content_id = p["content_id"].as_str().unwrap_or("");
             // filemeta keeps the full normalized text for coverage validation
-            records.push(Record::new(json!({
+            let mut filemeta = json!({
                 "kind": "filemeta",
                 "corpus": p["corpus"], "rel_path": p["rel_path"],
                 "size_bytes": p["size_bytes"], "mtime_unix": p["mtime_unix"],
@@ -584,7 +684,21 @@ impl Stage for ChunkStage {
                 "source_created": p["source_created"],
                 "source_published": p["source_published"],
                 "source_share_url": p["source_share_url"],
-            })));
+            });
+            // Repomix member provenance (WO-046) rides through to the
+            // load output; see NormalizeStage.
+            for k in [
+                "container_rel_path",
+                "member_path",
+                "member_occurrence",
+                "payload_start",
+                "payload_end",
+            ] {
+                if let Some(v) = p.get(k) {
+                    filemeta[k] = v.clone();
+                }
+            }
+            records.push(Record::new(filemeta));
             for c in chunk_text(text, self.size, self.overlap) {
                 // rel_path in the preimage: two files with identical bytes
                 // must NOT share chunk_ids (found in diogenes: duplicate
@@ -1096,5 +1210,100 @@ impl Stage for LoadStage {
                 duration_ms: 0,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod walk_repomix_tests {
+    use super::*;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "ingest-walk-repomix-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn pack_bytes() -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(b"This file is a merged representation of the codebase, combined into a single document by Repomix.\n\n");
+        p.extend_from_slice(b"<file path=\"a/one.txt\">\nhello one\n</file>\n");
+        p.extend_from_slice(b"<file path=\"b/two.rs\">\nfn main() {}\n</file>\n");
+        p
+    }
+
+    fn walk(root: &Path, max_file_bytes: u64, expand_repomix: bool) -> Vec<Value> {
+        let stage = WalkStage {
+            root: root.to_path_buf(),
+            corpus: "test".into(),
+            max_file_bytes,
+            extra_exclude: vec![],
+            expand_repomix,
+        };
+        let out = stage.run(&[]).expect("walk runs");
+        out.records.iter().map(|r| r.payload.clone()).collect()
+    }
+
+    #[test]
+    fn walk_expands_repomix_pack_when_enabled() {
+        let d = test_dir("expand");
+        fs::write(d.join("pack.txt"), pack_bytes()).unwrap();
+        fs::write(d.join("plain.md"), b"plain\n").unwrap();
+        let recs = walk(&d, MAX_FILE_BYTES, true);
+        let by_rel = |rel: &str| recs.iter().find(|r| r["rel_path"] == rel);
+        // The plain file is untouched by expansion.
+        assert!(by_rel("plain.md").is_some());
+        // The pack becomes a container record, not a text file.
+        let container = by_rel("pack.txt").expect("container record");
+        assert_eq!(container["skipped"], "repomix_container");
+        assert_eq!(container["member_count"], 2);
+        // Members are first-class file records with receipt digests.
+        let one = by_rel("pack.txt/a/one.txt").expect("member one");
+        assert_eq!(one["member_path"], "a/one.txt");
+        assert_eq!(one["container_rel_path"], "pack.txt");
+        assert_eq!(one["sha256_raw"], sha256_hex(b"hello one\n"));
+        assert_eq!(one["text"], "hello one\n");
+        let two = by_rel("pack.txt/b/two.rs").expect("member two");
+        assert_eq!(two["sha256_raw"], sha256_hex(b"fn main() {}\n"));
+        // Payload ranges point inside the pack at the payload bytes.
+        let start = one["payload_start"].as_u64().unwrap() as usize;
+        let end = one["payload_end"].as_u64().unwrap() as usize;
+        assert_eq!(&pack_bytes()[start..end], b"hello one\n");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn walk_treats_pack_as_plain_file_when_disabled() {
+        let d = test_dir("disabled");
+        fs::write(d.join("pack.txt"), pack_bytes()).unwrap();
+        let recs = walk(&d, MAX_FILE_BYTES, false);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["rel_path"], "pack.txt");
+        assert!(recs[0].get("text").is_some());
+        assert!(recs.iter().all(|r| r.get("member_path").is_none()));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn walk_pack_over_file_cap_expands_but_cap_still_applies() {
+        let d = test_dir("overcap");
+        fs::write(d.join("pack.txt"), pack_bytes()).unwrap();
+        fs::write(d.join("big.bin"), vec![b'x'; 500]).unwrap();
+        // Cap below every payload: pack still expands (pack cap governs
+        // the container read); members over the cap are skipped with
+        // their digests kept; the big non-pack file is skipped whole.
+        let recs = walk(&d, 4, true);
+        let by_rel = |rel: &str| recs.iter().find(|r| r["rel_path"] == rel);
+        let container = by_rel("pack.txt").expect("container record");
+        assert_eq!(container["skipped"], "repomix_container");
+        let one = by_rel("pack.txt/a/one.txt").expect("member one");
+        assert_eq!(one["skipped"], "too_large");
+        assert_eq!(one["sha256_raw"], sha256_hex(b"hello one\n"));
+        let big = by_rel("big.bin").expect("big file record");
+        assert_eq!(big["skipped"], "too_large");
+        let _ = fs::remove_dir_all(&d);
     }
 }
