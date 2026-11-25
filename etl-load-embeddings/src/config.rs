@@ -317,6 +317,12 @@ pub struct LoadConfig {
     /// YAML on disk.
     #[serde(default)]
     pub drift_overrides: std::collections::HashMap<String, etl_schema::DriftMode>,
+    /// Caller-set thresholds for the post-load integrity gate
+    /// (KPX-193): the load halts when an orphan / wrong-dims /
+    /// wrong-blob-bytes delta exceeds its threshold. Default all-zero
+    /// (strictest). Policy values are the caller's, never presets.
+    #[serde(default)]
+    pub integrity_thresholds: crate::checks::IntegrityThresholds,
 }
 
 fn default_max_provider_bytes() -> u64 {
@@ -355,6 +361,7 @@ impl LoadConfig {
             rejected_dir: PathBuf::new(),
             max_provider_bytes: DEFAULT_MAX_PROVIDER_BYTES,
             drift_overrides: std::collections::HashMap::new(),
+            integrity_thresholds: Default::default(),
         }
     }
 
@@ -373,6 +380,7 @@ impl LoadConfig {
             rejected_dir: PathBuf::new(),
             max_provider_bytes: DEFAULT_MAX_PROVIDER_BYTES,
             drift_overrides: std::collections::HashMap::new(),
+            integrity_thresholds: Default::default(),
         }
     }
 

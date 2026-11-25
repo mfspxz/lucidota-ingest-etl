@@ -1888,6 +1888,12 @@ fn load_embeddings_inner(
         "{}",
         serde_json::json!({ "checks": post_load_checks })
     );
+    // Load-stage integrity gate (KPX-193): the checks above were
+    // print-only — a load with orphan embeddings or provenance deltas
+    // sealed anyway. Now the run halts here (no drain, no receipt)
+    // when a delta exceeds its caller-set threshold, with the failing
+    // metric named in the error.
+    post_load_checks.enforce(&cfg.integrity_thresholds)?;
 
     // ---- drain ----
     check_order.push("drain".to_string());

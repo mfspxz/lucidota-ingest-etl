@@ -59,6 +59,42 @@ impl PostLoadChecks {
     pub fn passes(&self) -> bool {
         self.wrong_blob_bytes == 0 && self.wrong_dims == 0 && self.orphan_embeddings == 0
     }
+
+    /// The load-stage integrity gate (KPX-193, 2026-11-25): halt when a
+    /// Theme D probe metric exceeds its caller-set threshold. The error
+    /// names the failing metric, its measured value, and the threshold.
+    /// Before this gate existed, perform_checks' results were printed
+    /// and never enforced — passes() had no caller on the load path.
+    pub fn enforce(&self, thresholds: &IntegrityThresholds) -> Result<(), LoadError> {
+        let metrics: [(&str, i64, i64); 3] = [
+            ("orphan_embeddings", self.orphan_embeddings, thresholds.max_orphan_embeddings),
+            ("wrong_dims", self.wrong_dims, thresholds.max_wrong_dims),
+            ("wrong_blob_bytes", self.wrong_blob_bytes, thresholds.max_wrong_blob_bytes),
+        ];
+        for (name, measured, max) in metrics {
+            if measured > max {
+                return Err(LoadError::Other(format!(
+                    "integrity gate halt: {name} = {measured} exceeds caller-set threshold {max}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Caller-set thresholds for the load-stage integrity gate (KPX-193).
+/// The gated metrics are the Theme D probe deltas as this loader
+/// measures them: `orphan_embeddings` — embeddings with no chunks row
+/// (orphan/dangling); `wrong_dims` + `wrong_blob_bytes` — vector
+/// provenance deltas (rows whose dims/byte size disagree with the
+/// (model, config) provenance pair they claim). No presets: every
+/// threshold is caller-supplied; the Default (all zero) is the
+/// strictest setting and reproduces the historical passes() semantics.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct IntegrityThresholds {
+    pub max_orphan_embeddings: i64,
+    pub max_wrong_dims: i64,
+    pub max_wrong_blob_bytes: i64,
 }
 
 /// Run the post-load checks. `pairs` are the (model, config, dims) triples
@@ -291,6 +327,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res.orphan_embeddings, 1);
+    }
+
+    #[test]
+    fn kpx193_gate_halts_on_seeded_orphan_at_zero_threshold() {
+        // Seeded violation: one embedding with no chunks row.
+        let conn = setup_db();
+        insert_emb(&conn, "c-orphan", "mistral-embed", "mistral-embed/passage/float32", 1024, 4096);
+        let db = SqliteLoadDb::borrowed(&conn);
+        let res = perform_checks(
+            &db,
+            &[("mistral-embed".to_string(), "mistral-embed/passage/float32".to_string(), 1024)],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(res.orphan_embeddings, 1);
+        // Setting 1 (strictest, the default): halt, metric named.
+        let err = res.enforce(&IntegrityThresholds::default()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("integrity gate halt"), "{msg}");
+        assert!(msg.contains("orphan_embeddings = 1"), "{msg}");
+        assert!(msg.contains("threshold 0"), "{msg}");
+        // Setting 2 (caller-relaxed): the same seeded state passes.
+        let relaxed = IntegrityThresholds { max_orphan_embeddings: 1, ..Default::default() };
+        assert!(res.enforce(&relaxed).is_ok());
+    }
+
+    #[test]
+    fn kpx193_gate_clean_run_passes_and_wrong_dims_named() {
+        let conn = setup_db();
+        insert_emb(&conn, "c1", "mistral-embed", "mistral-embed/passage/float32", 1024, 4096);
+        let db = SqliteLoadDb::borrowed(&conn);
+        let clean = perform_checks(
+            &db,
+            &[("mistral-embed".to_string(), "mistral-embed/passage/float32".to_string(), 1024)],
+            &[],
+        )
+        .unwrap();
+        assert!(clean.enforce(&IntegrityThresholds::default()).is_ok());
+        // A wrong-dims row for the scoped pair halts naming wrong_dims.
+        insert_emb(&conn, "c2", "mistral-embed", "mistral-embed/passage/float32", 999, 3996);
+        let db2 = SqliteLoadDb::borrowed(&conn);
+        let dirty = perform_checks(
+            &db2,
+            &[("mistral-embed".to_string(), "mistral-embed/passage/float32".to_string(), 1024)],
+            &[],
+        )
+        .unwrap();
+        assert!(dirty.wrong_dims >= 1, "seeded wrong-dims row must register");
+        let err = dirty.enforce(&IntegrityThresholds::default()).unwrap_err();
+        assert!(err.to_string().contains("wrong_dims"), "{err}");
     }
 
     #[test]

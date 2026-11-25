@@ -109,6 +109,21 @@ pub struct Args {
     #[arg(long, value_name = "CONTRACT=MODE")]
     pub drift_mode: Vec<String>,
 
+    /// Integrity gate (KPX-193): halt the load when the post-load
+    /// orphan-embeddings delta exceeds N. Default 0 (strictest).
+    #[arg(long)]
+    pub max_orphan_embeddings: Option<i64>,
+
+    /// Integrity gate (KPX-193): halt the load when the post-load
+    /// wrong-dims provenance delta exceeds N. Default 0 (strictest).
+    #[arg(long)]
+    pub max_wrong_dims: Option<i64>,
+
+    /// Integrity gate (KPX-193): halt the load when the post-load
+    /// wrong-blob-bytes provenance delta exceeds N. Default 0.
+    #[arg(long)]
+    pub max_wrong_blob_bytes: Option<i64>,
+
     /// Load directly against prod, bypassing staging (legacy
     /// behavior). Conflicts with --run-id and --no-promote.
     #[arg(long)]
@@ -363,6 +378,9 @@ pub fn run(args: Args) -> ExitCode {
         batch_size,
         max_provider_bytes,
         drift_mode,
+        max_orphan_embeddings,
+        max_wrong_dims,
+        max_wrong_blob_bytes,
         direct,
         run_id: run_id_arg,
         no_promote,
@@ -607,6 +625,17 @@ pub fn run(args: Args) -> ExitCode {
     if let Some(n) = max_provider_bytes {
         cfg.max_provider_bytes = n;
     }
+    // Integrity-gate thresholds (KPX-193): caller-set, no presets —
+    // an unset flag leaves the strictest default (0) in force.
+    if let Some(n) = max_orphan_embeddings {
+        cfg.integrity_thresholds.max_orphan_embeddings = n;
+    }
+    if let Some(n) = max_wrong_dims {
+        cfg.integrity_thresholds.max_wrong_dims = n;
+    }
+    if let Some(n) = max_wrong_blob_bytes {
+        cfg.integrity_thresholds.max_wrong_blob_bytes = n;
+    }
     // Drift-mode overrides (E9): `CONTRACT=MODE`, repeatable; a
     // duplicate contract takes the LAST value. A malformed entry or
     // an unknown mode is a usage error (exit 2); an unknown contract
@@ -739,6 +768,9 @@ mod tests {
             batch_size: None,
             max_provider_bytes: None,
             drift_mode: vec![],
+            max_orphan_embeddings: None,
+            max_wrong_dims: None,
+            max_wrong_blob_bytes: None,
             direct: false,
             run_id: None,
             no_promote: false,
@@ -790,6 +822,9 @@ mod tests {
             batch_size: None,
             max_provider_bytes: None,
             drift_mode: vec![],
+            max_orphan_embeddings: None,
+            max_wrong_dims: None,
+            max_wrong_blob_bytes: None,
             direct: false,
             run_id: None,
             no_promote: false,
@@ -845,6 +880,9 @@ mod tests {
             batch_size: None,
             max_provider_bytes: None,
             drift_mode: vec!["embedding".to_string()],
+            max_orphan_embeddings: None,
+            max_wrong_dims: None,
+            max_wrong_blob_bytes: None,
             direct: false,
             run_id: None,
             no_promote: false,
@@ -869,6 +907,9 @@ mod tests {
             batch_size: None,
             max_provider_bytes: None,
             drift_mode: vec!["embedding=yolo".to_string()],
+            max_orphan_embeddings: None,
+            max_wrong_dims: None,
+            max_wrong_blob_bytes: None,
             direct: false,
             run_id: None,
             no_promote: false,
