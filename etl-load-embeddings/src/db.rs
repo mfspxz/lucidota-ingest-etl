@@ -1047,46 +1047,61 @@ mod tests {
         // "not promoted" (None), never an error — the
         // idempotency gate reads prod without writing to it.
         let mut conn = setup_db();
-        let mut w = SqliteLoadDbMut::borrowed(&mut conn);
-        assert!(w.read_promotion("run-1").unwrap().is_none());
-        w.ensure_promotion_schema().unwrap();
-        // Idempotent: a second ensure is a no-op, not an error.
-        w.ensure_promotion_schema().unwrap();
-        assert!(w.read_promotion("run-1").unwrap().is_none());
-        let rec = PromotionRecord {
-            run_id: "run-1".to_string(),
-            status: crate::promotion::PROMOTION_STATUS_PROMOTED.to_string(),
-            prev_prod_sha256: "prev-sha".to_string(),
-            embeddings_count: 2,
-            watermark_count: 1,
-            promoted_at: "2026-11-19T00:00:00+00:00".to_string(),
-        };
-        w.write_promotion(&rec).unwrap();
-        assert_eq!(w.read_promotion("run-1").unwrap().unwrap(), rec);
-        // INSERT OR REPLACE: a rewrite overwrites the row (the
-        // crash-retry path in promote()).
-        let mut rec2 = rec.clone();
-        rec2.embeddings_count = 3;
-        w.write_promotion(&rec2).unwrap();
-        assert_eq!(
-            w.read_promotion("run-1").unwrap().unwrap().embeddings_count,
-            3
-        );
-        // Counts: this fixture's embeddings table is empty and
-        // chimney_state is absent — (0, 0), not an error.
-        assert_eq!(w.promotion_counts().unwrap(), (0, 0));
+        // Borrow-scope repair (2026-11-25, Lane D waves 53-54): as
+        // written, `w` held &mut conn across the direct conn.execute
+        // inserts below — E0502, the crate's lib tests did not compile
+        // at HEAD (the E8 commits are marked VERIFY PENDING/untested).
+        // Same operations, same order of observable effects; the
+        // adapter is scoped so each direct insert happens while no
+        // adapter borrow is live.
+        {
+            let mut w = SqliteLoadDbMut::borrowed(&mut conn);
+            assert!(w.read_promotion("run-1").unwrap().is_none());
+            w.ensure_promotion_schema().unwrap();
+            // Idempotent: a second ensure is a no-op, not an error.
+            w.ensure_promotion_schema().unwrap();
+            assert!(w.read_promotion("run-1").unwrap().is_none());
+            let rec = PromotionRecord {
+                run_id: "run-1".to_string(),
+                status: crate::promotion::PROMOTION_STATUS_PROMOTED.to_string(),
+                prev_prod_sha256: "prev-sha".to_string(),
+                embeddings_count: 2,
+                watermark_count: 1,
+                promoted_at: "2026-11-19T00:00:00+00:00".to_string(),
+            };
+            w.write_promotion(&rec).unwrap();
+            assert_eq!(w.read_promotion("run-1").unwrap().unwrap(), rec);
+            // INSERT OR REPLACE: a rewrite overwrites the row (the
+            // crash-retry path in promote()).
+            let mut rec2 = rec.clone();
+            rec2.embeddings_count = 3;
+            w.write_promotion(&rec2).unwrap();
+            assert_eq!(
+                w.read_promotion("run-1").unwrap().unwrap().embeddings_count,
+                3
+            );
+            // Counts: this fixture's embeddings table is empty and
+            // chimney_state is absent — (0, 0), not an error.
+            assert_eq!(w.promotion_counts().unwrap(), (0, 0));
+        }
         conn.execute(
             "INSERT INTO embeddings (chunk_id, model, dimensions, config, source_hash, vector, created_at) VALUES ('c1', 'm', 2, 'cfg', 'sh', x'0000000000000000', 't')",
             [],
         )
         .unwrap();
-        w.ensure_state_schema().unwrap();
+        {
+            let mut w = SqliteLoadDbMut::borrowed(&mut conn);
+            w.ensure_state_schema().unwrap();
+        }
         conn.execute(
             "INSERT INTO chimney_state (source_id, content_hash, last_mtime, chunk_count, content_set_hash, run_id, manifest_id, updated_at) VALUES ('file:x', 'h', 1, 1, 's', 'r', NULL, 't')",
             [],
         )
         .unwrap();
-        assert_eq!(w.promotion_counts().unwrap(), (1, 1));
+        {
+            let mut w = SqliteLoadDbMut::borrowed(&mut conn);
+            assert_eq!(w.promotion_counts().unwrap(), (1, 1));
+        }
     }
 
     #[test]
