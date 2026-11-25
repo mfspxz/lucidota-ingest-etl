@@ -988,7 +988,37 @@ impl Stage for ChunkStage {
         let mut records = Vec::new();
         for r in input {
             let p = &r.payload;
-            if p.get("skipped").is_some() || p.get("text_norm").is_none() {
+            if let Some(skip_reason) = p.get("skipped").and_then(|s| s.as_str()) {
+                // KPX-191 (2026-11-25): a walk-skipped file (non_utf8 /
+                // too_large — e.g. a byte-corrupted archive, which is
+                // not valid UTF-8) was dropped HERE with no trace: the
+                // run reported "nothing was rejected or quarantined"
+                // while the item vanished. A skipped file is a
+                // quarantine event, typed with the walk skip reason —
+                // the exception register is the audit trail, and
+                // ValidateStage already skips coverage for quarantined
+                // files by design.
+                let file_contract = etl_schema::file_contract().map_err(|e| {
+                    StageError::Failed(
+                        "chunk".into(),
+                        format!("shipped file contract unusable: {e}"),
+                    )
+                })?;
+                quarantine_record(QuarantinedRecord {
+                    record_id: r.id.clone(),
+                    stage: "chunk".to_string(),
+                    contract: file_contract.name.clone(),
+                    contract_version: file_contract.version.clone(),
+                    violation_kind: skip_reason.to_string(),
+                    reason: format!(
+                        "walk skipped file ({skip_reason}): not ingested — {}",
+                        p.get("rel_path").and_then(|s| s.as_str()).unwrap_or("")
+                    ),
+                    payload: p.clone(),
+                });
+                continue;
+            }
+            if p.get("text_norm").is_none() {
                 continue;
             }
             let text = p["text_norm"].as_str().unwrap_or("");
